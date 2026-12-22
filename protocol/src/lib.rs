@@ -176,13 +176,13 @@ impl Feature {
     pub const fn describe(self) -> &'static str {
         match self {
             Feature::CatalogHints => "the catalog's hints, file lists and uploads",
-            Feature::ImagesByName => "images by name and graph files",
-            Feature::GraphFormat1 => "graph format 1",
+            Feature::ImagesByName => "images by name and workflow files",
+            Feature::GraphFormat1 => "workflow format 1",
             Feature::NodeKinds => "node kinds",
             Feature::Queue => "the shared queue and the history",
             Feature::Cache => "the cache marks",
             Feature::SystemLoad => "the machine's load",
-            Feature::RunTo => "running part of a graph",
+            Feature::RunTo => "running part of a workflow",
             Feature::GenericLoaders => "generic model loaders",
             Feature::EngineLog => "the engine's log",
             Feature::FreeMemory => "freeing memory",

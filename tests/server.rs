@@ -32,7 +32,7 @@ impl Runner for Fake {
             ev(Event::Rejected(vec![pixelago_engine::exec::Problem {
                 node: None,
                 input: None,
-                message: "the graph has no output node".into(),
+                message: "the workflow has no output node".into(),
                 code: Some(pixelago_protocol::code::NO_OUTPUT.into()),
             }]));
             return Ok(());

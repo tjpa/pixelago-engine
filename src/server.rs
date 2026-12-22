@@ -1670,7 +1670,7 @@ fn save_graph(site: &Site, name: &str, graph: &serde_json::Value) -> ServerMsg {
         return ServerMsg::Error {
             code: Some(pixelago_protocol::code::BAD_NAME.into()),
             message: format!(
-                "{name:?}: a graph's name has letters, digits, spaces, - _ and . (not first), and is not a name Windows keeps (CON, NUL, COM1...)"
+                "{name:?}: a workflow's name has letters, digits, spaces, - _ and . (not first), and is not a name Windows keeps (CON, NUL, COM1...)"
             ),
         };
     }
@@ -1685,7 +1685,7 @@ fn save_graph(site: &Site, name: &str, graph: &serde_json::Value) -> ServerMsg {
     let (Ok(path), Ok(tmp)) = (dir.file(&format!("{name}.json")), dir.file(&tmp_name)) else {
         return ServerMsg::Error {
             code: Some(pixelago_protocol::code::BAD_NAME.into()),
-            message: format!("{name:?} is not a graph's name"),
+            message: format!("{name:?} is not a workflow's name"),
         };
     };
     let text = serde_json::to_string_pretty(graph).expect("a JSON value serializes");
@@ -1763,7 +1763,7 @@ fn load_graph(site: &Site, name: &str) -> ServerMsg {
     if !graph_name(name) {
         return ServerMsg::Error {
             code: Some(pixelago_protocol::code::BAD_NAME.into()),
-            message: format!("{name:?} is not a graph's name"),
+            message: format!("{name:?} is not a workflow's name"),
         };
     }
     match dir
@@ -1778,7 +1778,7 @@ fn load_graph(site: &Site, name: &str) -> ServerMsg {
         },
         Err(e) => ServerMsg::Error {
             code: None,
-            message: format!("graph {name}: {e}"),
+            message: format!("workflow {name}: {e}"),
         },
     }
 }

@@ -540,7 +540,7 @@ pub fn version_problem(g: &Graph) -> Option<Problem> {
     g.version.filter(|v| *v > FORMAT).map(|v| Problem {
         node: None,
         input: None,
-        message: format!("the graph is in format {v}, made by a newer Pixelago (this engine reads up to {FORMAT})"),
+        message: format!("the workflow is in format {v}, made by a newer Pixelago (this engine reads up to {FORMAT})"),
         code: Some(code::NEWER_FORMAT.into()),
     })
 }
@@ -1295,11 +1295,11 @@ pub fn describe(cat: &[NodeTypeSpec], g: &Graph, e: &GraphError) -> Problem {
         _ => None,
     };
     let what = match e.kind {
-        NoOutput => "the graph has no output node (add a Save image)",
+        NoOutput => "the workflow has no output node (add a Save image)",
         NoType => "no such node type",
         Dup => "a second node with this id",
         Arity => "the wrong number of inputs",
-        Dangling => "a wire from a node that is not in the graph",
+        Dangling => "a wire from a node that is not in the workflow",
         Slot => "a wire from an output the source does not have",
         Port => "a wire of the wrong type",
         Missing => "a required input is missing (no wire or value)",

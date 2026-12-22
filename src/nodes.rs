@@ -1308,7 +1308,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Text",
             "One field of a JSON object, as text (a generated answer's caption).",
         ),
-        "ShowText" => ("Show text", "Text", "Shows a text when the graph runs."),
+        "ShowText" => ("Show text", "Text", "Shows a text when the workflow runs."),
         "PreserveUnchanged" => (
             "Preserve unchanged",
             "Image",
@@ -1322,7 +1322,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "SaveImage" => (
             "Save image",
             "Image",
-            "Writes a png, webp, tiff or qoi to the output folder and shows it, with the graph that made it inside (not in a qoi).",
+            "Writes a png, webp, tiff or qoi to the output folder and shows it, with the workflow that made it inside (not in a qoi).",
         ),
         _ => return ("", "", ""),
     };
@@ -1796,7 +1796,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("SaveImage", "format") => {
             u.choices = vec!["png".into(), "webp".into(), "tiff".into(), "qoi".into()];
             u.default = num(0);
-            u.help = Some("Every format keeps every pixel and a transparent picture's alpha. png is the most widely read. webp is about a fifth smaller than png. tiff is for print and photo tools. qoi is quick to write, but has no place for the graph: it cannot reopen the workflow.".into());
+            u.help = Some("Every format keeps every pixel and a transparent picture's alpha. png is the most widely read. webp is about a fifth smaller than png. tiff is for print and photo tools. qoi is quick to write, but has no place for the workflow, so it cannot be opened from the picture.".into());
         }
         _ => {}
     }

@@ -85,7 +85,7 @@ fn the_check_finds_what_the_engine_rejects() {
                 Some("sampler"),
                 "not one of its choices (euler, heun, dpmpp_2m, uni_pc, uni_pc_bh2, er_sde, res_multistep)"
             ),
-            p(Some(4), Some("vae"), "a wire from a node that is not in the graph"),
+            p(Some(4), Some("vae"), "a wire from a node that is not in the workflow"),
         ]
     );
     // a branch no output uses, still being built (an input its type does not have, a file not chosen, a loader whose
@@ -107,7 +107,7 @@ fn the_check_finds_what_the_engine_rejects() {
         check(none),
         vec![
             p(Some(21), Some("zzz"), "this node has no zzz input"),
-            p(None, None, "the graph has no output node (add a Save image)"),
+            p(None, None, "the workflow has no output node (add a Save image)"),
         ]
     );
     // a graph from a newer format: only that
