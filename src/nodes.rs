@@ -1246,7 +1246,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeImageInpaint" => (
             "Encode image for inpaint",
             "Image",
-            "A picture to a latent for inpainting: the pixels under the mask are greyed out first, and the mask goes with the latent so Sample repaints only there. Paint the mask on Load image's picture. Keep denoise at 1.",
+            "A picture to a latent for inpainting: the pixels under the mask are greyed out first, and the mask goes with the latent so Sample repaints only there. Paint the mask on the Load image node. Keep denoise at 1.",
         ),
         "EncodeImage" => (
             "Encode image",
@@ -1317,7 +1317,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "LoadImage" => (
             "Load image",
             "Image",
-            "A picture from the input folder: PNG, JPEG, WebP, TIFF, QOI, GIF, BMP, TGA or PNM. Its mask is the picture's transparent part, for inpainting: paint one with Paint mask.",
+            "An image from the input folder: PNG, JPEG, WebP, TIFF, QOI, GIF, BMP, TGA or PNM. Its mask is the image's transparent part, for inpainting: paint one with Paint mask.",
         ),
         "SaveImage" => (
             "Save image",
@@ -1651,7 +1651,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.help = Some("The picture that was edited (the edit's first reference).".into())
         }
         ("PreserveUnchanged", "mask") => {
-            u.help = Some("Optional: areas that always keep the edit (a mask painted on Load image's picture).".into())
+            u.help = Some("Optional: areas that always keep the edit (a mask painted on the Load image node).".into())
         }
         ("PreserveUnchanged", "change_threshold") => {
             u.label = Some("change threshold".into());
