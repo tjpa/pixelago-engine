@@ -1,0 +1,162 @@
+{
+  "template": {
+    "name": "Hires fix",
+    "family": "Z-Image",
+    "about": "A picture made at 1024 x 1024, then enlarged to 1536 x 1536 and sampled again at denoise 0.50 for sharper detail (Z-Image Turbo, int8). Change Upscale image by's factor for another size.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen_3_4b.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/z_image_turbo_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/ae.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "A small bakery on a cobbled street at dusk, warm light in the windows, a chalkboard sign by the door reading \"FRESH BREAD\", a bicycle leaning against the wall, photograph"
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1024,
+        "height": 1024
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 8,
+        "cfg": 100,
+        "sampler": "res_multistep",
+        "scheduler": "simple"
+      }
+    },
+    {
+      "id": 10,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "type": "UpscaleImageBy",
+      "inputs": {
+        "image": [
+          10,
+          0
+        ],
+        "upscale_method": "lanczos",
+        "scale_by": 150
+      }
+    },
+    {
+      "id": 12,
+      "type": "EncodeImage",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "image": [
+          11,
+          0
+        ]
+      }
+    },
+    {
+      "id": 13,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          12,
+          0
+        ],
+        "seed": 43,
+        "steps": 8,
+        "cfg": 100,
+        "sampler": "res_multistep",
+        "scheduler": "simple",
+        "denoise": 50
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          13,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

@@ -1,0 +1,142 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadTextEncoder",
+   "inputs": {
+    "file": "text_encoders/qwen_3_4b.safetensors"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/z_image_turbo_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 9,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/ae.safetensors"
+   }
+  },
+  {
+   "id": 2,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "a red bicycle leaning against a white wall, photograph"
+   }
+  },
+  {
+   "id": 4,
+   "type": "EmptyLatent",
+   "inputs": {
+    "width": 256,
+    "height": 256
+   }
+  },
+  {
+   "id": 5,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     8,
+     0
+    ],
+    "positive": [
+     2,
+     0
+    ],
+    "latent": [
+     4,
+     0
+    ],
+    "seed": 42,
+    "steps": 4,
+    "cfg": 100,
+    "sampler": "res_multistep",
+    "scheduler": "simple"
+   }
+  },
+  {
+   "id": 11,
+   "type": "UpscaleLatent",
+   "inputs": {
+    "latent": [
+     5,
+     0
+    ],
+    "upscale_method": "bislerp",
+    "width": 376,
+    "height": 0,
+    "crop": "disabled"
+   }
+  },
+  {
+   "id": 13,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     8,
+     0
+    ],
+    "positive": [
+     2,
+     0
+    ],
+    "latent": [
+     11,
+     0
+    ],
+    "seed": 43,
+    "steps": 4,
+    "cfg": 100,
+    "sampler": "res_multistep",
+    "scheduler": "simple",
+    "denoise": 60
+   }
+  },
+  {
+   "id": 6,
+   "type": "Decode",
+   "inputs": {
+    "vae": [
+     9,
+     0
+    ],
+    "latent": [
+     13,
+     0
+    ]
+   }
+  },
+  {
+   "id": 12,
+   "type": "UpscaleImageBy",
+   "inputs": {
+    "image": [
+     6,
+     0
+    ],
+    "upscale_method": "lanczos",
+    "scale_by": 125
+   }
+  },
+  {
+   "id": 7,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     12,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  }
+ ]
+}

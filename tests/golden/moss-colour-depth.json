@@ -1,0 +1,169 @@
+{
+  "template": {
+    "name": "Guide with colour and depth",
+    "family": "MOSS-Image",
+    "about": "Lay out a picture by a colour map and a depth map. Pick them on Load image.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "inputs": {
+        "file": "text_encoders/qwen3.5_9b_int8_convrot.safetensors"
+      },
+      "type": "LoadTextEncoder"
+    },
+    {
+      "id": 12,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/moss_image_base_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 13,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "inputs": {
+        "diffusion_model": [
+          12,
+          0
+        ],
+        "lora": "loras/moss_image_color_depth_control.safetensors",
+        "strength": 100
+      },
+      "type": "Lora"
+    },
+    {
+      "id": 3,
+      "inputs": {
+        "color_map": [
+          4,
+          0
+        ],
+        "depth_map": [
+          5,
+          0
+        ],
+        "end": 1000,
+        "negative": [
+          6,
+          0
+        ],
+        "positive": [
+          7,
+          0
+        ],
+        "start": 0,
+        "strength": 100,
+        "vae": [
+          13,
+          0
+        ]
+      },
+      "type": "ControlMOSS"
+    },
+    {
+      "id": 4,
+      "inputs": {
+        "image": ""
+      },
+      "type": "LoadImage"
+    },
+    {
+      "id": 5,
+      "inputs": {
+        "image": ""
+      },
+      "type": "LoadImage"
+    },
+    {
+      "id": 6,
+      "inputs": {
+        "prompt": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+        "text_encoder": [
+          1,
+          0
+        ]
+      },
+      "type": "EncodeText"
+    },
+    {
+      "id": 7,
+      "inputs": {
+        "prompt": "A white lighthouse on a grassy cliff above a turquoise sea, bright afternoon, coastal photograph",
+        "text_encoder": [
+          1,
+          0
+        ]
+      },
+      "type": "EncodeText"
+    },
+    {
+      "id": 8,
+      "inputs": {
+        "height": 768,
+        "width": 1344
+      },
+      "type": "EmptyLatent"
+    },
+    {
+      "id": 9,
+      "inputs": {
+        "cfg": 250,
+        "diffusion_model": [
+          2,
+          0
+        ],
+        "latent": [
+          8,
+          0
+        ],
+        "negative": [
+          3,
+          1
+        ],
+        "positive": [
+          3,
+          0
+        ],
+        "sampler": "euler",
+        "scheduler": "simple",
+        "seed": 42,
+        "skip_layer_guidance": "on",
+        "steps": 25
+      },
+      "type": "Sample"
+    },
+    {
+      "id": 10,
+      "inputs": {
+        "latent": [
+          9,
+          0
+        ],
+        "vae": [
+          13,
+          0
+        ]
+      },
+      "type": "Decode"
+    },
+    {
+      "id": 11,
+      "inputs": {
+        "filename_prefix": "pixelago",
+        "image": [
+          10,
+          0
+        ]
+      },
+      "type": "SaveImage"
+    }
+  ]
+}

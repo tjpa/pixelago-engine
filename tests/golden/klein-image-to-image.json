@@ -1,0 +1,112 @@
+{
+  "template": {
+    "name": "Image to image",
+    "family": "FLUX.2 Klein",
+    "about": "Redraw a picture, keeping its layout: describe the whole result, what it shows and its style. Denoise 0.60 of four steps with the distilled 9B model. Pick it on Load image.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen_3_8b_fp8mixed.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/flux-2-klein-9b-fp8.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    {
+      "id": 4,
+      "type": "EncodeImage",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "image": [
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "An oil painting of a narrow old street with a red tram, thick impasto brushstrokes, warm evening light, rich colours"
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 4,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "flux2",
+        "denoise": 60
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

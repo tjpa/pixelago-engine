@@ -1,0 +1,129 @@
+{
+  "template": {
+    "name": "Style reference",
+    "family": "Krea 2",
+    "about": "A new picture in the style of up to three of yours, the first one's shape: Krea 2 Turbo (int8) with its style reference LoRA. Pick the style picture on Load image, then say what to draw.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_4b_bf16.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/krea2_turbo_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/qwen_image_vae.safetensors"
+      }
+    },
+    {
+      "id": 10,
+      "type": "Lora",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "lora": "loras/Krea_v2/krea2_style_reference.safetensors",
+        "strength": 100
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeEdit",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "vae": [
+          9,
+          0
+        ],
+        "image": [
+          3,
+          0
+        ],
+        "prompt": "A red fox sitting in a snowy forest at dawn"
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "image": [
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          10,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 8,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "simple"
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

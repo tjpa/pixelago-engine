@@ -1,0 +1,115 @@
+{
+  "template": {
+    "name": "Edit an image",
+    "family": "FLUX.2 Klein 4B",
+    "about": "Say what to change in a picture, the rest stays: four steps with the 4B model. Pick it on Load image.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen_3_4b.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/flux-2-klein-4b-fp8.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeEdit",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "vae": [
+          9,
+          0
+        ],
+        "image": [
+          3,
+          0
+        ],
+        "prompt": "Make it a snowy winter evening: snow on the pavement, the awnings and the window ledges, snowflakes falling, warm light in the windows. Keep the shop front and the people unchanged."
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1344,
+        "height": 768,
+        "image": [
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 4,
+        "cfg": 100
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

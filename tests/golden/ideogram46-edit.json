@@ -1,0 +1,135 @@
+{
+  "template": {
+    "name": "Edit an image",
+    "family": "Ideogram 4.6",
+    "about": "Say what to change in a picture, the rest stays: 12 steps with Ideogram 4.6 dev (int8), then Preserve unchanged puts back the pixels the edit didn't change, so repeated edits don't drift. Pick the picture on Load image; the result keeps its shape and size.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/ideogram_4.6_int8_convrot_gptq.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeEdit",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "vae": [
+          9,
+          0
+        ],
+        "image": [
+          3,
+          0
+        ],
+        "prompt": "Change the time of day to night. The sky is dark blue, the windows glow warm yellow and the wet street reflects the lights. Keep everything else unchanged."
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1024,
+        "height": 1024,
+        "image": [
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 12,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "ideogram"
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 12,
+      "type": "PreserveUnchanged",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "reference": [
+          3,
+          0
+        ],
+        "change_threshold": 1500,
+        "blur": 800,
+        "feather": 60,
+        "shade_match": "on"
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          12,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

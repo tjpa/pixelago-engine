@@ -1,0 +1,98 @@
+{
+  "template": {
+    "name": "Text to image (Turbo)",
+    "family": "Qwen-Image 2.1",
+    "about": "A picture from a prompt in eight steps with Qwen-Image 2.1 Turbo (int8): photographs, illustration and legible text.",
+    "added": 1796347042
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/qwen_image_2.1_vae_bf16.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "A vintage-style travel poster for a mountain railway. At the top, the headline \"ALPINE EXPRESS\" in bold cream sans-serif capitals on a deep teal sky, and under it, smaller, \"Zermatt to St. Moritz, daily from 7:40\". Below, a red electric train crosses a tall curved stone viaduct over a pine valley, snowy peaks behind it in flat layers of blue and white, a few clouds as simple shapes. At the bottom, a cream band with \"Book at any station\" in dark teal. Flat colours, crisp edges, subtle paper texture, a slim border."
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1024,
+        "height": 1024
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 8,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "turbo"
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

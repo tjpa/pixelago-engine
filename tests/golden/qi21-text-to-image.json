@@ -1,0 +1,98 @@
+{
+  "template": {
+    "name": "Text to image",
+    "family": "Qwen-Image 2.1",
+    "about": "A picture from a prompt in 25 steps with Qwen-Image 2.1 (int8), the full model: slower than Turbo, with more variety.",
+    "added": 1796347042
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/qwen_image_2.1_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/qwen_image_2.1_vae_bf16.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "A black-and-white studio portrait of an elderly jazz trumpeter, seen from the chest up, his head tilted back and eyes closed as he plays. Deep lines in his face, a short white beard, a crumpled felt hat pushed back on his head and a dark wool overcoat with the collar turned up. A single hard light from the upper left carves out his cheekbones, his knuckles on the valves and the bell of the brass trumpet, which catches a bright highlight; the rest falls into deep shadow against a plain charcoal backdrop. Fine film grain, high contrast, the texture of the felt and wool sharp, shot on a medium-format camera with an 80 mm lens."
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1024,
+        "height": 1024
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 25,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "simple"
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

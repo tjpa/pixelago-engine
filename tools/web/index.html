@@ -1,0 +1,279 @@
+<!doctype html>
+<!-- Pixelago engine test page: served by pixelago-server at http://<host>:<port>/, it builds a text-to-image graph
+     and drives the server over its WebSocket (protocol in src/server.rs). A development tool, not the frontend. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixelago engine</title>
+<style>
+  :root {
+    --bg: #15171a; --panel: #1d2024; --line: #2c3036; --text: #e6e8eb; --dim: #9aa1aa; --accent: #6ea8fe;
+    --bad: #f28b82; --ok: #81c995; --radius: 8px;
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; display: grid; grid-template-columns: 340px 1fr; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  h1 { font-size: 15px; margin: 0; display: flex; align-items: center; justify-content: space-between; }
+  .conn { font-size: 12px; font-weight: 400; color: var(--dim); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+  .dot.on { background: var(--ok); }
+  label { display: flex; flex-direction: column; gap: 4px; color: var(--dim); font-size: 12px; }
+  textarea, input, select, button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px; }
+  textarea { resize: vertical; min-height: 92px; }
+  textarea#negative { min-height: 44px; }
+  textarea:focus, input:focus, select:focus { outline: none; border-color: var(--accent); }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .seed { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: end; }
+  .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
+  .actions { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; padding: 9px; }
+  button:disabled { opacity: .45; cursor: default; }
+  details summary { cursor: pointer; color: var(--dim); font-size: 12px; }
+  details[open] { display: flex; flex-direction: column; gap: 8px; }
+  .moss-only, .minimax-only { display: contents; }
+  .hide { display: none !important; }
+  main { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; }
+  .status { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; min-height: 48px; }
+  .status .msg { flex: 1; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status .msg.err { color: var(--bad); }
+  progress { width: 220px; height: 6px; appearance: none; border: 0; border-radius: 3px; background: var(--line); }
+  progress::-webkit-progress-bar { background: var(--line); border-radius: 3px; }
+  progress::-webkit-progress-value { background: var(--accent); border-radius: 3px; }
+  progress::-moz-progress-bar { background: var(--accent); border-radius: 3px; }
+  .stage { display: flex; align-items: center; justify-content: center; padding: 16px; min-height: 0; }
+  .stage img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 4px; box-shadow: 0 2px 24px #0008; }
+  .empty { color: var(--dim); text-align: center; }
+  .history { display: flex; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); overflow-x: auto; min-height: 92px; }
+  .history img { height: 72px; border-radius: 4px; cursor: pointer; opacity: .75; border: 2px solid transparent; }
+  .history img.sel, .history img:hover { opacity: 1; border-color: var(--accent); }
+  .times { font-size: 12px; color: var(--dim); }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Pixelago engine <span class="conn"><span class="dot" id="dot"></span><span id="conn">connecting</span></span></h1>
+
+  <label>Model
+    <select id="model">
+      <option value="moss-base">MOSS-Image (base)</option>
+      <option value="moss-sft">MOSS-Image (SFT)</option>
+      <option value="minimax">MiniMax-H3</option>
+    </select>
+  </label>
+
+  <label>Prompt
+    <textarea id="prompt" placeholder="Describe the image">Editorial studio photograph of a model in a structured ivory wool coat standing against a seamless warm grey backdrop, single softbox from the left carving sculpted shadows, 85mm lens, muted cream and charcoal palette, subtle film grain</textarea>
+  </label>
+
+  <div class="moss-only">
+    <label>Negative prompt
+      <textarea id="negative">nsfw, worst quality, bad anatomy, watermark, jpeg artifact</textarea>
+    </label>
+  </div>
+
+  <div class="row">
+    <label>Width <input id="width" type="number" value="1024" step="16" min="256" max="4096"></label>
+    <label>Height <input id="height" type="number" value="1024" step="16" min="256" max="4096"></label>
+  </div>
+
+  <div class="moss-only">
+    <div class="row3">
+      <label>Steps <input id="steps" type="number" value="25" min="1" max="200"></label>
+      <label>CFG <input id="cfg" type="number" value="2.5" step="0.1" min="0" max="30"></label>
+      <label>Sampler
+        <select id="sampler"><option value="0">Euler</option><option value="1">er_sde</option></select>
+      </label>
+    </div>
+    <div class="row">
+      <label>Scheduler
+        <select id="scheduler"><option value="0">simple</option><option value="1">normal</option></select>
+      </label>
+      <label class="check" style="align-self:end;padding-bottom:8px"><input id="slg" type="checkbox" checked> Skip-layer guidance</label>
+    </div>
+  </div>
+
+  <div class="seed">
+    <label>Seed <input id="seed" type="number" value="42" min="0" max="4294967295"></label>
+    <button id="dice" title="New random seed">New seed</button>
+  </div>
+  <label class="check"><input id="randomize" type="checkbox"> New seed for every image</label>
+
+  <details>
+    <summary>Model files (under the server's models folder)</summary>
+    <div class="moss-only">
+      <label>MOSS text encoder <input id="f_moss_te" value="text_encoders/qwen3.5_9b_int8_convrot.safetensors"></label>
+      <label>MOSS base DiT <input id="f_moss_base" value="diffusion_models/moss_image_base_int8_convrot.safetensors"></label>
+      <label>MOSS SFT DiT <input id="f_moss_sft" value="diffusion_models/moss_image_sft_int8_convrot.safetensors"></label>
+      <label>MOSS VAE <input id="f_moss_vae" value="vae/flux2-vae_small.safetensors"></label>
+    </div>
+    <div class="minimax-only">
+      <label>MiniMax text encoder <input id="f_mm_te" value="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"></label>
+      <label>MiniMax DiT <input id="f_mm_dit" value="diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"></label>
+      <label>MiniMax VAE <input id="f_mm_vae" value="vae/minimax_h3_image_vae_fp16.safetensors"></label>
+    </div>
+  </details>
+
+  <div class="actions">
+    <button class="primary" id="go" disabled>Generate</button>
+    <button id="stop" disabled>Stop</button>
+  </div>
+  <div class="times" id="times"></div>
+</aside>
+
+<main>
+  <div class="status">
+    <div class="msg" id="msg">Not connected yet.</div>
+    <progress id="bar" value="0" max="1" class="hide"></progress>
+  </div>
+  <div class="stage" id="stage"><div class="empty">Write a prompt and press Generate (Ctrl+Enter).</div></div>
+  <div class="history" id="history"></div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let ws = null, job = null, started = 0, nodeTimes = [], pendingImage = null, nodeNames = {};
+
+function setMsg(text, err = false) { $("msg").textContent = text; $("msg").classList.toggle("err", err); }
+
+function syncModel() {
+  const moss = $("model").value !== "minimax";
+  document.querySelectorAll(".moss-only").forEach((e) => e.classList.toggle("hide", !moss));
+  document.querySelectorAll(".minimax-only").forEach((e) => e.classList.toggle("hide", moss));
+  if (!moss) {
+    // MiniMax-H3 here: square sides in multiples of 256
+    for (const id of ["width", "height"]) { $(id).step = 256; }
+  } else {
+    for (const id of ["width", "height"]) { $(id).step = 16; }
+  }
+}
+
+function graph() {
+  const seed = Number($("seed").value) >>> 0;
+  const w = Number($("width").value), h = Number($("height").value);
+  if ($("model").value === "minimax") {
+    nodeNames = { 1: "load text encoder", 21: "load diffusion model", 22: "load VAE", 2: "encode", 3: "latent", 4: "sample", 5: "decode", 6: "save" };
+    return { nodes: [
+      { id: 1, type: "LoadTextEncoder", inputs: { file: $("f_mm_te").value } },
+      { id: 21, type: "LoadDiffusionModel", inputs: { file: $("f_mm_dit").value } },
+      { id: 22, type: "LoadVAE", inputs: { file: $("f_mm_vae").value } },
+      { id: 2, type: "EncodeText", inputs: { text_encoder: [1, 0], prompt: $("prompt").value } },
+      { id: 3, type: "EmptyLatent", inputs: { width: w, height: h } },
+      { id: 4, type: "Sample", inputs: { diffusion_model: [21, 0], positive: [2, 0], latent: [3, 0], seed } },
+      { id: 5, type: "Decode", inputs: { vae: [22, 0], latent: [4, 0] } },
+      { id: 6, type: "SaveImage", inputs: { image: [5, 0], filename_prefix: "minimax" } },
+    ] };
+  }
+  const dit = $("model").value === "moss-sft" ? $("f_moss_sft").value : $("f_moss_base").value;
+  const neg = $("negative").value.trim();
+  nodeNames = { 1: "load text encoder", 21: "load diffusion model", 22: "load VAE", 2: "encode prompt", 3: "encode negative", 4: "latent", 5: "sample", 6: "decode", 7: "save" };
+  const nodes = [
+    { id: 1, type: "LoadTextEncoder", inputs: { file: $("f_moss_te").value } },
+    { id: 21, type: "LoadDiffusionModel", inputs: { file: dit } },
+    { id: 22, type: "LoadVAE", inputs: { file: $("f_moss_vae").value } },
+    { id: 2, type: "EncodeText", inputs: { text_encoder: [1, 0], prompt: $("prompt").value } },
+    { id: 4, type: "EmptyLatent", inputs: { width: w, height: h } },
+    { id: 5, type: "Sample", inputs: {
+      diffusion_model: [21, 0], positive: [2, 0], latent: [4, 0], seed,
+      steps: Number($("steps").value), cfg: Math.round(Number($("cfg").value) * 100),
+      skip_layer_guidance: $("slg").checked ? 1 : 0, sampler: Number($("sampler").value), scheduler: Number($("scheduler").value) } },
+    { id: 6, type: "Decode", inputs: { vae: [22, 0], latent: [5, 0] } },
+    { id: 7, type: "SaveImage", inputs: { image: [6, 0], filename_prefix: "moss" } },
+  ];
+  if (neg) {
+    nodes.push({ id: 3, type: "EncodeText", inputs: { text_encoder: [1, 0], prompt: neg } });
+    nodes[3].inputs.negative = [3, 0];
+  }
+  return { nodes };
+}
+
+function connect() {
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host || "127.0.0.1:8190"}/`);
+  ws.binaryType = "blob";
+  ws.onopen = () => { $("dot").classList.add("on"); $("conn").textContent = "connected"; $("go").disabled = false; setMsg("Ready."); };
+  ws.onclose = () => {
+    $("dot").classList.remove("on"); $("conn").textContent = "reconnecting"; $("go").disabled = true; $("stop").disabled = true;
+    if (job) { job = null; $("bar").classList.add("hide"); setMsg("The connection closed during the job.", true); }
+    setTimeout(connect, 1500);
+  };
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof Blob) { if (pendingImage) { show(URL.createObjectURL(ev.data), pendingImage); pendingImage = null; } return; }
+    const m = JSON.parse(ev.data);
+    switch (m.type) {
+      case "hello": break;
+      case "queued": job = m.job; setMsg(m.ahead ? `Queued behind ${m.ahead} job(s).` : "Queued."); break;
+      case "started": setMsg("Planning..."); break;
+      case "accepted":
+        setMsg(m.run.length ? `Running ${m.run.map((n) => nodeNames[n] || n).join(", ")}` + (m.reused.length ? ` (reusing ${m.reused.map((n) => nodeNames[n] || n).join(", ")})` : "") : "Everything reused.");
+        break;
+      case "rejected": setMsg("Rejected: " + m.errors.join("; "), true); break;
+      case "node_start": setMsg(`Running ${nodeNames[m.node] || "node " + m.node}...`); break;
+      case "progress":
+        $("bar").classList.remove("hide"); $("bar").max = m.of; $("bar").value = m.step;
+        setMsg(`Sampling: step ${m.step} of ${m.of}`);
+        break;
+      case "node_done": nodeTimes.push(`${nodeNames[m.node] || m.node} ${(m.ms / 1000).toFixed(2)} s`); break;
+      case "image": pendingImage = { node: m.node, path: m.path }; break;
+      case "stopping": setMsg("Stopping..."); break;
+      case "done": case "failed": case "interrupted": case "cancelled":
+        finish(m);
+        break;
+      case "error": setMsg(m.message, true); break;
+    }
+  };
+}
+
+function finish(m) {
+  const secs = ((performance.now() - started) / 1000).toFixed(2);
+  $("bar").classList.add("hide");
+  $("stop").disabled = true;
+  $("go").disabled = false;
+  job = null;
+  if (m.type === "done") setMsg(`Done in ${secs} s.`);
+  else if (m.type === "failed") setMsg("Failed: " + m.error, true);
+  else setMsg(m.type === "interrupted" ? "Stopped." : "Cancelled.");
+  $("times").textContent = nodeTimes.length ? "Ran: " + nodeTimes.join(" · ") : "";
+}
+
+function show(url, info) {
+  $("stage").innerHTML = "";
+  const img = new Image();
+  img.src = url;
+  img.title = info.path || "";
+  $("stage").appendChild(img);
+  const thumb = new Image();
+  thumb.src = url;
+  thumb.title = `${$("prompt").value.slice(0, 120)}\nseed ${$("seed").value}`;
+  thumb.onclick = () => { $("stage").innerHTML = ""; const big = new Image(); big.src = url; $("stage").appendChild(big); select(thumb); };
+  $("history").prepend(thumb);
+  select(thumb);
+}
+
+function select(t) { document.querySelectorAll(".history img").forEach((e) => e.classList.toggle("sel", e === t)); }
+
+function generate() {
+  if (!ws || ws.readyState !== 1 || job) return;
+  if ($("randomize").checked) $("seed").value = Math.floor(Math.random() * 4294967295);
+  nodeTimes = [];
+  $("times").textContent = "";
+  started = performance.now();
+  ws.send(JSON.stringify({ type: "submit", graph: graph() }));
+  $("go").disabled = true;
+  $("stop").disabled = false;
+  setMsg("Submitting...");
+}
+
+$("go").onclick = generate;
+$("stop").onclick = () => { if (job && ws) ws.send(JSON.stringify({ type: "cancel", job })); };
+$("dice").onclick = () => { $("seed").value = Math.floor(Math.random() * 4294967295); };
+$("model").onchange = syncModel;
+document.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); } });
+syncModel();
+connect();
+</script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadTextEncoder",
+   "inputs": {
+    "file": "text_encoders/qwen_3_4b.safetensors"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/flux-2-klein-4b-fp8.safetensors"
+   }
+  },
+  {
+   "id": 9,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/flux2-vae_small.safetensors"
+   }
+  },
+  {
+   "id": 2,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "A hummingbird hovering beside a red hibiscus flower in a garden after rain, droplets on the petals, morning sun, macro photograph, shallow depth of field"
+   }
+  },
+  {
+   "id": 4,
+   "type": "EmptyLatent",
+   "inputs": {
+    "width": 256,
+    "height": 256
+   }
+  },
+  {
+   "id": 5,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     40,
+     0
+    ],
+    "positive": [
+     2,
+     0
+    ],
+    "latent": [
+     4,
+     0
+    ],
+    "seed": 42,
+    "steps": 2,
+    "cfg": 100
+   }
+  },
+  {
+   "id": 6,
+   "type": "Decode",
+   "inputs": {
+    "vae": [
+     9,
+     0
+    ],
+    "latent": [
+     5,
+     0
+    ]
+   }
+  },
+  {
+   "id": 7,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     6,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  },
+  {
+   "id": 40,
+   "type": "Lora",
+   "inputs": {
+    "diffusion_model": [
+     8,
+     0
+    ],
+    "lora": "loras/flux-2-klein-4B-outpaint-lora.safetensors",
+    "strength": 100
+   }
+  }
+ ]
+}

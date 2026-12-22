@@ -1,0 +1,109 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadTextEncoder",
+   "inputs": {
+    "file": "text_encoders/qwen_3_8b_fp8mixed.safetensors"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/flux-2-klein-9b-fp8.safetensors"
+   }
+  },
+  {
+   "id": 9,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/flux2-vae_small.safetensors"
+   }
+  },
+  {
+   "id": 3,
+   "type": "LoadImage",
+   "inputs": {
+    "image": "source.png"
+   }
+  },
+  {
+   "id": 2,
+   "type": "EncodeEdit",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "vae": [
+     9,
+     0
+    ],
+    "image": [
+     3,
+     0
+    ],
+    "prompt": "Change the time of day to night. The sky is dark blue, the street lamps and windows glow warm yellow, and the wet cobblestones reflect the lights. Keep the street, buildings, tram and people unchanged."
+   }
+  },
+  {
+   "id": 4,
+   "type": "EmptyLatent",
+   "inputs": {
+    "width": 256,
+    "height": 256,
+    "image": [
+     3,
+     0
+    ]
+   }
+  },
+  {
+   "id": 5,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     8,
+     0
+    ],
+    "positive": [
+     2,
+     0
+    ],
+    "latent": [
+     4,
+     0
+    ],
+    "seed": 2,
+    "steps": 2,
+    "cfg": 100
+   }
+  },
+  {
+   "id": 6,
+   "type": "Decode",
+   "inputs": {
+    "vae": [
+     9,
+     0
+    ],
+    "latent": [
+     5,
+     0
+    ]
+   }
+  },
+  {
+   "id": 7,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     6,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  }
+ ]
+}

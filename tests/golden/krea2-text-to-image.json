@@ -1,0 +1,98 @@
+{
+  "template": {
+    "name": "Text to image",
+    "family": "Krea 2",
+    "about": "A picture from a prompt in eight steps with Krea 2 Turbo (int8): illustrative and photographic styles, and mixes of the two.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_4b_bf16.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/krea2_turbo_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/qwen_image_vae.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "A surreal digital illustration of a weathered hand holding a porcelain teacup, a tiny stormy sea swirling inside it with a lighthouse on a rock in the middle. Loose ink doodles of gulls, curling waves, stars and a crescent moon spill out of the cup across a cream paper background. Muted navy blues against warm ochre and coral, fine cross-hatching, playful and detailed, the hand rendered photographically and the doodles hand-drawn."
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 1024,
+        "height": 1024
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 8,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "simple"
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

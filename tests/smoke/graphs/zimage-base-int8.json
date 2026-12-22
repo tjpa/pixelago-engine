@@ -1,0 +1,107 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadTextEncoder",
+   "inputs": {
+    "file": "text_encoders/qwen_3_4b.safetensors"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/z_image_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 9,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/ae.safetensors"
+   }
+  },
+  {
+   "id": 2,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "A small bakery on a cobbled street at dusk, warm light in the windows, a chalkboard sign by the door reading \"FRESH BREAD\", a bicycle leaning against the wall, photograph"
+   }
+  },
+  {
+   "id": 4,
+   "type": "EmptyLatent",
+   "inputs": {
+    "width": 256,
+    "height": 256
+   }
+  },
+  {
+   "id": 5,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     8,
+     0
+    ],
+    "positive": [
+     2,
+     0
+    ],
+    "latent": [
+     4,
+     0
+    ],
+    "seed": 42,
+    "steps": 2,
+    "cfg": 400,
+    "sampler": "res_multistep",
+    "scheduler": "simple",
+    "negative": [
+     20,
+     0
+    ]
+   }
+  },
+  {
+   "id": 6,
+   "type": "Decode",
+   "inputs": {
+    "vae": [
+     9,
+     0
+    ],
+    "latent": [
+     5,
+     0
+    ]
+   }
+  },
+  {
+   "id": 7,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     6,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  },
+  {
+   "id": 20,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "blurry, low quality"
+   }
+  }
+ ]
+}

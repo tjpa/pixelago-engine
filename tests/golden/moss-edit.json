@@ -1,0 +1,153 @@
+{
+  "template": {
+    "name": "Edit an image",
+    "family": "MOSS-Image",
+    "about": "Say what to change in a picture; the rest stays. Pick it on Load image.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "inputs": {
+        "file": "text_encoders/qwen3.5_9b_int8_convrot.safetensors"
+      },
+      "type": "LoadTextEncoder"
+    },
+    {
+      "id": 10,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/moss_image_sft_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 11,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "inputs": {
+        "diffusion_model": [
+          10,
+          0
+        ],
+        "lora": "loras/moss_image_edit_lora_rank_64_bf16.safetensors",
+        "strength": 100
+      },
+      "type": "Lora"
+    },
+    {
+      "id": 3,
+      "inputs": {
+        "image": ""
+      },
+      "type": "LoadImage"
+    },
+    {
+      "id": 4,
+      "inputs": {
+        "image": [
+          3,
+          0
+        ],
+        "prompt": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact",
+        "text_encoder": [
+          1,
+          0
+        ],
+        "vae": [
+          11,
+          0
+        ]
+      },
+      "type": "EncodeEdit"
+    },
+    {
+      "id": 5,
+      "inputs": {
+        "image": [
+          3,
+          0
+        ],
+        "prompt": "Make it a winter night: snow on the peaks and the jetty, the lake partly frozen, stars in the sky. Keep the composition unchanged.",
+        "text_encoder": [
+          1,
+          0
+        ],
+        "vae": [
+          11,
+          0
+        ]
+      },
+      "type": "EncodeEdit"
+    },
+    {
+      "id": 6,
+      "inputs": {
+        "height": 768,
+        "width": 1344,
+        "image": [
+          3,
+          0
+        ]
+      },
+      "type": "EmptyLatent"
+    },
+    {
+      "id": 7,
+      "inputs": {
+        "cfg": 400,
+        "diffusion_model": [
+          2,
+          0
+        ],
+        "latent": [
+          6,
+          0
+        ],
+        "negative": [
+          4,
+          0
+        ],
+        "positive": [
+          5,
+          0
+        ],
+        "sampler": "euler",
+        "scheduler": "normal",
+        "seed": 42,
+        "skip_layer_guidance": "on",
+        "steps": 30
+      },
+      "type": "Sample"
+    },
+    {
+      "id": 8,
+      "inputs": {
+        "latent": [
+          7,
+          0
+        ],
+        "vae": [
+          11,
+          0
+        ]
+      },
+      "type": "Decode"
+    },
+    {
+      "id": 9,
+      "inputs": {
+        "filename_prefix": "pixelago",
+        "image": [
+          8,
+          0
+        ]
+      },
+      "type": "SaveImage"
+    }
+  ]
+}

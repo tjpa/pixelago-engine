@@ -1,0 +1,88 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadTextEncoder",
+   "inputs": {
+    "file": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 7,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/minimax_h3_image_vae_fp16.safetensors"
+   }
+  },
+  {
+   "id": 2,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "A red fox in fresh snow at dawn, telephoto, soft light"
+   }
+  },
+  {
+   "id": 3,
+   "type": "EmptyLatent",
+   "inputs": {
+    "width": 512,
+    "height": 512
+   }
+  },
+  {
+   "id": 4,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     7,
+     0
+    ],
+    "latent": [
+     3,
+     0
+    ],
+    "seed": 7,
+    "positive": [
+     2,
+     0
+    ]
+   }
+  },
+  {
+   "id": 5,
+   "type": "Decode",
+   "inputs": {
+    "vae": [
+     8,
+     0
+    ],
+    "latent": [
+     4,
+     0
+    ]
+   }
+  },
+  {
+   "id": 6,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     5,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  }
+ ]
+}

@@ -1,0 +1,838 @@
+[
+ {
+  "name": "agent first turn, medium",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Draw a lighthouse.",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": "medium",
+  "thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nDraw a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "agent first turn, default effort",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Draw a lighthouse.",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nDraw a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "agent first turn, low",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Draw a lighthouse.",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": "low",
+  "thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nDraw a lighthouse.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool loop",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "  Make it portrait and try another seed. ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "thinking": "The user wants a change.\nLet me look.",
+    "calls": [
+     {
+      "name": "get_graph",
+      "arguments": []
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Setting them now.",
+    "thinking": "Node 5 is the sampler.",
+    "calls": [
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        5
+       ],
+       [
+        "inputs",
+        {
+         "seed": 7,
+         "size": [
+          832,
+          1216
+         ]
+        }
+       ],
+       [
+        "keep",
+        true
+       ]
+      ]
+     },
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        4
+       ],
+       [
+        "inputs",
+        {
+         "width": 832
+        }
+       ],
+       [
+        "note",
+        "portrait"
+       ]
+      ]
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "  done  ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": "medium",
+  "thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nMake it portrait and try another seed.<|im_end|>\n<|im_start|>assistant\n<think>\nThe user wants a change.\nLet me look.\n</think>\n\n<tool_call>\n<function=get_graph>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nNode 5 is the sampler.\n</think>\n\nSetting them now.\n\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n5\n</parameter>\n<parameter=inputs>\n{\"seed\": 7, \"size\": [832, 1216]}\n</parameter>\n<parameter=keep>\ntrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n4\n</parameter>\n<parameter=inputs>\n{\"width\": 832}\n</parameter>\n<parameter=note>\nportrait\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true}\n</tool_response>\n<tool_response>\ndone\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool loop",
+  "dialect": "qwen3.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "  Make it portrait and try another seed. ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "thinking": "The user wants a change.\nLet me look.",
+    "calls": [
+     {
+      "name": "get_graph",
+      "arguments": []
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Setting them now.",
+    "thinking": "Node 5 is the sampler.",
+    "calls": [
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        5
+       ],
+       [
+        "inputs",
+        {
+         "seed": 7,
+         "size": [
+          832,
+          1216
+         ]
+        }
+       ],
+       [
+        "keep",
+        true
+       ]
+      ]
+     },
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        4
+       ],
+       [
+        "inputs",
+        {
+         "width": 832
+        }
+       ],
+       [
+        "note",
+        "portrait"
+       ]
+      ]
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "  done  ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nMake it portrait and try another seed.<|im_end|>\n<|im_start|>assistant\n<think>\nThe user wants a change.\nLet me look.\n</think>\n\n<tool_call>\n<function=get_graph>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nNode 5 is the sampler.\n</think>\n\nSetting them now.\n\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n5\n</parameter>\n<parameter=inputs>\n{\"seed\": 7, \"size\": [832, 1216]}\n</parameter>\n<parameter=keep>\nTrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n4\n</parameter>\n<parameter=inputs>\n{\"width\": 832}\n</parameter>\n<parameter=note>\nportrait\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true}\n</tool_response>\n<tool_response>\ndone\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool loop, then a new question",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "  Make it portrait and try another seed. ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "thinking": "The user wants a change.\nLet me look.",
+    "calls": [
+     {
+      "name": "get_graph",
+      "arguments": []
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Setting them now.",
+    "thinking": "Node 5 is the sampler.",
+    "calls": [
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        5
+       ],
+       [
+        "inputs",
+        {
+         "seed": 7,
+         "size": [
+          832,
+          1216
+         ]
+        }
+       ],
+       [
+        "keep",
+        true
+       ]
+      ]
+     },
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        4
+       ],
+       [
+        "inputs",
+        {
+         "width": 832
+        }
+       ],
+       [
+        "note",
+        "portrait"
+       ]
+      ]
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "  done  ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Done: portrait, seed 7.",
+    "thinking": "All set.",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Thanks. Now make it blue?",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": "medium",
+  "thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nMake it portrait and try another seed.<|im_end|>\n<|im_start|>assistant\n<think>\nThe user wants a change.\nLet me look.\n</think>\n\n<tool_call>\n<function=get_graph>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nNode 5 is the sampler.\n</think>\n\nSetting them now.\n\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n5\n</parameter>\n<parameter=inputs>\n{\"seed\": 7, \"size\": [832, 1216]}\n</parameter>\n<parameter=keep>\ntrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n4\n</parameter>\n<parameter=inputs>\n{\"width\": 832}\n</parameter>\n<parameter=note>\nportrait\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true}\n</tool_response>\n<tool_response>\ndone\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nAll set.\n</think>\n\nDone: portrait, seed 7.<|im_end|>\n<|im_start|>user\nThanks. Now make it blue?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "tool loop, then a new question",
+  "dialect": "qwen3.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "  Make it portrait and try another seed. ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "thinking": "The user wants a change.\nLet me look.",
+    "calls": [
+     {
+      "name": "get_graph",
+      "arguments": []
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Setting them now.",
+    "thinking": "Node 5 is the sampler.",
+    "calls": [
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        5
+       ],
+       [
+        "inputs",
+        {
+         "seed": 7,
+         "size": [
+          832,
+          1216
+         ]
+        }
+       ],
+       [
+        "keep",
+        true
+       ]
+      ]
+     },
+     {
+      "name": "set_inputs",
+      "arguments": [
+       [
+        "node",
+        4
+       ],
+       [
+        "inputs",
+        {
+         "width": 832
+        }
+       ],
+       [
+        "note",
+        "portrait"
+       ]
+      ]
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "  done  ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Done: portrait, seed 7.",
+    "thinking": "All set.",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Thanks. Now make it blue?",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nMake it portrait and try another seed.<|im_end|>\n<|im_start|>assistant\n<tool_call>\n<function=get_graph>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"nodes\": [{\"id\": 5, \"type\": \"Sample\"}]}\n</tool_response><|im_end|>\n<|im_start|>assistant\nSetting them now.\n\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n5\n</parameter>\n<parameter=inputs>\n{\"seed\": 7, \"size\": [832, 1216]}\n</parameter>\n<parameter=keep>\nTrue\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=set_inputs>\n<parameter=node>\n4\n</parameter>\n<parameter=inputs>\n{\"width\": 832}\n</parameter>\n<parameter=note>\nportrait\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"ok\": true}\n</tool_response>\n<tool_response>\ndone\n</tool_response><|im_end|>\n<|im_start|>assistant\nDone: portrait, seed 7.<|im_end|>\n<|im_start|>user\nThanks. Now make it blue?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "chat, no tools",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Hello!",
+    "thinking": "Greet.",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Bye",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [],
+  "effort": "medium",
+  "thinking": true,
+  "expected": "<|im_start|>system\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\nGreet.\n</think>\n\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "chat, no tools",
+  "dialect": "qwen3.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "assistant",
+    "content": "Hello!",
+    "thinking": "Greet.",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Bye",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "no system, xhigh",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "empty system",
+  "dialect": "qwen3.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "empty system",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  ",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [],
+  "effort": "low",
+  "thinking": true,
+  "expected": "<|im_start|>system\nReasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "thinking off",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": "xhigh",
+  "thinking": false,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "thinking off",
+  "dialect": "qwen3.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "Hi",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": null,
+  "thinking": false,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+ },
+ {
+  "name": "pictures",
+  "dialect": "qwen3.8",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "What is this?",
+    "thinking": "",
+    "calls": [],
+    "images": [
+     "p0.png",
+     "p1.png"
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "thinking": "Look.",
+    "calls": [
+     {
+      "name": "view_image",
+      "arguments": [
+       [
+        "node",
+        8
+       ]
+      ]
+     }
+    ],
+    "images": []
+   },
+   {
+    "role": "tool",
+    "content": "the picture:",
+    "thinking": "",
+    "calls": [],
+    "images": [
+     "p0.png"
+    ]
+   }
+  ],
+  "tools": [
+   "{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+   "{\"type\":\"function\",\"function\":{\"name\":\"set_inputs\",\"description\":\"Sets a node's inputs.\\nValues or wires.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"integer\"},\"inputs\":{\"type\":\"object\"},\"note\":{\"type\":\"string\"},\"keep\":{\"type\":\"boolean\"}},\"required\":[\"node\",\"inputs\"]}}}",
+   "{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}"
+  ],
+  "effort": "medium",
+  "thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_graph\", \"description\": \"The workflow: its nodes.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"set_inputs\", \"description\": \"Sets a node's inputs.\\nValues or wires.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}, \"inputs\": {\"type\": \"object\"}, \"note\": {\"type\": \"string\"}, \"keep\": {\"type\": \"boolean\"}}, \"required\": [\"node\", \"inputs\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"view_image\", \"description\": \"Shows you a node's picture — «é»\", \"parameters\": {\"type\": \"object\", \"properties\": {\"node\": {\"type\": \"integer\"}}, \"required\": [\"node\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>\n\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>What is this?<|im_end|>\n<|im_start|>assistant\n<think>\nLook.\n</think>\n\n<tool_call>\n<function=view_image>\n<parameter=node>\n8\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n<|vision_start|><|image_pad|><|vision_end|>the picture:\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+ },
+ {
+  "name": "pictures",
+  "dialect": "qwen3.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are the workflow assistant.\n",
+    "thinking": "",
+    "calls": [],
+    "images": []
+   },
+   {
+    "role": "user",
+    "content": "What is this?",
+    "thinking": "",
+    "calls": [],
+    "images": [
+     "p0.png"
+    ]
+   }
+  ],
+  "tools": [],
+  "effort": null,
+  "thinking": true,
+  "expected": "<|im_start|>system\nYou are the workflow assistant.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is this?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+ }
+]

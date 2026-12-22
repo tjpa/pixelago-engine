@@ -1,0 +1,2643 @@
+//! What the executor does for each node: one function per `Op`, reading the node's inputs by name (`Ins`).
+//!
+//! Every input an `Op` reads is named here as a string literal in an `Ins` call (`wire`, `text`, `text_or`, `num`,
+//! `choice`, `arg`) inside the `Op`'s own function; a test (`exec::tests::ops_read_inputs_their_types_have`) reads this
+//! file and checks each name against every catalog type that runs as that `Op`, with the kind of input the call reads.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{
+    Config, Event, Graph, IdeogramCond, KleinCond, LanguageModel, Latent, MossCond, Op, SLOW_TOKEN_S, TYPICAL_TOKENS,
+    Value, bad, inpaint_for, preview, same_latents, sampler_and_schedule, start_latent,
+};
+use crate::Engine;
+use crate::Residency;
+use crate::error::{Error, Result};
+use crate::graph::{Arg, Spec};
+use crate::mask::Mask;
+use crate::models::Tiling;
+use crate::models::flux2::vae::Vae as Flux2Vae;
+use crate::models::minimax::{sampler::Sampler, te::TextEncoder, vae::Vae};
+use crate::models::moss;
+use crate::nodes::Kind;
+use crate::tensor::{DType, Tensor};
+use crate::tokenizer::Source;
+
+/// A running node's inputs, by the names its type in the catalog gives them: the values wired in and the literal
+/// settings. Asking for a name the type does not have is an error naming it.
+pub(super) struct Ins<'a> {
+    pub id: u32,
+    pub kind: &'a Kind,
+    pub args: &'a [Arg],
+    /// the wired inputs' values, by position (None where an input is not a wire, or not wired)
+    pub wired: &'a [Option<Value>],
+    pub texts: &'a [String],
+}
+
+impl<'a> Ins<'a> {
+    /// The position of input `name` in the node's type.
+    fn at(&self, name: &str) -> Result<usize> {
+        self.kind.input(name).ok_or_else(|| {
+            bad(format!(
+                "node {}: its type {} has no input {name}",
+                self.id, self.kind.name
+            ))
+        })
+    }
+
+    /// The value wired to input `name`, if one is.
+    pub fn wire(&self, name: &str) -> Result<Option<&'a Value>> {
+        let k = self.at(name)?;
+        Ok(self.wired.get(k).and_then(|v| v.as_ref()))
+    }
+
+    /// The text of input `name`.
+    pub fn text(&self, name: &str) -> Result<String> {
+        match self.args.get(self.at(name)?) {
+            Some(Arg::Text(t)) => Ok(self.texts[*t as usize].clone()),
+            _ => Err(bad(format!("node {}: input {name} is not a text", self.id))),
+        }
+    }
+
+    /// The text of input `name`, or the text wired to its twin (`<name>_text`) while one is.
+    pub fn text_or(&self, name: &str) -> Result<String> {
+        match self.wire(&format!("{name}_text"))? {
+            Some(Value::Text(t)) => Ok(t.as_ref().clone()),
+            _ => self.text(name),
+        }
+    }
+
+    /// The number of input `name`, back from the core's unsigned range to its own.
+    pub fn num(&self, name: &str) -> Result<i64> {
+        let k = self.at(name)?;
+        match (self.args.get(k), &self.kind.inputs[k].1) {
+            (Some(Arg::Num(v)), Spec::Num { lo, .. }) => Ok(*v as i64 + lo),
+            _ => Err(bad(format!("node {}: input {name} is not a number", self.id))),
+        }
+    }
+
+    /// The choice of input `name` (its first if it has none).
+    pub fn choice(&self, name: &str) -> Result<u32> {
+        Ok(match self.args.get(self.at(name)?) {
+            Some(Arg::Enum(c)) => *c,
+            _ => 0,
+        })
+    }
+
+    /// Input `name` as the core sent it.
+    pub fn arg(&self, name: &str) -> Result<&'a Arg> {
+        let k = self.at(name)?;
+        self.args
+            .get(k)
+            .ok_or_else(|| bad(format!("node {}: input {name} is missing", self.id)))
+    }
+}
+
+/// A node running: its inputs, the engine and the settings it runs with, and where its events go.
+pub(super) struct Node<'a> {
+    pub id: u32,
+    pub e: &'a Engine,
+    pub cfg: &'a Config,
+    /// MiniMax-H3's tokenizer (Qwen3's)
+    pub tok: &'a tokenizers::Tokenizer,
+    /// the catalog as frontends see it (a saved image's graph is written against it)
+    pub specs: &'a [pixelago_protocol::NodeTypeSpec],
+    pub g: &'a Graph,
+    pub a: Ins<'a>,
+    pub ev: &'a mut dyn FnMut(Event),
+    pub stop: &'a AtomicBool,
+}
+
+/// The GPU memory a node's VAE pass is to fit in.
+trait Memory {
+    /// What an allocation could have now, in bytes (u64::MAX when that cannot be told).
+    fn available(&self) -> u64;
+    /// Gives what a failed pass allocated back to the driver.
+    fn free(&self);
+}
+
+impl Memory for Engine {
+    fn available(&self) -> u64 {
+        self.dev.available_memory().unwrap_or(u64::MAX)
+    }
+
+    fn free(&self) {
+        let _ = self.dev.synchronize();
+        crate::device::trim_pool(&self.dev.ctx);
+    }
+}
+
+/// Runs `untiled`, a VAE pass over the whole picture, or when it would not fit the GPU's memory, `tiled` with the
+/// first of `tiles` (tile sizes, largest first) that would, and each smaller one after it that finds the memory full.
+/// `need` estimates what the pass takes, whole (None) or in a tile, so a pass that cannot fit is not tried; one the
+/// estimate lets through that finds the memory full anyway is tiled all the same. Models kept on the GPU stay there:
+/// tiles give what a whole pass does, while a model sent off would be loaded again by the next job (a 12 GB card's
+/// decode tiles beside the 9.4 GB diffusion model it samples with). Only a pass whose smallest tiles find the memory
+/// full is the executor's to answer (it sends them off and runs the node again). The result, and the tiles it took if
+/// it tiled.
+fn untiled_or_tiled<T>(
+    mem: &dyn Memory,
+    need: impl Fn(Option<usize>) -> u64,
+    untiled: impl FnOnce() -> Result<T>,
+    tiles: &[usize],
+    mut tiled: impl FnMut(usize) -> Result<T>,
+) -> Result<(T, Option<usize>)> {
+    let mb = |b: u64| b >> 20;
+    let (whole, available) = (need(None), mem.available());
+    let mut full = if whole > available {
+        format!(
+            "a whole pass needs about {} MB, {} MB are free",
+            mb(whole),
+            mb(available)
+        )
+    } else {
+        let t0 = std::time::Instant::now();
+        match untiled() {
+            Err(Error::OutOfMemory(m)) => format!("{m}, {} ms in", t0.elapsed().as_millis()),
+            r => return r.map(|v| (v, None)),
+        }
+    };
+    mem.free();
+    let available = mem.available();
+    let first = tiles
+        .iter()
+        .position(|&t| need(Some(t)) <= available)
+        .unwrap_or(tiles.len().saturating_sub(1));
+    for &t in &tiles[first..] {
+        crate::elog!("pixelago-server: the GPU's memory is too full for a whole VAE pass ({full}): in tiles of {t}");
+        match tiled(t) {
+            Err(Error::OutOfMemory(m)) => {
+                full = m;
+                mem.free();
+            }
+            r => return r.map(|v| (v, Some(t))),
+        }
+    }
+    Err(Error::OutOfMemory(full))
+}
+
+/// The tiles a Decode falls back to when the whole pass does not fit, in latent cells, largest first (smaller ones for
+/// a card too full for the larger); and an Encode image's, in pixels. Tiled passes give what whole ones do.
+const DECODE_TILES: [usize; 4] = [64, 48, 32, 16];
+const ENCODE_TILES: [usize; 3] = [512, 256, 128];
+
+/// Decode (tiled)'s tile size in latent cells of `k` pixels, from its input in pixels.
+fn decode_tile(tile: i64, k: usize) -> usize {
+    tile.max(0) as usize / k
+}
+
+/// A tiled pass's progress, a tile a step, as node `id`'s.
+fn tile_progress(ev: &mut dyn FnMut(Event), id: u32) -> impl FnMut(usize, usize) + '_ {
+    move |done, of| {
+        ev(Event::Progress {
+            node: id,
+            step: done as u32,
+            of: of as u32,
+        })
+    }
+}
+
+/// Tells the person how a Decode or Encode image (`what`) was tiled: that it ran in tiles (of `tiled`'s size in cells
+/// of `k` pixels) because the whole did not fit the GPU's memory, and (`tiling`, as the VAE's last tiled pass took
+/// it) when the computer's memory was too short for exact tiles. Says nothing of a tiled node's exact tiles.
+fn tiled_notice(
+    ev: &mut dyn FnMut(Event),
+    id: u32,
+    what: &str,
+    tiled: Option<usize>,
+    k: usize,
+    tiling: Option<Tiling>,
+) {
+    let text = match (tiled, tiling) {
+        (Some(tile), t) => format!(
+            "Too large to {what} whole in the GPU's memory: done in tiles of {} pixels, {}",
+            tile * k,
+            match t {
+                Some(Tiling::NearExact) => {
+                    "which give nearly the same picture (the computer's memory was too short to keep them exact)."
+                }
+                Some(Tiling::Blended) => {
+                    "blended at their edges, so faint seams may show (the computer's memory was too short for \
+                     exact tiles)."
+                }
+                _ => "which give the same picture.",
+            }
+        ),
+        (None, Some(Tiling::NearExact)) => format!(
+            "The computer's memory was too short for exact tiles: these give nearly the same picture as a whole \
+             {what}."
+        ),
+        (None, Some(Tiling::Blended)) => "The computer's memory was too short for exact tiles: the tiles are \
+                                          blended at their edges, so faint seams may show."
+            .into(),
+        _ => return,
+    };
+    ev(Event::Notice { node: id, text });
+}
+
+/// A VAE that Encode image's nodes encode with: FLUX.1's or FLUX.2's, or Wan 2.1's or Qwen-Image 2.1's.
+enum ImageVae {
+    Flux(Arc<Flux2Vae>),
+    Wan(Arc<crate::models::wan::vae::Vae>),
+}
+
+impl ImageVae {
+    /// The VAE on a wire, if it has an encoder's nodes.
+    fn of(v: Option<&Value>) -> Option<ImageVae> {
+        match v {
+            Some(Value::Flux2Vae(m) | Value::Flux1Vae(m)) => Some(ImageVae::Flux(m.clone())),
+            Some(Value::WanVae(m)) => Some(ImageVae::Wan(m.clone())),
+            _ => None,
+        }
+    }
+
+    /// Pixels a latent cell covers along a side.
+    fn downscale(&self) -> usize {
+        match self {
+            ImageVae::Flux(v) => v.downscale(),
+            ImageVae::Wan(v) => v.downscale(),
+        }
+    }
+
+    /// The GPU memory a whole encode of `h` x `w` pixels takes, in bytes.
+    fn encode_bytes(&self, h: usize, w: usize) -> u64 {
+        match self {
+            ImageVae::Flux(v) => v.encode_bytes(h, w),
+            ImageVae::Wan(v) => v.encode_bytes(h, w),
+        }
+    }
+
+    /// A picture (interleaved F32 RGB in -1..1, sides multiples of `downscale`) to its latent as the model takes it.
+    fn encode(&self, e: &Engine, px: &[f32], w: usize, h: usize) -> Result<Tensor> {
+        match self {
+            ImageVae::Flux(v) => v.encode_f32(e, px, w, h),
+            ImageVae::Wan(v) => v.encode_rgb(e, px, w, h),
+        }
+    }
+
+    /// The tiling the VAE's last tiled pass took.
+    fn tiling(&self) -> Option<Tiling> {
+        match self {
+            ImageVae::Flux(v) => v.tiling(),
+            ImageVae::Wan(v) => v.tiling(),
+        }
+    }
+
+    /// `encode` in tiles of `tile` pixels.
+    fn encode_tiled(
+        &self,
+        e: &Engine,
+        px: &[f32],
+        w: usize,
+        h: usize,
+        tile: usize,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Tensor> {
+        match self {
+            ImageVae::Flux(v) => v.encode_tiled_f32(e, px, w, h, tile, progress),
+            ImageVae::Wan(v) => v.encode_tiled_rgb(e, px, w, h, tile, progress),
+        }
+    }
+}
+
+/// A picture (interleaved 8-bit RGB, `w` x `h`) cropped to the centre to multiples of `cell` pixels, as a VAE takes
+/// it (interleaved F32 in -1..1), with its new width and height.
+fn vae_pixels(rgb: &[u8], w: usize, h: usize, cell: usize) -> Result<(Vec<f32>, usize, usize)> {
+    let (rgb, w, h) = crate::models::tiles::crop_to_cells(rgb, w, h, cell)?;
+    Ok((rgb.iter().map(|&v| v as f32 / 255.0 * 2.0 - 1.0).collect(), w, h))
+}
+
+/// Upscale image's method `i`.
+fn image_method(i: u32) -> crate::scale::Method {
+    crate::scale::IMAGE_METHODS[(i as usize).min(crate::scale::IMAGE_METHODS.len() - 1)].1
+}
+
+/// Upscale latent's method `i`.
+fn latent_method(i: u32) -> crate::scale::Method {
+    crate::scale::LATENT_METHODS[(i as usize).min(crate::scale::LATENT_METHODS.len() - 1)].1
+}
+
+/// The pixels a cell of the latent node `kind`'s family covers along a side (16 for FLUX.2's latents and Qwen-Image
+/// 2.1's, 8 for FLUX.1's and Wan 2.1's).
+fn latent_cell(kind: &str) -> usize {
+    match crate::nodes::family(kind) {
+        Some(crate::formats::FLUX2 | crate::formats::QI21) => 16,
+        _ => 8,
+    }
+}
+
+/// A picture (and its alpha) scaled to `ow` x `oh` by `method`, cut to that shape first with `crop`.
+#[allow(clippy::too_many_arguments)]
+fn scaled_image(
+    rgb: &[u8],
+    alpha: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    ow: usize,
+    oh: usize,
+    method: crate::scale::Method,
+    crop: bool,
+) -> Value {
+    let (mut rgb, mut alpha, mut w, mut h) = (rgb.to_vec(), alpha.map(<[u8]>::to_vec), w, h);
+    if crop {
+        let (x, y, cw, ch) = crate::scale::centre_crop(w, h, ow, oh);
+        let t = crate::models::tiles::Tile { y, x, h: ch, w: cw };
+        rgb = crate::models::tiles::crop_rgb(&rgb, w, t);
+        alpha = alpha.map(|a| {
+            crate::models::tiles::crop(&a.iter().map(|&v| v as f32).collect::<Vec<_>>(), 1, h, w, t)
+                .iter()
+                .map(|&v| v as u8)
+                .collect()
+        });
+        (w, h) = (cw, ch);
+    }
+    let rgb = crate::scale::bytes(&rgb, 3, w, h, ow, oh, method);
+    let alpha = alpha.map(|a| crate::scale::bytes(&a, 1, w, h, ow, oh, method));
+    image_alpha(rgb, alpha, ow as u32, oh as u32)
+}
+
+/// A picture on a wire.
+/// A latent without a mask, as a value.
+fn latent(t: Tensor) -> Value {
+    Value::Latent(t.into())
+}
+
+fn image(rgb: Vec<u8>, w: u32, h: u32) -> Value {
+    image_alpha(rgb, None, w, h)
+}
+
+/// A picture on a wire, with its alpha if it has one.
+fn image_alpha(rgb: Vec<u8>, alpha: Option<Vec<u8>>, w: u32, h: u32) -> Value {
+    Value::Image {
+        rgb: Arc::new(rgb),
+        alpha: alpha.map(Arc::new),
+        w,
+        h,
+    }
+}
+
+/// A sampler's step `k` of `of`: its progress and its preview (if any) told, and an interruption if the job is stopped.
+fn step(
+    ev: &mut dyn FnMut(Event),
+    id: u32,
+    stop: &AtomicBool,
+    k: usize,
+    of: usize,
+    p: Option<moss::sampler::Preview>,
+) -> Result<()> {
+    ev(Event::Progress {
+        node: id,
+        step: k as u32,
+        of: of as u32,
+    });
+    if let Some(p) = p {
+        ev(Event::Preview {
+            node: id,
+            step: k as u32,
+            w: p.w,
+            h: p.h,
+            rgb: p.rgb,
+        });
+    }
+    if stop.load(Ordering::Relaxed) {
+        Err(Error::Interrupted)
+    } else {
+        Ok(())
+    }
+}
+
+impl Node<'_> {
+    /// Runs the node as `op`. `saved`: the count Save image numbers its files by.
+    pub fn run(&mut self, op: Op, saved: &mut u32) -> Result<Vec<Value>> {
+        match op {
+            // the loaders, resolved by their files' families (graph_core::resolve)
+            Op::LoadTextEncoderQwen35 => self.load_language_model(),
+            Op::GenerateText => self.generate_text(),
+            Op::ReplaceText => self.replace_text(),
+            Op::JsonField => self.json_field(),
+            Op::ShowText => self.show_text(),
+            Op::LoadTextEncoderMinimax => self.load_minimax_text_encoder(),
+            Op::LoadDiffusionModelMinimax => self.load_minimax_diffusion(),
+            Op::LoadVAEMinimax => self.load_minimax_vae(),
+            Op::LoadTextEncoderMoss => self.load_moss_text_encoder(),
+            Op::LoadDiffusionModelMoss => self.load_moss_diffusion(),
+            Op::LoadVAEFLUX2 => self.load_flux2_vae(),
+            Op::LoadTextEncoderFLUX2Klein => self.load_qwen3_text_encoder(),
+            Op::LoadDiffusionModelZimage => self.load_zimage_diffusion(),
+            Op::LoadVAEFLUX1 => self.load_flux1_vae(),
+            Op::EncodeTextZimage => self.encode_text_zimage(),
+            Op::EmptyLatentZimage => self.empty_latent_zimage(),
+            Op::SampleZimage => self.sample_zimage(),
+            Op::EncodeImageFLUX1 => self.encode_image_flux1(),
+            Op::DecodeFLUX1 => self.decode_flux1(),
+            Op::LoadDiffusionModelFLUX2Klein => self.load_klein_diffusion(),
+            Op::EncodeTextFLUX2Klein => self.encode_text_klein(),
+            Op::EncodeEditFLUX2Klein => self.encode_edit_klein(),
+            Op::EmptyLatentFLUX2Klein => self.empty_latent_klein(),
+            Op::SampleFLUX2Klein => self.sample_klein(),
+            Op::EncodeTextMinimax => self.encode_text_minimax(),
+            Op::EmptyLatentMinimax => self.empty_latent_minimax(),
+            Op::SampleMinimax => self.sample_minimax(),
+            Op::DecodeMinimax => self.decode_minimax(),
+            Op::SaveImage => self.save_image(saved),
+            Op::EncodeTextMoss => self.encode_text_moss(),
+            Op::EmptyLatentMoss => self.empty_latent_moss(),
+            Op::SampleMoss => self.sample_moss(),
+            Op::EncodeEditMoss => self.encode_edit_moss(),
+            Op::LoadImage => self.load_image(),
+            Op::ControlMOSS => self.control_moss(),
+            Op::LoraFLUX2Klein => self.lora_klein(),
+            Op::LoraZimage => self.lora_zimage(),
+            Op::Attention => self.attention(),
+            Op::LoraMoss => self.lora_moss(),
+            Op::EncodeImageFLUX2 => self.encode_image_flux2(),
+            Op::DecodeFLUX2 => self.decode_flux2(),
+            Op::LoadTextEncoderKrea2 => self.load_krea2_text_encoder(),
+            Op::LoadDiffusionModelKrea2 => self.load_krea2_diffusion(),
+            Op::EncodeTextKrea2 => self.encode_text_krea2(),
+            Op::EmptyLatentKrea2 => self.empty_latent_krea2(),
+            Op::SampleKrea2 => self.sample_krea2(),
+            Op::LoadVAEWan21 => self.load_wan_vae(),
+            Op::DecodeWan21 => self.decode_wan(),
+            Op::LoraKrea2 => self.lora_krea2(),
+            Op::EncodeEditKrea2 => self.encode_edit_krea2(),
+            Op::LoadTextEncoderQi21 => self.load_qi21_text_encoder(),
+            Op::LoadDiffusionModelQi21 => self.load_qi21_diffusion(),
+            Op::EncodeTextQi21 => self.encode_text_qi21(),
+            Op::EmptyLatentQi21 => self.empty_latent_qi21(),
+            Op::SampleQi21 => self.sample_qi21(),
+            Op::LoadVAEQi21 => self.load_wan_vae(),
+            Op::DecodeQi21 => self.decode_wan(),
+            Op::EncodeEditQi21 => self.encode_edit_qi21(),
+            Op::LoraQi21 => self.lora_qi21(),
+            Op::LoraIdeogram => self.lora_ideogram(),
+            Op::DecodeTiledFLUX2 => self.decode_tiled_flux2(),
+            Op::DecodeTiledFLUX1 => self.decode_tiled_flux1(),
+            Op::DecodeTiledWan => self.decode_tiled_wan(),
+            Op::EncodeImageTiledFLUX2 => self.encode_image_tiled_flux2(),
+            Op::EncodeImageTiledFLUX1 => self.encode_image_tiled_flux1(),
+            Op::SetLatentNoiseMask => self.set_latent_noise_mask(),
+            Op::EncodeImageInpaint => self.encode_image_inpaint(),
+            Op::UpscaleImage => self.upscale_image(),
+            Op::UpscaleImageBy => self.upscale_image_by(),
+            Op::UpscaleLatent => self.upscale_latent(),
+            Op::UpscaleLatentBy => self.upscale_latent_by(),
+            Op::EncodeImageWan => self.encode_image_wan(),
+            Op::EncodeImageTiledWan => self.encode_image_tiled_wan(),
+            Op::LoadDiffusionModelSeedVR2 => self.load_seedvr2_diffusion(),
+            Op::LoadVAESeedVR2 => self.load_seedvr2_vae(),
+            Op::DecodeSeedVR2 => self.decode_seedvr2(),
+            Op::DecodeTiledSeedVR2 => self.decode_tiled_seedvr2(),
+            Op::EncodeImageSeedVR2 => self.encode_image_seedvr2(),
+            Op::EncodeImageTiledSeedVR2 => self.encode_image_tiled_seedvr2(),
+            Op::SampleSeedVR2 => self.sample_seedvr2(),
+            Op::SeedVR2Conditioning => self.seedvr2_conditioning(),
+            Op::SeedVR2Preprocess => self.seedvr2_preprocess(),
+            Op::IdeogramMagicPrompt => self.ideogram_magic_prompt(),
+            Op::SeedVR2PostProcess => self.seedvr2_post_process(),
+            Op::PreserveUnchanged => self.preserve_unchanged(),
+            Op::LoadTextEncoderIdeogram => self.load_qi21_text_encoder(),
+            Op::LoadDiffusionModelIdeogram => self.load_ideogram_diffusion(),
+            Op::EncodeTextIdeogram => self.encode_text_ideogram(),
+            Op::EncodeEditIdeogram => self.encode_edit_ideogram(),
+            Op::EmptyLatentIdeogram => self.empty_latent_ideogram(),
+            Op::SampleIdeogram => self.sample_ideogram(),
+        }
+    }
+
+    /// The file input `name` names in the models folder.
+    fn model_file(&self, name: &str) -> Result<std::path::PathBuf> {
+        self.cfg.models_dir.stamped_file(&self.a.text(name)?)
+    }
+
+    // ---- text ----
+
+    fn load_language_model(&mut self) -> Result<Vec<Value>> {
+        let path = self.model_file("file")?;
+        Ok(vec![Value::LanguageModel(Arc::new(LanguageModel::load(
+            self.e, &path,
+        )?))])
+    }
+
+    fn generate_text(&mut self) -> Result<Vec<Value>> {
+        /// Restarts at most (the restart option).
+        const RESTARTS: usize = 3;
+        let a = &self.a;
+        let Some(Value::LanguageModel(m)) = a.wire("language_model")? else {
+            return Err(bad("Generate text: no language model".into()));
+        };
+        let max = a.num("max_tokens")? as usize;
+        // the pictures, through the model's vision tower at their own size (the colours only)
+        let mut pictures = Vec::new();
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, w, h, .. }) = v {
+                let px: Vec<f32> = rgb.iter().map(|v| *v as f32 / 255.0).collect();
+                let seen = m
+                    .vision(self.e)?
+                    .see(self.e, &px, *w as usize, *h as usize, &mut |_, _| Ok(()))?;
+                pictures.push(crate::models::qwen35::generate::Picture {
+                    tokens: seen.tokens,
+                    grid: seen.grid,
+                    key: Some(crate::models::qwen35::generate::picture_key(*w, *h, rgb)),
+                });
+            }
+        }
+        let mut req = crate::models::qwen35::generate::Request {
+            system: a.text_or("system")?,
+            prompt: a.text_or("prompt")?,
+            pictures,
+            thinking: a.choice("thinking")? == 1,
+            max_tokens: max,
+            sampling: crate::models::qwen35::generate::Sampling {
+                greedy: a.choice("sampling")? == 0,
+                temperature: a.num("temperature")? as f32 / 100.0,
+                top_k: a.num("top_k")? as usize,
+                top_p: a.num("top_p")? as f32 / 100.0,
+                min_p: a.num("min_p")? as f32 / 100.0,
+                presence: a.num("presence_penalty")? as f32 / 100.0,
+                seed: a.num("seed")? as u64,
+            },
+            json_guard: a.choice("answer")? == 1,
+            speculate: true,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        // (a generation that crawls, as one on a machine that must read the model from its disk each token, is said to
+        // be slow once, from its first tokens' pace: a person waiting would otherwise think it hung)
+        // (restart: an answer that breaks its line, which a prompt expander's must not, starts again with the next
+        // seed, at most RESTARTS times; the last runs as it goes. Without thinking: a thinking model's reasoning
+        // breaks lines)
+        let restart = a.choice("restart")? == 1 && !req.thinking;
+        let mut t4 = None;
+        let mut warned = false;
+        let seed = req.sampling.seed;
+        let mut attempt = 0;
+        let g = loop {
+            let last = !restart || attempt == RESTARTS;
+            req.sampling.seed = seed.wrapping_add(attempt as u64);
+            let (mut begun, mut broke) = (false, false);
+            let g = crate::models::qwen35::generate::generate(self.e, &m.lm, &m.chat, &req, |k, out| {
+                // (a line break after the answer's first text, or in the token that starts it)
+                if !last {
+                    let s = m.chat.token_text(out[k - 1]);
+                    if let Some(i) = s.find('\n')
+                        && (begun || !s[..i].trim().is_empty())
+                    {
+                        broke = true;
+                        return false;
+                    }
+                    begun |= !s.trim().is_empty();
+                }
+                if k == 4 {
+                    t4 = Some(std::time::Instant::now());
+                }
+                if k == 12
+                    && !warned
+                    && let Some(t) = t4
+                {
+                    let each = t.elapsed().as_secs_f64() / 8.0;
+                    if each > SLOW_TOKEN_S {
+                        warned = true;
+                        let minutes = (each * TYPICAL_TOKENS as f64 / 60.0).ceil();
+                        ev(Event::Notice {
+                            node: id,
+                            text: format!(
+                                "Generating slowly: {each:.1} s a token. The language model does not fit this machine's GPU and free memory together, so each token reads much of it again (from the disk when memory is short). An expansion of about 1,000 tokens takes about {minutes:.0} minutes."
+                            ),
+                        });
+                    }
+                }
+                // (a progress event every 16 tokens)
+                if k % 16 == 0 {
+                    ev(Event::Progress {
+                        node: id,
+                        step: k as u32,
+                        of: max as u32,
+                    });
+                }
+                !stop.load(Ordering::Relaxed)
+            })?;
+            if stop.load(Ordering::Relaxed) {
+                return Err(Error::Interrupted);
+            }
+            if !broke {
+                break g;
+            }
+            attempt += 1;
+            ev(Event::Notice {
+                node: id,
+                text: format!(
+                    "Generating again with seed {}: the answer broke its line, as one that second-guesses itself does (attempt {} of {}).",
+                    seed.wrapping_add(attempt as u64),
+                    attempt + 1,
+                    RESTARTS + 1
+                ),
+            });
+        };
+        Ok(vec![Value::Text(Arc::new(g.answer)), Value::Text(Arc::new(g.thinking))])
+    }
+
+    /// Ideogram 4.6's magic prompt (models::ideogram::magic): its caption and the brief it wrote first.
+    fn ideogram_magic_prompt(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let Some(Value::KleinTextEncoder(te)) = a.wire("text_encoder")? else {
+            return Err(bad("Magic prompt: no text encoder".into()));
+        };
+        let request = a.text_or("prompt")?;
+        if request.trim().is_empty() {
+            return Err(bad("Magic prompt: no request".into()));
+        }
+        let size = match a.wire("latent")? {
+            Some(Value::Latent(l)) => {
+                let d = &l.t.shape.0;
+                (d.len() >= 2).then(|| (d[d.len() - 1], d[d.len() - 2]))
+            }
+            _ => None,
+        };
+        let max = a.num("max_tokens")? as usize;
+        let s = crate::models::ideogram::magic::sampling(a.num("seed")? as u64);
+        // an edit's references, in 0..1 (the colours only)
+        let mut pics: Vec<(Vec<f32>, usize, usize)> = Vec::new();
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, w, h, .. }) = v {
+                pics.push((
+                    rgb.iter().map(|v| *v as f32 / 255.0).collect(),
+                    *w as usize,
+                    *h as usize,
+                ));
+            }
+        }
+        let resident = te.resident();
+        // (PIXELAGO_GEN_PROFILE: the node's own parts timed, each waiting for the GPU and the weight store)
+        let prof = std::env::var_os("PIXELAGO_GEN_PROFILE").is_some();
+        let mut t = std::time::Instant::now();
+        let mut lap = |what: &str| {
+            if prof {
+                let _ = self.e.weights.ready();
+                let _ = self.e.dev.synchronize();
+                crate::elog!(
+                    "magic prompt profile: {what} {:.0} ms ({})",
+                    t.elapsed().as_secs_f64() * 1e3,
+                    crate::weights::fetch_times()
+                );
+                t = std::time::Instant::now();
+            }
+        };
+        lap("before the LoRA (the encoder's own fetches)");
+        let mut lora = crate::models::qwen3::generate::Lora::load(self.e, self.model_file("lora")?, te)?;
+        lap("LoRA loaded");
+        lora.merge(self.e, te)?;
+        let kept = lora.hold(self.e, te)?;
+        lap("head and LoRA held");
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        let mut progress = |k: usize, n: usize, answers: usize| {
+            // (progress through the answers, each counted against its most)
+            if n.is_multiple_of(16) {
+                ev(Event::Progress {
+                    node: id,
+                    step: (k * max + n) as u32,
+                    of: (answers * max) as u32,
+                });
+            }
+            !stop.load(Ordering::Relaxed)
+        };
+        let out = if pics.is_empty() {
+            crate::models::ideogram::magic::expand(self.e, te, &lora, &request, size, &s, max, |k, n| progress(k, n, 2))
+        } else {
+            let refs: Vec<(&[f32], usize, usize)> = pics.iter().map(|(p, w, h)| (p.as_slice(), *w, *h)).collect();
+            crate::models::ideogram::magic::edit(self.e, te, &lora, &request, &refs, &s, max, |n| progress(0, n, 1))
+                .map(|c| (String::new(), c))
+        };
+        lap("generations");
+        drop(kept);
+        lora.free(self.e)?;
+        drop(pics);
+        // (a generation with no room beside the resident encoder let go of its residency: it goes back on the GPU
+        // now that the LoRA and the generation's memory are freed, or streams if it no longer fits)
+        if resident && !te.resident() {
+            crate::device::trim_pool(&self.e.dev.ctx);
+            if let Err(err) = te.make_resident(self.e) {
+                crate::elog!("pixelago-server: the text encoder streams from now on ({err})");
+            }
+        }
+        lap("LoRA freed (and the encoder resident again)");
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Interrupted);
+        }
+        let (brief, caption) = out?;
+        Ok(vec![Value::Text(Arc::new(caption)), Value::Text(Arc::new(brief))])
+    }
+
+    fn replace_text(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (t, find, rep) = (a.text_or("text")?, a.text("find")?, a.text_or("replace")?);
+        let out = if find.is_empty() { t } else { t.replace(&find, &rep) };
+        Ok(vec![Value::Text(Arc::new(out))])
+    }
+
+    fn json_field(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Text(t)) = self.a.wire("json")? else {
+            return Err(bad("Read JSON field: no text".into()));
+        };
+        let key = self.a.text("key")?;
+        let v: serde_json::Value = serde_json::from_str(t.trim())
+            .map_err(|err| bad(format!("Read JSON field: the text is not JSON ({err}): {}", preview(t))))?;
+        let f = v
+            .get(&key)
+            .ok_or_else(|| bad(format!("Read JSON field: no field {key} in {}", preview(t))))?;
+        let out = match f {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        Ok(vec![Value::Text(Arc::new(out))])
+    }
+
+    fn show_text(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Text(t)) = self.a.wire("text")? else {
+            return Err(bad("Show text: no text".into()));
+        };
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: t.as_ref().clone(),
+        });
+        Ok(vec![])
+    }
+
+    // ---- loaders ----
+
+    fn load_minimax_text_encoder(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::TextEncoder(Arc::new(TextEncoder::load_as(
+            self.e,
+            self.model_file("file")?,
+            Residency::Park,
+        )?))])
+    }
+
+    fn load_minimax_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::Diffusion(Arc::new(Sampler::load_as(
+            self.e,
+            self.model_file("file")?,
+            Residency::Park,
+            Residency::Park,
+        )?))])
+    }
+
+    fn load_minimax_vae(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::Vae(Arc::new(Vae::load_as(
+            self.e,
+            self.model_file("file")?,
+            Residency::Park,
+        )?))])
+    }
+
+    fn load_moss_text_encoder(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::MossTextEncoder(Arc::new(moss::te::TextEncoder::load_as(
+            self.e,
+            self.model_file("file")?,
+            Source::Qwen35,
+            Residency::Park,
+        )?))])
+    }
+
+    fn load_moss_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::MossDiffusion(Arc::new(moss::dit::Dit::load_as(
+            self.e,
+            self.model_file("file")?,
+            Residency::Park,
+        )?))])
+    }
+
+    fn load_flux2_vae(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::Flux2Vae(Arc::new(Flux2Vae::load_as(
+            self.e,
+            self.model_file("file")?,
+            false,
+            Residency::Park,
+        )?))])
+    }
+
+    /// FLUX.2 Klein's text encoder (Qwen3 8B), or Qwen3 4B (Klein 4B's and Z-Image's)
+    fn load_qwen3_text_encoder(&mut self) -> Result<Vec<Value>> {
+        use crate::models::qwen3::te::{TextEncoder as Qwen3, Use};
+        // Qwen3 4B serves Klein 4B and Z-Image: the layers both read
+        let layers = if self.a.kind.name == "LoadTextEncoder·Qwen3 4B" {
+            Use::Klein.layers().max(Use::ZImage.layers())
+        } else {
+            Use::Klein.layers()
+        };
+        Ok(vec![Value::KleinTextEncoder(Arc::new(Qwen3::load_as(
+            self.e,
+            self.model_file("file")?,
+            Source::Qwen3,
+            Residency::Park,
+            layers,
+        )?))])
+    }
+
+    fn load_zimage_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::ZImageDiffusion(Arc::new(
+            crate::models::zimage::dit::Dit::load_as(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    fn load_flux1_vae(&mut self) -> Result<Vec<Value>> {
+        // (its convolutions in TF32: faster than F32)
+        let vae = Flux2Vae::load_as(self.e, self.model_file("file")?, true, Residency::Park)?;
+        if !vae.is_flux1() {
+            return Err(bad("Load VAE: not the FLUX.1 VAE".into()));
+        }
+        Ok(vec![Value::Flux1Vae(Arc::new(vae))])
+    }
+
+    fn load_klein_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::KleinDiffusion(Arc::new(
+            crate::models::flux2::dit::Dit::load_as(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    fn load_image(&mut self) -> Result<Vec<Value>> {
+        let name = self.a.text("image")?;
+        let path = self.cfg.input_dir.stamped_file(&name)?;
+        let bytes = std::fs::read(&path).map_err(|err| bad(format!("LoadImage: {}: {err}", path.display())))?;
+        let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes)?;
+        let mask = Mask::from_alpha(alpha.as_deref(), w as usize, h as usize);
+        Ok(vec![image_alpha(rgb, alpha, w, h), Value::Mask(Arc::new(mask))])
+    }
+
+    // ---- inpainting ----
+
+    fn set_latent_noise_mask(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Latent(lat)), Some(Value::Mask(m))) = (self.a.wire("latent")?, self.a.wire("mask")?) else {
+            return Err(bad("Set latent noise mask: missing inputs".into()));
+        };
+        Ok(vec![Value::Latent(Latent {
+            t: lat.t.clone(),
+            mask: Some(m.clone()),
+        })])
+    }
+
+    /// Encode image for inpaint: the picture and its mask cropped to the centre to multiples of the latent's cell,
+    /// the pixels under the mask greyed out and encoded, and the mask grown and given to the latent.
+    fn encode_image_inpaint(&mut self) -> Result<Vec<Value>> {
+        let (Some(vae), Some(Value::Image { rgb, w, h, .. }), Some(Value::Mask(m))) = (
+            ImageVae::of(self.a.wire("vae")?),
+            self.a.wire("image")?,
+            self.a.wire("mask")?,
+        ) else {
+            return Err(bad("Encode image for inpaint: missing inputs".into()));
+        };
+        let (w, h) = (*w as usize, *h as usize);
+        let cell = vae.downscale();
+        let (cw, ch) = (w / cell * cell, h / cell * cell);
+        if cw == 0 || ch == 0 {
+            return Err(bad(format!(
+                "Encode image for inpaint: the picture is {w} x {h}, smaller than {cell} x {cell}"
+            )));
+        }
+        let t = crate::models::tiles::Tile {
+            y: (h % cell) / 2,
+            x: (w % cell) / 2,
+            h: ch,
+            w: cw,
+        };
+        let m = m.resized(w, h).crop(t.x, t.y, cw, ch);
+        let px = crate::mask::greyed(&crate::models::tiles::crop_rgb(rgb, w, t), &m);
+        let grown = m.grown(self.a.num("grow_mask_by")? as usize);
+        Ok(vec![Value::Latent(Latent {
+            t: self.encode_px(&vae, &px, cw, ch)?,
+            mask: Some(Arc::new(grown)),
+        })])
+    }
+
+    /// Encode image with a Wan 2.1 or Qwen-Image 2.1 VAE: the picture cropped to the centre to multiples of the
+    /// latent's cell and encoded, whole or (when the GPU's memory is short) in tiles.
+    fn encode_image_wan(&mut self) -> Result<Vec<Value>> {
+        let (Some(vae), Some(Value::Image { rgb, w, h, .. })) =
+            (ImageVae::of(self.a.wire("vae")?), self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image: missing inputs".into()));
+        };
+        let (px, w, h) = vae_pixels(rgb, *w as usize, *h as usize, vae.downscale())?;
+        Ok(vec![latent(self.encode_px(&vae, &px, w, h)?)])
+    }
+
+    fn encode_image_tiled_wan(&mut self) -> Result<Vec<Value>> {
+        let (Some(vae), Some(Value::Image { rgb, w, h, .. })) =
+            (ImageVae::of(self.a.wire("vae")?), self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image (tiled): missing inputs".into()));
+        };
+        let (px, w, h) = vae_pixels(rgb, *w as usize, *h as usize, vae.downscale())?;
+        let tile = self.a.num("tile_size")? as usize;
+        let lat = vae.encode_tiled(self.e, &px, w, h, tile, &mut tile_progress(self.ev, self.id))?;
+        tiled_notice(self.ev, self.id, "encode", None, 1, vae.tiling());
+        Ok(vec![latent(lat)])
+    }
+
+    /// A picture given as the VAE takes it (interleaved F32 RGB in -1..1, sides multiples of its cell) encoded to its
+    /// latent, whole or, when that would not fit the GPU's memory, in tiles of 512 pixels (smaller ones on a card too
+    /// full for those).
+    fn encode_px(&mut self, vae: &ImageVae, px: &[f32], w: usize, h: usize) -> Result<Tensor> {
+        let (e, id) = (self.e, self.id);
+        let ev = &mut *self.ev;
+        let (lat, tiled) = untiled_or_tiled(
+            e,
+            |t| match t {
+                None => vae.encode_bytes(h, w),
+                Some(tile) => vae.encode_bytes(tile, tile),
+            },
+            || vae.encode(e, px, w, h),
+            &ENCODE_TILES,
+            |tile| vae.encode_tiled(e, px, w, h, tile, &mut tile_progress(ev, id)),
+        )?;
+        tiled_notice(self.ev, id, "encode", tiled, 1, vae.tiling());
+        Ok(lat)
+    }
+
+    // ---- scaling ----
+
+    /// Upscale image: to a width and height (a side of 0 following the other's scale), cut to that shape first or
+    /// stretched to it.
+    fn upscale_image(&mut self) -> Result<Vec<Value>> {
+        let Some(img @ Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
+            return Err(bad("Upscale image: no image".into()));
+        };
+        let (w, h) = (*w as usize, *h as usize);
+        let want = (self.a.num("width")? as usize, self.a.num("height")? as usize);
+        let Some((ow, oh)) = crate::scale::size_to(w, h, want.0, want.1, 1) else {
+            return Ok(vec![img.clone()]);
+        };
+        let crop = self.a.choice("crop")? == 1;
+        let method = image_method(self.a.choice("upscale_method")?);
+        Ok(vec![scaled_image(
+            rgb,
+            alpha.as_deref().map(|a| a.as_slice()),
+            w,
+            h,
+            ow,
+            oh,
+            method,
+            crop,
+        )])
+    }
+
+    /// Upscale image by: each side times a factor.
+    fn upscale_image_by(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
+            return Err(bad("Upscale image by: no image".into()));
+        };
+        let (w, h) = (*w as usize, *h as usize);
+        let (ow, oh) = crate::scale::size_by(w, h, self.a.num("scale_by")? as f64 / 100.0);
+        if ow == 0 || oh == 0 {
+            return Err(bad(format!("Upscale image by: {w} x {h} scaled to {ow} x {oh}")));
+        }
+        let method = image_method(self.a.choice("upscale_method")?);
+        Ok(vec![scaled_image(
+            rgb,
+            alpha.as_deref().map(|a| a.as_slice()),
+            w,
+            h,
+            ow,
+            oh,
+            method,
+            false,
+        )])
+    }
+
+    /// Upscale latent: to a width and height in pixels (a side of 0 following the other's scale; at least 64),
+    /// each divided by the pixels a latent cell covers, cut to that shape first or stretched to it. The latent's mask
+    /// goes with it (Sample scales it to the latent).
+    fn upscale_latent(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Latent(lat)) = self.a.wire("latent")? else {
+            return Err(bad("Upscale latent: no latent".into()));
+        };
+        let k = latent_cell(self.a.kind.name);
+        let [_, lh, lw] = lat.shape.dims3("latent")?;
+        let want = (self.a.num("width")? as usize, self.a.num("height")? as usize);
+        let Some((pw, ph)) = crate::scale::size_to(lw * k, lh * k, want.0, want.1, 64) else {
+            return Ok(vec![Value::Latent(lat.clone())]);
+        };
+        let crop = self.a.choice("crop")? == 1;
+        let method = latent_method(self.a.choice("upscale_method")?);
+        self.scaled_latent(lat, pw / k, ph / k, method, crop)
+    }
+
+    /// Upscale latent by: each side of the latent times a factor.
+    fn upscale_latent_by(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Latent(lat)) = self.a.wire("latent")? else {
+            return Err(bad("Upscale latent by: no latent".into()));
+        };
+        let [_, lh, lw] = lat.shape.dims3("latent")?;
+        let (ow, oh) = crate::scale::size_by(lw, lh, self.a.num("scale_by")? as f64 / 100.0);
+        let method = latent_method(self.a.choice("upscale_method")?);
+        self.scaled_latent(lat, ow, oh, method, false)
+    }
+
+    /// `lat` scaled to `ow` x `oh` cells by `method` (cut to that shape first with `crop`), its mask kept.
+    fn scaled_latent(
+        &self,
+        lat: &Latent,
+        ow: usize,
+        oh: usize,
+        method: crate::scale::Method,
+        crop: bool,
+    ) -> Result<Vec<Value>> {
+        let [c, h, w] = lat.shape.dims3("latent")?;
+        if ow == 0 || oh == 0 {
+            return Err(bad(format!("Upscale latent: {w} x {h} cells scaled to {ow} x {oh}")));
+        }
+        let mut v = lat.to_f32()?;
+        let (mut w, mut h) = (w, h);
+        if crop {
+            let (x, y, cw, ch) = crate::scale::centre_crop(w, h, ow, oh);
+            v = crate::models::tiles::crop(&v, c, h, w, crate::models::tiles::Tile { y, x, h: ch, w: cw });
+            (w, h) = (cw, ch);
+        }
+        let out = match method {
+            crate::scale::Method::Bislerp => crate::scale::bislerp(&v, c, h, w, oh, ow),
+            m => crate::scale::planes(&v, c, h, w, oh, ow, m),
+        };
+        Ok(vec![Value::Latent(Latent {
+            t: Tensor::from_f32(&self.e.dev, [c, oh, ow], &out)?,
+            mask: lat.mask.clone(),
+        })])
+    }
+
+    // ---- Z-Image ----
+
+    fn encode_text_zimage(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::KleinTextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        Ok(vec![Value::ZImageConditioning(te.encode_for(
+            self.e,
+            &self.a.text_or("prompt")?,
+            crate::models::qwen3::te::Use::ZImage,
+        )?)])
+    }
+
+    fn empty_latent_zimage(&mut self) -> Result<Vec<Value>> {
+        // an image wired: its size, in multiples of 16
+        let (w, h) = match self.a.wire("image")? {
+            Some(Value::Image { w, h, .. }) => (*w as usize / 16 * 16, *h as usize / 16 * 16),
+            _ => (self.a.num("width")? as usize, self.a.num("height")? as usize),
+        };
+        if w % 16 != 0 || h % 16 != 0 || w == 0 || h == 0 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; Z-Image takes sides that are multiples of 16"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [crate::models::zimage::dit::CH, h / 8, w / 8],
+        )?)])
+    }
+
+    fn sample_zimage(&mut self) -> Result<Vec<Value>> {
+        use crate::models::zimage::sampler as zs;
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::ZImageDiffusion(dit)), Some(Value::ZImageConditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg = match a.wire("negative")? {
+            Some(Value::ZImageConditioning(c)) => Some(c),
+            _ => None,
+        };
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        let seed = a.num("seed")? as u32;
+        let x = zs::noise(e, lh, lw, seed)?;
+        let inpaint = inpaint_for(e, lat0, &x)?;
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &zs::SAMPLING,
+            Some(crate::formats::ZIMAGE),
+            a.num("steps")? as usize,
+            lw * 8 * lh * 8,
+        )?;
+        if !start_latent(e, &x, lat0, &sig)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        let g = zs::Guidance {
+            inpaint: inpaint.as_ref(),
+            cond: pos,
+            uncond: neg,
+            cfg: a.num("cfg")? as f32 / 100.0,
+            preview: true,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        zs::sample(
+            e,
+            dit,
+            kind,
+            &g,
+            &x,
+            &sig,
+            |i| zs::step_noise(e, &x, seed, i),
+            |k, of, _, p| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: x,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    fn lora_zimage(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::ZImageDiffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let path = self.model_file("lora")?;
+        // (merged in the model's format: an fp8 or int8 model keeps its speed and memory)
+        let keep = true;
+        Ok(vec![Value::ZImageDiffusion(Arc::new(dit.with_lora(
+            self.e,
+            &path,
+            self.a.num("strength")? as f32 / 100.0,
+            keep,
+        )?))])
+    }
+
+    // ---- Krea 2 ----
+
+    /// Krea 2's text encoder (Qwen3-VL 4B's language model), with the Qwen3 tokenizer (Qwen3-VL's is the same)
+    fn load_krea2_text_encoder(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::KleinTextEncoder(Arc::new(
+            crate::models::qwen3::te::TextEncoder::load_krea2(
+                self.e,
+                self.model_file("file")?,
+                Source::Qwen3,
+                Residency::Park,
+            )?,
+        ))])
+    }
+
+    fn load_krea2_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::Krea2Diffusion(Arc::new(
+            crate::models::krea2::dit::Dit::load_as(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    fn encode_text_krea2(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::KleinTextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        Ok(vec![Value::Krea2Conditioning(Arc::new(crate::exec::Krea2Cond {
+            ctx: te.encode_for(self.e, &self.a.text_or("prompt")?, crate::models::qwen3::te::Use::Krea2)?,
+            refs: vec![],
+        }))])
+    }
+
+    fn empty_latent_krea2(&mut self) -> Result<Vec<Value>> {
+        // an image wired: its shape at about 1 MP (Krea 2's size; a large photo would otherwise ask for a picture
+        // many times that), in multiples of 16
+        let (w, h) = match self.a.wire("image")? {
+            Some(Value::Image { w, h, .. }) => {
+                let (sw, sh) = crate::resize::megapixel_size(*w as usize, *h as usize, 1.0);
+                (sw / 16 * 16, sh / 16 * 16)
+            }
+            _ => (self.a.num("width")? as usize, self.a.num("height")? as usize),
+        };
+        if w % 16 != 0 || h % 16 != 0 || w == 0 || h == 0 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; Krea 2 takes sides that are multiples of 16"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [crate::models::krea2::dit::CH, h / 8, w / 8],
+        )?)])
+    }
+
+    fn sample_krea2(&mut self) -> Result<Vec<Value>> {
+        use crate::models::krea2::sampler as ks;
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::Krea2Diffusion(dit)), Some(Value::Krea2Conditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg = match a.wire("negative")? {
+            Some(Value::Krea2Conditioning(c)) => Some(c),
+            _ => None,
+        };
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        let seed = a.num("seed")? as u32;
+        let x = ks::noise(e, lh, lw, seed)?;
+        let inpaint = inpaint_for(e, lat0, &x)?;
+        let no_refs: &[Tensor] = &[];
+        // the shift: the model's own, or with style pictures worked out from the image's size
+        let sampling = ks::sampling_for(lw * 8, lh * 8, !pos.refs.is_empty());
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &sampling,
+            Some(crate::formats::KREA2),
+            a.num("steps")? as usize,
+            lw * 8 * lh * 8,
+        )?;
+        if !start_latent(e, &x, lat0, &sig)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        let g = ks::Guidance {
+            inpaint: inpaint.as_ref(),
+            cond: &pos.ctx,
+            refs: &pos.refs,
+            uncond: neg.map(|c| &c.ctx),
+            uncond_refs: neg.map_or(no_refs, |c| &c.refs),
+            sampling,
+            cfg: a.num("cfg")? as f32 / 100.0,
+            preview: true,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        ks::sample(
+            e,
+            dit,
+            kind,
+            &g,
+            &x,
+            &sig,
+            |i| ks::step_noise(e, &x, seed, i),
+            |k, of, _, p| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: x,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    /// Krea 2's encode with pictures: each picture seen by the text encoder's vision tower (scaled to about 384 x 384)
+    /// beside the prompt, and encoded by the VAE (scaled to about 1024 x 1024, sides multiples of 8) as a reference
+    /// latent.
+    fn encode_edit_krea2(&mut self) -> Result<Vec<Value>> {
+        use crate::models::qwen3::vision;
+        let a = &self.a;
+        let (Some(Value::KleinTextEncoder(te)), Some(Value::WanVae(vae))) = (a.wire("text_encoder")?, a.wire("vae")?)
+        else {
+            return Err(bad("Encode edit: missing inputs".into()));
+        };
+        let tower = te.vision(self.e)?;
+        let (mut seen, mut refs) = (vec![], vec![]);
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, w, h, .. }) = v {
+                let (w, h) = (*w as usize, *h as usize);
+                let px: Vec<f32> = rgb.iter().map(|v| *v as f32 / 255.0).collect();
+                let (vw, vh) = vision::scaled_size(w, h, vision::PIXELS, 1);
+                seen.push(
+                    tower.see(self.e, &vision::area_scale(&px, w, h, vw, vh), vw, vh, &mut |_, _| {
+                        Ok(())
+                    })?,
+                );
+                let (pw, ph) = vision::scaled_size(w, h, 1024 * 1024, 8);
+                let s = vision::area_scale(&px, w, h, pw, ph);
+                let mut chw = vec![0f32; 3 * pw * ph];
+                for c in 0..3 {
+                    for q in 0..pw * ph {
+                        chw[c * pw * ph + q] = s[q * 3 + c] * 2.0 - 1.0;
+                    }
+                }
+                let z = vae.encode_f32(self.e, &Tensor::from_f32(&self.e.dev, [3, ph, pw], &chw)?)?;
+                refs.push(crate::models::wan::vae::Vae::to_model(self.e, &z)?);
+            }
+        }
+        let ctx = te.encode_krea2_pictures(self.e, &a.text_or("prompt")?, &seen, None)?;
+        Ok(vec![Value::Krea2Conditioning(Arc::new(crate::exec::Krea2Cond {
+            ctx,
+            refs,
+        }))])
+    }
+
+    fn lora_krea2(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Krea2Diffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let path = self.model_file("lora")?;
+        // (merged in the model's format: an fp8 or int8 model keeps its speed and memory)
+        let keep = true;
+        Ok(vec![Value::Krea2Diffusion(Arc::new(dit.with_lora(
+            self.e,
+            &path,
+            self.a.num("strength")? as f32 / 100.0,
+            keep,
+        )?))])
+    }
+
+    // ---- Qwen-Image 2.1 ----
+
+    /// Qwen-Image 2.1's text encoder (Qwen3-VL 8B's language model), with the Qwen3 tokenizer (Qwen3-VL's is the same)
+    fn load_qi21_text_encoder(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::KleinTextEncoder(Arc::new(
+            crate::models::qwen3::te::TextEncoder::load_qi21(
+                self.e,
+                self.model_file("file")?,
+                Source::Qwen3,
+                Residency::Park,
+            )?,
+        ))])
+    }
+
+    fn load_qi21_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::Qi21Diffusion(Arc::new(
+            crate::models::qi21::dit::Dit::load_as(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    fn lora_qi21(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Qi21Diffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let path = self.model_file("lora")?;
+        // (merged into bf16: its 8-step LoRA changes each weight by about 0.1 %, less than
+        // an int8 step, so kept int8 it would round away)
+        let keep = false;
+        Ok(vec![Value::Qi21Diffusion(Arc::new(dit.with_lora(
+            self.e,
+            &path,
+            self.a.num("strength")? as f32 / 100.0,
+            keep,
+        )?))])
+    }
+
+    fn encode_text_qi21(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::KleinTextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        // (an empty prompt a space)
+        let prompt = self.a.text_or("prompt")?;
+        let prompt = if prompt.is_empty() { " ".to_string() } else { prompt };
+        Ok(vec![Value::Qi21Conditioning(Arc::new(
+            crate::models::qi21::Cond::text(te.encode_for(
+                self.e,
+                &prompt,
+                crate::models::qwen3::te::Use::QwenImage21,
+            )?),
+        ))])
+    }
+
+    fn empty_latent_qi21(&mut self) -> Result<Vec<Value>> {
+        use crate::models::qi21::sampler::DOWNSCALE;
+        // an image wired: its size as Encode edit scales it (about 1 MP, sides multiples of 32), the edit's latent
+        let (w, h) = match self.a.wire("image")? {
+            Some(Value::Image { w, h, .. }) => crate::models::qi21::edit_size(*w as usize, *h as usize, 1024),
+            _ => (self.a.num("width")? as usize, self.a.num("height")? as usize),
+        };
+        if w % DOWNSCALE != 0 || h % DOWNSCALE != 0 || w == 0 || h == 0 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; Qwen-Image 2.1 takes sides that are multiples of {DOWNSCALE}"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [crate::models::qi21::dit::CH, h / DOWNSCALE, w / DOWNSCALE],
+        )?)])
+    }
+
+    fn sample_qi21(&mut self) -> Result<Vec<Value>> {
+        use crate::models::qi21::sampler as qs;
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::Qi21Diffusion(dit)), Some(Value::Qi21Conditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg = match a.wire("negative")? {
+            Some(Value::Qi21Conditioning(c)) => Some(c),
+            _ => None,
+        };
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        let seed = a.num("seed")? as u32;
+        let x = qs::noise(e, lh, lw, seed)?;
+        let inpaint = inpaint_for(e, lat0, &x)?;
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &qs::SAMPLING,
+            Some(crate::formats::QI21),
+            a.num("steps")? as usize,
+            lw * qs::DOWNSCALE * lh * qs::DOWNSCALE,
+        )?;
+        if !start_latent(e, &x, lat0, &sig)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        let g = qs::Guidance {
+            inpaint: inpaint.as_ref(),
+            cond: pos,
+            uncond: neg.map(|v| &**v),
+            sampling: qs::SAMPLING,
+            cfg: a.num("cfg")? as f32 / 100.0,
+            preview: true,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        qs::sample(
+            e,
+            dit,
+            kind,
+            &g,
+            &x,
+            &sig,
+            |i| qs::step_noise(e, &x, seed, i),
+            |k, of, _, p| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: x,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    /// Qwen-Image 2.1's encode with pictures, with its VAE: each picture scaled to about 1 MP (sides multiples of 32,
+    /// lanczos), seen by the text encoder's vision tower (alpha over white) and encoded by the VAE (RGBA) as a
+    /// reference latent; the vision tokens dropped from the conditioning, each latent spliced in at its slot.
+    fn encode_edit_qi21(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (Some(Value::KleinTextEncoder(te)), Some(Value::WanVae(vae))) = (a.wire("text_encoder")?, a.wire("vae")?)
+        else {
+            return Err(bad("Encode edit: missing inputs".into()));
+        };
+        let tower = te.vision(self.e)?;
+        let (mut seen, mut refs) = (vec![], vec![]);
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, alpha, w, h }) = v {
+                let (w, h) = (*w as usize, *h as usize);
+                let (rw, rh) = crate::models::qi21::edit_size(w, h, 1024);
+                let scale = |px: &[u8]| {
+                    if (rw, rh) == (w, h) {
+                        px.to_vec()
+                    } else {
+                        crate::resize::lanczos_rgb(px, w, h, rw, rh)
+                    }
+                };
+                let rgb = scale(rgb);
+                // (the alpha scaled as the colours are: as a grey picture, one channel kept)
+                let alpha: Option<Vec<u8>> = alpha.as_ref().map(|al| {
+                    let grey: Vec<u8> = al.iter().flat_map(|&v| [v, v, v]).collect();
+                    scale(&grey).chunks(3).map(|p| p[0]).collect()
+                });
+                let px: Vec<f32> = match &alpha {
+                    Some(al) => rgb
+                        .chunks(3)
+                        .zip(al)
+                        .flat_map(|(c, &al)| {
+                            let k = al as f32 / 255.0;
+                            c.iter()
+                                .map(move |&v| v as f32 / 255.0 * k + (1.0 - k))
+                                .collect::<Vec<f32>>()
+                        })
+                        .collect(),
+                    None => rgb.iter().map(|v| *v as f32 / 255.0).collect(),
+                };
+                seen.push(tower.see(self.e, &px, rw, rh, &mut |_, _| Ok(()))?);
+                refs.push(crate::models::qi21::encode_picture(
+                    self.e,
+                    vae,
+                    &rgb,
+                    alpha.as_deref(),
+                    rw,
+                    rh,
+                )?);
+            }
+        }
+        let (ctx, slots) = te.encode_qi21_pictures(self.e, &a.text_or("prompt")?, &seen, false, None)?;
+        Ok(vec![Value::Qi21Conditioning(Arc::new(crate::models::qi21::Cond {
+            ctx,
+            refs,
+            slots,
+        }))])
+    }
+
+    // ---- Wan 2.1's latents (Krea 2's), and Qwen-Image 2.1's (the Wan 2.2 layout) ----
+
+    fn load_wan_vae(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::WanVae(Arc::new(crate::models::wan::vae::Vae::load(
+            self.e,
+            self.model_file("file")?,
+            false,
+        )?))])
+    }
+
+    fn decode_wan(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::WanVae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?) else {
+            return Err(bad("Decode: missing inputs".into()));
+        };
+        let [_, h, w] = lat.shape.dims3("latent")?;
+        let k = vae.downscale();
+        let (e, id) = (self.e, self.id);
+        let ev = &mut *self.ev;
+        let ((rgb, alpha, w, h), tiled) = untiled_or_tiled(
+            e,
+            |t| match t {
+                None => vae.decode_bytes(h * k, w * k),
+                Some(tile) => vae.decode_bytes(tile * k, tile * k),
+            },
+            || vae.decode_rgba(e, lat),
+            &DECODE_TILES,
+            |tile| vae.decode_tiled_rgba(e, lat, tile, &mut tile_progress(ev, id)),
+        )?;
+        tiled_notice(self.ev, id, "decode", tiled, k, vae.tiling());
+        Ok(vec![image_alpha(rgb, alpha, w, h)])
+    }
+
+    fn decode_tiled_wan(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::WanVae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?) else {
+            return Err(bad("Decode (tiled): missing inputs".into()));
+        };
+        let tile = decode_tile(self.a.num("tile_size")?, vae.downscale());
+        let (rgb, alpha, w, h) = vae.decode_tiled_rgba(self.e, lat, tile, &mut tile_progress(self.ev, self.id))?;
+        tiled_notice(self.ev, self.id, "decode", None, 1, vae.tiling());
+        Ok(vec![image_alpha(rgb, alpha, w, h)])
+    }
+
+    // ---- SeedVR2 ----
+
+    fn load_seedvr2_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::SeedVR2Diffusion(Arc::new(
+            crate::models::seedvr2::dit::Dit::load_as(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    fn load_seedvr2_vae(&mut self) -> Result<Vec<Value>> {
+        let vae = Flux2Vae::load_as(self.e, self.model_file("file")?, true, Residency::Park)?;
+        if !vae.is_seedvr2() {
+            return Err(bad("Load VAE: not SeedVR2's VAE".into()));
+        }
+        Ok(vec![Value::SeedVR2Vae(Arc::new(vae))])
+    }
+
+    fn decode_seedvr2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::SeedVR2Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("Decode: missing inputs".into()));
+        };
+        self.decode_flux(vae, lat)
+    }
+
+    fn decode_tiled_seedvr2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::SeedVR2Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("Decode (tiled): missing inputs".into()));
+        };
+        let tile = decode_tile(self.a.num("tile_size")?, vae.downscale());
+        let (rgb, w, h) = vae.decode_tiled(self.e, lat, tile, &mut tile_progress(self.ev, self.id))?;
+        tiled_notice(self.ev, self.id, "decode", None, 1, vae.tiling());
+        Ok(vec![image(rgb, w, h)])
+    }
+
+    fn encode_image_seedvr2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::SeedVR2Vae(vae)), Some(Value::Image { rgb, w, h, .. })) =
+            (self.a.wire("vae")?, self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image: missing inputs".into()));
+        };
+        self.encode_flux(vae, rgb, *w as usize, *h as usize)
+    }
+
+    fn encode_image_tiled_seedvr2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::SeedVR2Vae(vae)), Some(Value::Image { rgb, w, h, .. })) =
+            (self.a.wire("vae")?, self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image (tiled): missing inputs".into()));
+        };
+        let tile = self.a.num("tile_size")? as usize;
+        let lat = vae.encode_tiled(
+            self.e,
+            rgb,
+            *w as usize,
+            *h as usize,
+            tile,
+            &mut tile_progress(self.ev, self.id),
+        )?;
+        tiled_notice(self.ev, self.id, "encode", None, 1, vae.tiling());
+        Ok(vec![latent(lat)])
+    }
+
+    /// The encoded picture as the model's condition (the latent and a channel of ones), with the checkpoint's
+    /// positive and negative texts.
+    fn seedvr2_conditioning(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::SeedVR2Diffusion(dit)), Some(Value::Latent(lat))) =
+            (self.a.wire("diffusion_model")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("SeedVR2 conditioning: missing inputs".into()));
+        };
+        let [c, h, w] = lat.shape.dims3("latent")?;
+        if c != crate::models::seedvr2::sampler::CH {
+            return Err(bad(format!(
+                "SeedVR2 conditioning: a latent of {c} channels; SeedVR2's VAE gives 16"
+            )));
+        }
+        let mut v = lat.to_f32()?;
+        v.extend(std::iter::repeat_n(1f32, h * w));
+        let cond = Tensor::from_f32(&self.e.dev, [c + 1, h, w], &v)?;
+        let make = |negative| {
+            Value::SeedVR2Conditioning(Arc::new(crate::models::seedvr2::Cond {
+                cond: cond.clone(),
+                text: dit.text(negative),
+            }))
+        };
+        Ok(vec![make(false), make(true)])
+    }
+
+    fn sample_seedvr2(&mut self) -> Result<Vec<Value>> {
+        use crate::models::seedvr2::sampler as ss;
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::SeedVR2Diffusion(dit)), Some(Value::SeedVR2Conditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg = match a.wire("negative")? {
+            Some(Value::SeedVR2Conditioning(c)) => Some(c),
+            _ => None,
+        };
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        if pos.cond.shape.0[1..] != [lh, lw] {
+            return Err(bad(format!(
+                "Sample: the latent is {} x {} cells and the conditioning's picture {} x {}: wire the same encoded picture to both",
+                lw, lh, pos.cond.shape.0[2], pos.cond.shape.0[1]
+            )));
+        }
+        let seed = a.num("seed")? as u32;
+        let x = ss::noise(e, lh, lw, seed)?;
+        let inpaint = inpaint_for(e, lat0, &x)?;
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &ss::SAMPLING,
+            Some(crate::formats::SEEDVR2),
+            a.num("steps")? as usize,
+            lw * ss::DOWNSCALE * lh * ss::DOWNSCALE,
+        )?;
+        if !start_latent(e, &x, lat0, &sig)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        let g = ss::Guidance {
+            cond: pos,
+            uncond: neg.map(|v| &**v),
+            cfg: a.num("cfg")? as f32 / 100.0,
+            inpaint: inpaint.as_ref(),
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        ss::sample(
+            e,
+            dit,
+            kind,
+            &g,
+            &x,
+            &sig,
+            |i| ss::step_noise(e, &x, seed, i),
+            |k, of, _, p| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: x,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    /// The picture padded on the right and at the bottom to multiples of 16 by reflection (its edge mirrored, so the
+    /// model sees picture there rather than a black border it would carry into the picture's edge), its alpha left
+    /// out.
+    fn seedvr2_preprocess(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Image { rgb, w, h, .. }) = self.a.wire("image")? else {
+            return Err(bad("SeedVR2 pre-process: no image".into()));
+        };
+        let (w, h) = (*w as usize, *h as usize);
+        if w.min(h) < 2 {
+            return Err(bad(format!(
+                "SeedVR2 pre-process: a picture of {w} x {h}; its sides must be at least 2 pixels"
+            )));
+        }
+        let (pw, ph) = (w.next_multiple_of(16), h.next_multiple_of(16));
+        let out = crate::models::seedvr2::color::reflect_pad(rgb, w, h, pw, ph);
+        Ok(vec![image(out, pw as u32, ph as u32)])
+    }
+
+    /// SeedVR2's decoded picture cut to the picture before padding, its colours corrected towards it, the original's
+    /// alpha put back, cut to even sides.
+    fn seedvr2_post_process(&mut self) -> Result<Vec<Value>> {
+        let (
+            Some(Value::Image { rgb, w, h, .. }),
+            Some(Value::Image {
+                rgb: orig,
+                alpha,
+                w: ow,
+                h: oh,
+            }),
+        ) = (self.a.wire("image")?, self.a.wire("original_image")?)
+        else {
+            return Err(bad("SeedVR2 post-process: missing inputs".into()));
+        };
+        let unit = |v: &[u8]| v.iter().map(|&b| b as f32 / 255.0).collect::<Vec<f32>>();
+        let (px, w2, h2) = crate::models::seedvr2::color::post_process(
+            &unit(rgb),
+            (*w as usize, *h as usize),
+            &unit(orig),
+            (*ow as usize, *oh as usize),
+            self.a.choice("color_correction")? as usize,
+        );
+        let out: Vec<u8> = px.iter().map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8).collect();
+        let alpha = alpha.as_ref().map(|a| {
+            (0..h2)
+                .flat_map(|y| a[y * *ow as usize..y * *ow as usize + w2].iter().copied())
+                .collect::<Vec<u8>>()
+        });
+        Ok(vec![image_alpha(out, alpha, w2 as u32, h2 as u32)])
+    }
+
+    /// Preserve unchanged: the edit, scaled back to the reference's size when it is that shape at another size,
+    /// with the pixels it did not change put back from the reference. Opaque: a reference's alpha is most often a mask
+    /// painted on it, not a transparency the edit keeps. An edit of another shape passes through.
+    fn preserve_unchanged(&mut self) -> Result<Vec<Value>> {
+        let (
+            Some(edit @ Value::Image { rgb, w, h, .. }),
+            Some(Value::Image {
+                rgb: reference,
+                w: rw,
+                h: rh,
+                ..
+            }),
+        ) = (self.a.wire("image")?, self.a.wire("reference")?)
+        else {
+            return Err(bad("Preserve unchanged: missing inputs".into()));
+        };
+        let (w, h, rw, rh) = (*w as usize, *h as usize, *rw as usize, *rh as usize);
+        if !crate::unchanged::same_shape(w, h, rw, rh) {
+            return Ok(vec![edit.clone()]);
+        }
+        let scaled;
+        let rgb: &[u8] = if (w, h) == (rw, rh) {
+            rgb
+        } else {
+            scaled = crate::scale::bytes(rgb, 3, w, h, rw, rh, crate::scale::Method::Bicubic);
+            &scaled
+        };
+        let mask = match self.a.wire("mask")? {
+            Some(Value::Mask(m)) => Some(m.resized(rw, rh).v),
+            _ => None,
+        };
+        let s = crate::unchanged::Settings {
+            threshold: self.a.num("change_threshold")? as f32 / 100.0,
+            blur: self.a.num("blur")? as f32 / 100.0,
+            feather: self.a.num("feather")? as f32,
+            shade_match: self.a.choice("shade_match")? == 0,
+        };
+        let out = crate::unchanged::restore(rgb, reference, mask.as_deref(), rw, rh, s);
+        Ok(vec![image(out, rw as u32, rh as u32)])
+    }
+
+    // ---- FLUX.1's latents (Z-Image's) ----
+
+    fn encode_image_flux1(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux1Vae(vae)), Some(Value::Image { rgb, w, h, .. })) =
+            (self.a.wire("vae")?, self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image: missing inputs".into()));
+        };
+        self.encode_flux(vae, rgb, *w as usize, *h as usize)
+    }
+
+    fn decode_flux1(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux1Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("Decode: missing inputs".into()));
+        };
+        self.decode_flux(vae, lat)
+    }
+
+    fn decode_tiled_flux1(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux1Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("Decode (tiled): missing inputs".into()));
+        };
+        let tile = decode_tile(self.a.num("tile_size")?, vae.downscale());
+        let (rgb, w, h) = vae.decode_tiled(self.e, lat, tile, &mut tile_progress(self.ev, self.id))?;
+        tiled_notice(self.ev, self.id, "decode", None, 1, vae.tiling());
+        Ok(vec![image(rgb, w, h)])
+    }
+
+    fn encode_image_tiled_flux1(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux1Vae(vae)), Some(Value::Image { rgb, w, h, .. })) =
+            (self.a.wire("vae")?, self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image (tiled): missing inputs".into()));
+        };
+        let tile = self.a.num("tile_size")? as usize;
+        let lat = vae.encode_tiled(
+            self.e,
+            rgb,
+            *w as usize,
+            *h as usize,
+            tile,
+            &mut tile_progress(self.ev, self.id),
+        )?;
+        tiled_notice(self.ev, self.id, "encode", None, 1, vae.tiling());
+        Ok(vec![latent(lat)])
+    }
+
+    // ---- Ideogram 4.6 ----
+
+    fn load_ideogram_diffusion(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::IdeogramDiffusion(Arc::new(
+            crate::models::ideogram::dit::Dit::load_as(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    /// Ideogram 4.6 with a LoRA, as side products beside its linears (models::ideogram::dit::Dit::with_lora).
+    fn lora_ideogram(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::IdeogramDiffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let path = self.model_file("lora")?;
+        Ok(vec![Value::IdeogramDiffusion(Arc::new(dit.with_lora(
+            self.e,
+            &path,
+            self.a.num("strength")? as f32 / 100.0,
+        )?))])
+    }
+
+    /// A prompt's text states as Ideogram 4.6 reads them (`refs`: an edit's, its template's user turn left open).
+    fn ideogram_text(&self, te: &crate::models::qwen3::te::TextEncoder, refs: bool) -> Result<Tensor> {
+        use crate::models::ideogram::dit::MAX_TEXT;
+        let prompt = self.a.text_or("prompt")?;
+        let ids = te.tokens_ideogram(&prompt, refs)?;
+        if ids.len() > MAX_TEXT {
+            return Err(bad(format!(
+                "Encode text: the prompt is {} tokens; Ideogram 4.6 takes at most {MAX_TEXT}",
+                ids.len()
+            )));
+        }
+        te.encode_ids_for(self.e, &ids, crate::models::qwen3::te::Use::Ideogram, None)
+    }
+
+    fn encode_text_ideogram(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::KleinTextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        let te = te.clone();
+        Ok(vec![Value::IdeogramConditioning(Arc::new(IdeogramCond {
+            ctx: self.ideogram_text(&te, false)?,
+            refs: vec![],
+        }))])
+    }
+
+    /// Ideogram 4.6's encode with pictures: each picture scaled to sides that are multiples of 32 (at most 4096 x 4096
+    /// pixels; lanczos), encoded by the FLUX.2 VAE; the prompt in the edit's template.
+    fn encode_edit_ideogram(&mut self) -> Result<Vec<Value>> {
+        use crate::models::ideogram::dit::MAX_REF_TOKENS;
+        let a = &self.a;
+        let (Some(Value::KleinTextEncoder(te)), Some(Value::Flux2Vae(vae))) = (a.wire("text_encoder")?, a.wire("vae")?)
+        else {
+            return Err(bad("Encode edit: missing inputs".into()));
+        };
+        let (te, vae) = (te.clone(), vae.clone());
+        let mut pics = Vec::new();
+        let mut tokens = 0;
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, w, h, .. }) = v {
+                let (w, h) = (*w as usize, *h as usize);
+                let (rw, rh) = ideogram_ref_size(w, h);
+                let px = if (rw, rh) == (w, h) {
+                    rgb.to_vec()
+                } else {
+                    crate::resize::lanczos_rgb(rgb, w, h, rw, rh)
+                };
+                tokens += (rw / 32) * (rh / 32);
+                pics.push((px, rw, rh));
+            }
+        }
+        if tokens > MAX_REF_TOKENS {
+            return Err(bad(format!(
+                "Encode edit: the pictures make {tokens} reference tokens (one per 32 x 32 pixels); Ideogram 4.6 takes at most {MAX_REF_TOKENS}"
+            )));
+        }
+        let mut refs = Vec::new();
+        for (px, rw, rh) in pics {
+            refs.push(self.encode_flux_latent(&vae, &px, rw, rh)?);
+        }
+        let ctx = self.ideogram_text(&te, !refs.is_empty())?;
+        Ok(vec![Value::IdeogramConditioning(Arc::new(IdeogramCond { ctx, refs }))])
+    }
+
+    fn empty_latent_ideogram(&mut self) -> Result<Vec<Value>> {
+        // an image wired (an edit's picture): its own size, as Encode edit takes it (each side cut to a multiple of
+        // 32, a picture past 4096 x 4096 pixels scaled down first), so the edit is made at the picture's detail
+        let (w, h) = match self.a.wire("image")? {
+            Some(Value::Image { w, h, .. }) => ideogram_ref_size(*w as usize, *h as usize),
+            _ => (self.a.num("width")? as usize, self.a.num("height")? as usize),
+        };
+        if w % 16 != 0 || h % 16 != 0 || w < 256 || h < 256 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; Ideogram 4.6 takes sides of at least 256 that are multiples of 16"
+            )));
+        }
+        if w.max(h) > 6 * w.min(h) || w * h > 4096 * 4096 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; Ideogram 4.6 takes up to 4096 x 4096 pixels, at most 6:1"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [crate::models::ideogram::dit::CH, h / 16, w / 16],
+        )?)])
+    }
+
+    fn sample_ideogram(&mut self) -> Result<Vec<Value>> {
+        use crate::models::ideogram::{dit as idit, sampler as isam};
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::IdeogramDiffusion(dit)), Some(Value::IdeogramConditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg = match a.wire("negative")? {
+            Some(Value::IdeogramConditioning(c)) => Some(c),
+            _ => None,
+        };
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        let seed = a.num("seed")? as u32;
+        let x = moss::sampler::noise(e, lh, lw, seed)?;
+        // (the latent in the model's own normalization; sampled there, and taken back to FLUX.2's after)
+        let lat = Latent {
+            t: idit::to_model(e, lat0)?,
+            mask: lat0.mask.clone(),
+        };
+        let inpaint = inpaint_for(e, &lat, &x)?;
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &isam::SAMPLING,
+            Some(crate::formats::IDEOGRAM),
+            a.num("steps")? as usize,
+            lw * 16 * lh * 16,
+        )?;
+        if !start_latent(e, &x, &lat, &sig)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        let cond = |c: &IdeogramCond| -> Result<idit::Cond> {
+            let refs = c
+                .refs
+                .iter()
+                .map(|r| idit::to_model(e, r))
+                .collect::<Result<Vec<_>>>()?;
+            dit.condition(e, &c.ctx, &refs)
+        };
+        let pc = cond(pos)?;
+        let nc = neg.map(|c| cond(c)).transpose()?;
+        let g = isam::Guidance {
+            cond: &pc,
+            uncond: nc.as_ref(),
+            cfg: a.num("cfg")? as f32 / 100.0,
+            preview: true,
+            inpaint: inpaint.as_ref(),
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        isam::sample(
+            e,
+            dit,
+            kind,
+            &g,
+            &x,
+            &sig,
+            |i| moss::sampler::step_noise(e, &x, seed, i),
+            |k, of, _, p| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: idit::from_model(e, &x)?,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    // ---- FLUX.2 Klein (both sizes) ----
+
+    fn encode_text_klein(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::KleinTextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        Ok(vec![Value::KleinConditioning(Arc::new(KleinCond {
+            ctx: te.encode(self.e, &self.a.text_or("prompt")?)?,
+            refs: vec![],
+        }))])
+    }
+
+    fn encode_edit_klein(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (Some(Value::KleinTextEncoder(te)), Some(Value::Flux2Vae(vae))) = (a.wire("text_encoder")?, a.wire("vae")?)
+        else {
+            return Err(bad("Encode edit: missing inputs".into()));
+        };
+        let (te, vae) = (te.clone(), vae.clone());
+        // each reference scaled to 1 MP (as FLUX.2 Klein's edit takes it), then encoded
+        let mut pics = Vec::new();
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, w, h, .. }) = v {
+                pics.push(crate::resize::scale_to_megapixels(rgb, *w as usize, *h as usize, 1.0));
+            }
+        }
+        let prompt = a.text_or("prompt")?;
+        let mut refs = Vec::new();
+        for (s, sw, sh) in pics {
+            refs.push(self.encode_flux_latent(&vae, &s, sw, sh)?);
+        }
+        Ok(vec![Value::KleinConditioning(Arc::new(KleinCond {
+            ctx: te.encode(self.e, &prompt)?,
+            refs,
+        }))])
+    }
+
+    fn empty_latent_klein(&mut self) -> Result<Vec<Value>> {
+        // an image wired: its size scaled to 1 MP, as Encode edit scales a reference, in multiples of 16
+        let (w, h) = match self.a.wire("image")? {
+            Some(Value::Image { w, h, .. }) => {
+                let (sw, sh) = crate::resize::megapixel_size(*w as usize, *h as usize, 1.0);
+                (sw / 16 * 16, sh / 16 * 16)
+            }
+            _ => (self.a.num("width")? as usize, self.a.num("height")? as usize),
+        };
+        if w % 16 != 0 || h % 16 != 0 || w == 0 || h == 0 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; FLUX.2 Klein takes sides that are multiples of 16"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [moss::dit::CH, h / 16, w / 16],
+        )?)])
+    }
+
+    fn sample_klein(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::KleinDiffusion(dit)), Some(Value::KleinConditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg = match a.wire("negative")? {
+            Some(Value::KleinConditioning(c)) => Some(c),
+            _ => None,
+        };
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        let seed = a.num("seed")? as u32;
+        let x = moss::sampler::noise(e, lh, lw, seed)?;
+        let inpaint = inpaint_for(e, lat0, &x)?;
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &crate::models::flux2::sampler::SAMPLING,
+            Some(crate::formats::KLEIN),
+            a.num("steps")? as usize,
+            lw * 16 * lh * 16,
+        )?;
+        if !start_latent(e, &x, lat0, &sig)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        use crate::models::flux2::dit::Cond;
+        let g = crate::models::flux2::sampler::Guidance {
+            inpaint: inpaint.as_ref(),
+            cond: Cond {
+                ctx: &pos.ctx,
+                refs: &pos.refs,
+            },
+            uncond: neg.map(|c| Cond {
+                ctx: &c.ctx,
+                refs: &c.refs,
+            }),
+            cfg: a.num("cfg")? as f32 / 100.0,
+            preview: true,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        crate::models::flux2::sampler::sample(
+            e,
+            dit,
+            kind,
+            &g,
+            &x,
+            &sig,
+            |i| moss::sampler::step_noise(e, &x, seed, i),
+            |k, of, _, p| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: x,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    fn lora_klein(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::KleinDiffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let path = self.model_file("lora")?;
+        // (merged in the model's format: an fp8 or int8 model keeps its speed and memory)
+        let keep = true;
+        Ok(vec![Value::KleinDiffusion(Arc::new(dit.with_lora(
+            self.e,
+            &path,
+            self.a.num("strength")? as f32 / 100.0,
+            keep,
+        )?))])
+    }
+
+    // ---- MiniMax-H3 ----
+
+    fn encode_text_minimax(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::TextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        let prompt = self.a.text_or("prompt")?;
+        let ids = self
+            .tok
+            .encode(prompt.as_str(), false)
+            .map_err(|err| bad(format!("tokenizer: {err}")))?
+            .get_ids()
+            .to_vec();
+        Ok(vec![Value::Conditioning(te.encode(self.e, &ids)?)])
+    }
+
+    fn empty_latent_minimax(&mut self) -> Result<Vec<Value>> {
+        let (w, h) = (self.a.num("width")? as usize, self.a.num("height")? as usize);
+        if w != h || w % 256 != 0 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; MiniMax-H3 takes square sides that are multiples of 256 (such as 1024 x 1024)"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [24, h / 16, w / 16],
+        )?)])
+    }
+
+    fn sample_minimax(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::Diffusion(dit)), Some(Value::Conditioning(cond)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let l = lat0.shape.0[1];
+        let txt = dit.refine(e, cond)?;
+        let lat = Sampler::noise(e, l, a.num("seed")? as u32)?;
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        // each step's preview from the latents before and after it, on the host (24 x L x L: 400 KB at 1024 x 1024)
+        let mut before = lat.to_f32()?;
+        dit.sample(e, &txt, &lat, |k, x| {
+            let after = x.to_f32()?;
+            let p = crate::models::minimax::sampler::preview(&before, &after, l, k);
+            before = after;
+            step(ev, id, stop, k + 1, 6, Some(p))
+        })?;
+        Ok(vec![latent(lat)])
+    }
+
+    fn decode_minimax(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?) else {
+            return Err(bad("Decode: missing inputs".into()));
+        };
+        let (rgb, w, h) = vae.decode(self.e, lat)?;
+        Ok(vec![image(rgb, w, h)])
+    }
+
+    // ---- MOSS-Image ----
+
+    fn encode_text_moss(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::MossTextEncoder(te)) = self.a.wire("text_encoder")? else {
+            return Err(bad("Encode text: no text encoder".into()));
+        };
+        Ok(vec![Value::MossConditioning(Arc::new(MossCond {
+            ctx: te.encode(self.e, &self.a.text_or("prompt")?)?,
+            control: None,
+            refs: vec![],
+        }))])
+    }
+
+    fn empty_latent_moss(&mut self) -> Result<Vec<Value>> {
+        // an image wired: its size (as Encode edit takes it: multiples of 16 kept)
+        let (w, h) = match self.a.wire("image")? {
+            Some(Value::Image { w, h, .. }) => (*w as usize / 16 * 16, *h as usize / 16 * 16),
+            _ => (self.a.num("width")? as usize, self.a.num("height")? as usize),
+        };
+        if w % 16 != 0 || h % 16 != 0 || w == 0 || h == 0 {
+            return Err(bad(format!(
+                "Empty latent: {w} x {h}; MOSS-Image takes sides that are multiples of 16"
+            )));
+        }
+        Ok(vec![latent(Tensor::zeros(
+            &self.e.dev,
+            DType::F32,
+            [moss::dit::CH, h / 16, w / 16],
+        )?)])
+    }
+
+    fn sample_moss(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::MossDiffusion(dit)), Some(Value::MossConditioning(pos)), Some(Value::Latent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let neg_c = match a.wire("negative")? {
+            Some(Value::MossConditioning(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let neg = neg_c.as_ref().map(|c| &c.ctx);
+        // the control comes with the positive prompt (ControlMOSS adds it to both)
+        let control = pos.control.as_ref().map(|(t, start, end)| moss::sampler::Control {
+            latents: t,
+            start: *start,
+            end: *end,
+        });
+        if control.is_some() && dit.control_channels() == 0 {
+            return Err(bad("Sample: the conditioning has control maps, but the model has no control adapter (add the colour/depth control LoRA)".into()));
+        }
+        let [_, lh, lw] = lat0.shape.dims3("latent")?;
+        let x = moss::sampler::noise(e, lh, lw, a.num("seed")? as u32)?;
+        let inpaint = inpaint_for(e, lat0, &x)?;
+        let steps = a.num("steps")? as usize;
+        let slg = match a.choice("skip_layer_guidance")? {
+            1 => Some(moss::sampler::Slg {
+                layer: 22,
+                start: 0.0,
+                end: 0.5,
+            }),
+            _ => None,
+        };
+        // reference images: their keys and values from this model, once (shared when both prompts have the same)
+        let pos_refs = if pos.refs.is_empty() {
+            None
+        } else {
+            Some(dit.reference_kv(e, &pos.refs)?)
+        };
+        let neg_refs = match &neg_c {
+            Some(c) if !c.refs.is_empty() => {
+                if same_latents(&c.refs, &pos.refs)? {
+                    None
+                } else {
+                    Some(dit.reference_kv(e, &c.refs)?)
+                }
+            }
+            _ => None,
+        };
+        let shared = neg_c.as_ref().is_some_and(|c| !c.refs.is_empty()) && neg_refs.is_none();
+        let uncond_refs = if shared { pos_refs.as_ref() } else { neg_refs.as_ref() };
+        let g = moss::sampler::Guidance {
+            inpaint: inpaint.as_ref(),
+            cond: &pos.ctx,
+            uncond: neg,
+            cfg: a.num("cfg")? as f32 / 100.0,
+            slg,
+            control,
+            refs: pos_refs.as_ref(),
+            uncond_refs,
+            preview: true,
+        };
+        let seed = a.num("seed")? as u32;
+        let (kind, sigmas) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &moss::sampler::SAMPLING,
+            Some(crate::formats::MOSS),
+            steps,
+            0,
+        )?;
+        if !start_latent(e, &x, lat0, &sigmas)? {
+            return Ok(vec![Value::Latent(lat0.clone())]);
+        }
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        moss::sampler::sample(
+            e,
+            dit,
+            &x,
+            kind,
+            &sigmas,
+            &g,
+            |i| moss::sampler::step_noise(e, &x, seed, i),
+            &mut |k: usize, of: usize, _: &Tensor, p: Option<moss::sampler::Preview>| step(ev, id, stop, k, of, p),
+        )?;
+        Ok(vec![Value::Latent(Latent {
+            t: x,
+            mask: lat0.mask.clone(),
+        })])
+    }
+
+    fn encode_edit_moss(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (Some(Value::MossTextEncoder(te)), Some(Value::Flux2Vae(vae))) = (a.wire("text_encoder")?, a.wire("vae")?)
+        else {
+            return Err(bad("Encode edit: missing inputs".into()));
+        };
+        let mut refs = Vec::new();
+        for v in [a.wire("image")?, a.wire("image_2")?, a.wire("image_3")?] {
+            if let Some(Value::Image { rgb, w, h, .. }) = v {
+                refs.push(vae.encode(self.e, rgb, *w as usize, *h as usize)?);
+            }
+        }
+        Ok(vec![Value::MossConditioning(Arc::new(MossCond {
+            ctx: te.encode(self.e, &a.text_or("prompt")?)?,
+            control: None,
+            refs,
+        }))])
+    }
+
+    fn control_moss(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (Some(Value::MossConditioning(pos)), Some(Value::MossConditioning(neg)), Some(Value::Flux2Vae(vae))) =
+            (a.wire("positive")?, a.wire("negative")?, a.wire("vae")?)
+        else {
+            return Err(bad("ControlMOSS: missing inputs".into()));
+        };
+        let map = |v: Option<&Value>| match v {
+            Some(Value::Image { rgb, w, h, .. }) => Some((rgb.clone(), *w as usize, *h as usize)),
+            _ => None,
+        };
+        let (cm, dm) = (map(a.wire("color_map")?), map(a.wire("depth_map")?));
+        let lat = moss::sampler::control_latents(
+            self.e,
+            vae,
+            cm.as_ref().map(|(r, w, h)| (r.as_slice(), *w, *h)),
+            dm.as_ref().map(|(r, w, h)| (r.as_slice(), *w, *h)),
+            a.num("strength")? as f32 / 100.0,
+        )?;
+        let (start, end) = (a.num("start")? as f64 / 1000.0, a.num("end")? as f64 / 1000.0);
+        if start > end {
+            return Err(bad(format!("ControlMOSS: start {start} is after end {end}")));
+        }
+        let with = |c: &MossCond| {
+            Value::MossConditioning(Arc::new(MossCond {
+                ctx: c.ctx.clone(),
+                control: Some((lat.clone(), start, end)),
+                refs: c.refs.clone(),
+            }))
+        };
+        Ok(vec![with(pos), with(neg)])
+    }
+
+    fn lora_moss(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::MossDiffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let path = self.model_file("lora")?;
+        Ok(vec![Value::MossDiffusion(Arc::new(dit.with_lora(
+            self.e,
+            &path,
+            self.a.num("strength")? as f32 / 100.0,
+        )?))])
+    }
+
+    // ---- FLUX.2's latents (MOSS-Image's and FLUX.2 Klein's) ----
+
+    fn encode_image_flux2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux2Vae(vae)), Some(Value::Image { rgb, w, h, .. })) =
+            (self.a.wire("vae")?, self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image: missing inputs".into()));
+        };
+        self.encode_flux(vae, rgb, *w as usize, *h as usize)
+    }
+
+    fn decode_flux2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux2Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("Decode: missing inputs".into()));
+        };
+        self.decode_flux(vae, lat)
+    }
+
+    fn decode_tiled_flux2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux2Vae(vae)), Some(Value::Latent(lat))) = (self.a.wire("vae")?, self.a.wire("latent")?)
+        else {
+            return Err(bad("Decode (tiled): missing inputs".into()));
+        };
+        let tile = decode_tile(self.a.num("tile_size")?, vae.downscale());
+        let (rgb, w, h) = vae.decode_tiled(self.e, lat, tile, &mut tile_progress(self.ev, self.id))?;
+        tiled_notice(self.ev, self.id, "decode", None, 1, vae.tiling());
+        Ok(vec![image(rgb, w, h)])
+    }
+
+    fn encode_image_tiled_flux2(&mut self) -> Result<Vec<Value>> {
+        let (Some(Value::Flux2Vae(vae)), Some(Value::Image { rgb, w, h, .. })) =
+            (self.a.wire("vae")?, self.a.wire("image")?)
+        else {
+            return Err(bad("Encode image (tiled): missing inputs".into()));
+        };
+        let tile = self.a.num("tile_size")? as usize;
+        let lat = vae.encode_tiled(
+            self.e,
+            rgb,
+            *w as usize,
+            *h as usize,
+            tile,
+            &mut tile_progress(self.ev, self.id),
+        )?;
+        tiled_notice(self.ev, self.id, "encode", None, 1, vae.tiling());
+        Ok(vec![latent(lat)])
+    }
+
+    // ---- the FLUX VAEs' Decode and Encode image, whole or (when the GPU's memory is short) in tiles ----
+
+    /// A FLUX.1 or FLUX.2 VAE's decode, tiled (tiles of 64 latent cells, then smaller ones on a card too full for
+    /// those) when the whole is too large.
+    fn decode_flux(&mut self, vae: &Flux2Vae, lat: &Tensor) -> Result<Vec<Value>> {
+        let (e, id) = (self.e, self.id);
+        let ev = &mut *self.ev;
+        let [_, lh, lw] = lat.shape.dims3("latent")?;
+        let k = vae.downscale();
+        let ((rgb, w, h), tiled) = untiled_or_tiled(
+            e,
+            |t| match t {
+                None => vae.decode_bytes(lh * k, lw * k),
+                Some(tile) => vae.decode_tiled_bytes(lh * k, lw * k, tile * k),
+            },
+            || vae.decode(e, lat),
+            &DECODE_TILES,
+            |tile| vae.decode_tiled(e, lat, tile, &mut tile_progress(ev, id)),
+        )?;
+        tiled_notice(self.ev, id, "decode", tiled, vae.downscale(), vae.tiling());
+        Ok(vec![image(rgb, w, h)])
+    }
+
+    /// A FLUX.1 or FLUX.2 VAE's encode, tiled (tiles of 512 pixels, then smaller ones on a card too full for those)
+    /// when the whole is too large.
+    fn encode_flux(&mut self, vae: &Flux2Vae, rgb: &[u8], w: usize, h: usize) -> Result<Vec<Value>> {
+        Ok(vec![latent(self.encode_flux_latent(vae, rgb, w, h)?)])
+    }
+
+    /// `encode_flux`'s latent (an edit's reference's too: tiled beside the models kept on the GPU rather than sending
+    /// them off).
+    fn encode_flux_latent(&mut self, vae: &Flux2Vae, rgb: &[u8], w: usize, h: usize) -> Result<Tensor> {
+        let (e, id) = (self.e, self.id);
+        let ev = &mut *self.ev;
+        let (lat, tiled) = untiled_or_tiled(
+            e,
+            |t| match t {
+                None => vae.encode_bytes(h, w),
+                Some(tile) => vae.encode_bytes(tile, tile),
+            },
+            || vae.encode(e, rgb, w, h),
+            &ENCODE_TILES,
+            |tile| vae.encode_tiled(e, rgb, w, h, tile, &mut tile_progress(ev, id)),
+        )?;
+        tiled_notice(self.ev, id, "encode", tiled, 1, vae.tiling());
+        Ok(lat)
+    }
+
+    // ---- every family's ----
+
+    fn attention(&mut self) -> Result<Vec<Value>> {
+        let mode = match self.a.arg("attention")? {
+            Arg::Enum(i) => crate::nodes::attention_mode(*i),
+            _ => None,
+        }
+        .ok_or_else(|| bad("Attention: no choice of attention".into()))?;
+        Ok(match self.a.wire("diffusion_model")? {
+            Some(Value::Diffusion(m)) => vec![Value::Diffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::MossDiffusion(m)) => vec![Value::MossDiffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::KleinDiffusion(m)) => vec![Value::KleinDiffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::ZImageDiffusion(m)) => vec![Value::ZImageDiffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::Krea2Diffusion(m)) => vec![Value::Krea2Diffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::Qi21Diffusion(m)) => vec![Value::Qi21Diffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::IdeogramDiffusion(m)) => vec![Value::IdeogramDiffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::SeedVR2Diffusion(m)) => vec![Value::SeedVR2Diffusion(Arc::new(m.with_attention(mode)))],
+            _ => return Err(bad("Attention: no diffusion model".into())),
+        })
+    }
+
+    fn save_image(&mut self, saved: &mut u32) -> Result<Vec<Value>> {
+        let Some(Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
+            return Err(bad("SaveImage: no image".into()));
+        };
+        let prefix = self.a.text("filename_prefix")?;
+        // png, webp, tiff, qoi (all lossless)
+        let format = self.a.choice("format")?;
+        let ext = match format {
+            1 => "webp",
+            2 => "tif",
+            3 => "qoi",
+            _ => "png",
+        };
+        // the next number with no file yet (the count starts again when the engine does: never overwrite)
+        // (the prefix comes from the graph: it may name a folder inside the output folder, and nothing outside it)
+        let path = loop {
+            *saved += 1;
+            let p = self.cfg.out_dir.file(&format!("{prefix}_{:05}.{ext}", *saved)).map_err(|_| {
+                bad(format!(
+                    "SaveImage: the filename prefix {prefix:?} must stay inside the output folder (no leading /, no .., no \\)"
+                ))
+            })?;
+            if !p.exists() {
+                break p;
+            }
+        };
+        // the graph that made it (with the frontend's layout, its loaders generic as it was written), so the image can
+        // reopen it
+        let graph =
+            serde_json::to_string(&pixelago_protocol::graph_core::unresolve(self.specs, self.g)).unwrap_or_default();
+        // (with its alpha, RGBA, when the picture has one)
+        let rgba = |a: &[u8]| -> Vec<u8> {
+            rgb.chunks(3)
+                .zip(a.iter())
+                .flat_map(|(c, &al)| [c[0], c[1], c[2], al])
+                .collect()
+        };
+        let file = match (format, alpha) {
+            (1, Some(a)) => crate::picture::encode_webp(&rgba(a), 4, *w, *h, &graph)?,
+            (1, None) => crate::picture::encode_webp(rgb, 3, *w, *h, &graph)?,
+            (2, Some(a)) => crate::picture::encode_tiff(&rgba(a), 4, *w, *h, &graph)?,
+            (2, None) => crate::picture::encode_tiff(rgb, 3, *w, *h, &graph)?,
+            (3, Some(a)) => crate::picture::encode_qoi(&rgba(a), 4, *w, *h)?,
+            (3, None) => crate::picture::encode_qoi(rgb, 3, *w, *h)?,
+            (_, Some(a)) => crate::png::encode_text(&rgba(a), 4, *w, *h, &[("pixelago", &graph)])?,
+            (_, None) => crate::png::encode_rgb_text(rgb, *w, *h, &[("pixelago", &graph)])?,
+        };
+        std::fs::write(&path, file)?;
+        (self.ev)(Event::Image {
+            node: self.id,
+            path: path.clone(),
+            png: Arc::new(std::fs::read(&path)?),
+        });
+        Ok(vec![])
+    }
+}
+
+/// A reference picture's size as Ideogram 4.6 takes it: scaled down to at most 4096 x 4096 pixels, each side then cut
+/// to a multiple of 32 (at least 32).
+fn ideogram_ref_size(w: usize, h: usize) -> (usize, usize) {
+    let s = (4096.0 * 4096.0 / (w * h) as f64).sqrt().min(1.0);
+    (
+        ((w as f64 * s) as usize / 32 * 32).max(32),
+        ((h as f64 * s) as usize / 32 * 32).max(32),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Memory, decode_tile, untiled_or_tiled};
+    use crate::error::{Error, Result};
+
+    fn full<T>() -> Result<T> {
+        Err(Error::OutOfMemory("full".into()))
+    }
+
+    /// GPU memory of a size, in MB.
+    struct Mem(u64);
+
+    impl Memory for Mem {
+        fn available(&self) -> u64 {
+            self.0 << 20
+        }
+        fn free(&self) {}
+    }
+
+    /// A pass's estimate in MB: whole 1000, a tile of side t t MB.
+    fn need(t: Option<usize>) -> u64 {
+        t.map_or(1000, |t| t as u64) << 20
+    }
+
+    const TILES: [usize; 3] = [64, 32, 16];
+
+    /// A pass that fits runs whole; one that finds the memory full runs in the first tiles that fit, largest first;
+    /// only one whose tiles all find it full goes to the executor; other errors are not taken for a full memory.
+    #[test]
+    fn a_pass_tiles_only_when_the_memory_is_full() {
+        let m = Mem(2000);
+        let r = untiled_or_tiled(&m, need, || Ok(1), &TILES, |_| Ok(2)).unwrap();
+        assert_eq!(r, (1, None));
+        let r = untiled_or_tiled(&m, need, full, &TILES, |t| if t > 32 { full() } else { Ok(t) }).unwrap();
+        assert_eq!(r, (32, Some(32)));
+        assert!(matches!(
+            untiled_or_tiled(&m, need, full::<u32>, &TILES, |_| full()),
+            Err(Error::OutOfMemory(_))
+        ));
+        assert!(matches!(
+            untiled_or_tiled(&m, need, || Err::<u32, _>(Error::Core("no".into())), &TILES, |_| Ok(2)),
+            Err(Error::Core(_))
+        ));
+    }
+
+    /// A pass the estimate says cannot fit is not tried: it starts at the largest tile that fits (the smallest when
+    /// none does).
+    #[test]
+    fn a_pass_that_cannot_fit_is_not_tried() {
+        let tried = |r: Result<u32>| -> Result<u32> { panic!("tried whole: {:?}", r.is_ok()) };
+        let r = untiled_or_tiled(&Mem(40), need, || tried(Ok(1)), &TILES, |t| Ok(t as u32)).unwrap();
+        assert_eq!(r, (32, Some(32)));
+        let r = untiled_or_tiled(&Mem(10), need, || tried(Ok(1)), &TILES, |t| Ok(t as u32)).unwrap();
+        assert_eq!(r, (16, Some(16)));
+    }
+
+    /// Decode (tiled) takes its pixels to latent cells.
+    #[test]
+    fn decode_tiles_take_pixels_to_cells() {
+        assert_eq!(decode_tile(512, 16), 32);
+        assert_eq!(decode_tile(512, 8), 64);
+        assert_eq!(decode_tile(-1, 8), 0);
+    }
+}

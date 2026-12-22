@@ -1,0 +1,108 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadTextEncoder",
+   "inputs": {
+    "file": "text_encoders/qwen3.5_9b_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 8,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/moss_image_base_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 9,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/flux2-vae_small.safetensors"
+   }
+  },
+  {
+   "id": 2,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "Golden hour over a misty alpine lake, a wooden rowboat moored at a small jetty, pine-covered slopes and snow-capped peaks reflected in still water, landscape photograph, 24mm lens, soft haze"
+   }
+  },
+  {
+   "id": 3,
+   "type": "EncodeText",
+   "inputs": {
+    "text_encoder": [
+     1,
+     0
+    ],
+    "prompt": "nsfw, worst quality, bad anatomy, watermark, jpeg artifact"
+   }
+  },
+  {
+   "id": 4,
+   "type": "EmptyLatent",
+   "inputs": {
+    "width": 256,
+    "height": 256
+   }
+  },
+  {
+   "id": 5,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     8,
+     0
+    ],
+    "positive": [
+     2,
+     0
+    ],
+    "negative": [
+     3,
+     0
+    ],
+    "latent": [
+     4,
+     0
+    ],
+    "seed": 42,
+    "steps": 2,
+    "cfg": 250,
+    "skip_layer_guidance": 1,
+    "sampler": "euler",
+    "scheduler": "simple"
+   }
+  },
+  {
+   "id": 6,
+   "type": "Decode",
+   "inputs": {
+    "vae": [
+     9,
+     0
+    ],
+    "latent": [
+     5,
+     0
+    ]
+   }
+  },
+  {
+   "id": 7,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     6,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  }
+ ]
+}

@@ -1,0 +1,145 @@
+{
+ "nodes": [
+  {
+   "id": 1,
+   "type": "LoadImage",
+   "inputs": {
+    "image": "masked.png"
+   }
+  },
+  {
+   "id": 2,
+   "type": "UpscaleImageBy",
+   "inputs": {
+    "image": [
+     1,
+     0
+    ],
+    "upscale_method": "lanczos",
+    "scale_by": 110
+   }
+  },
+  {
+   "id": 3,
+   "type": "SeedVR2Preprocess",
+   "inputs": {
+    "image": [
+     2,
+     0
+    ]
+   }
+  },
+  {
+   "id": 4,
+   "type": "LoadVAE",
+   "inputs": {
+    "file": "vae/seedvr2_ema_vae_fp16.safetensors"
+   }
+  },
+  {
+   "id": 5,
+   "type": "EncodeImageTiled",
+   "inputs": {
+    "vae": [
+     4,
+     0
+    ],
+    "image": [
+     3,
+     0
+    ],
+    "tile_size": 128
+   }
+  },
+  {
+   "id": 6,
+   "type": "LoadDiffusionModel",
+   "inputs": {
+    "file": "diffusion_models/seedvr2_7b_int8_convrot.safetensors"
+   }
+  },
+  {
+   "id": 7,
+   "type": "SeedVR2Conditioning",
+   "inputs": {
+    "diffusion_model": [
+     6,
+     0
+    ],
+    "latent": [
+     5,
+     0
+    ]
+   }
+  },
+  {
+   "id": 8,
+   "type": "Sample",
+   "inputs": {
+    "diffusion_model": [
+     6,
+     0
+    ],
+    "positive": [
+     7,
+     0
+    ],
+    "negative": [
+     7,
+     1
+    ],
+    "latent": [
+     5,
+     0
+    ],
+    "seed": 42,
+    "steps": 1,
+    "cfg": 100,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "denoise": 100
+   }
+  },
+  {
+   "id": 9,
+   "type": "DecodeTiled",
+   "inputs": {
+    "vae": [
+     4,
+     0
+    ],
+    "latent": [
+     8,
+     0
+    ],
+    "tile_size": 128
+   }
+  },
+  {
+   "id": 10,
+   "type": "SeedVR2PostProcess",
+   "inputs": {
+    "image": [
+     9,
+     0
+    ],
+    "original_image": [
+     2,
+     0
+    ],
+    "color_correction": "lab"
+   }
+  },
+  {
+   "id": 11,
+   "type": "SaveImage",
+   "inputs": {
+    "image": [
+     10,
+     0
+    ],
+    "filename_prefix": "smoke"
+   }
+  }
+ ]
+}

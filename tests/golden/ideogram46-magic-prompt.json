@@ -1,0 +1,130 @@
+{
+  "template": {
+    "name": "Text to image, magic prompt",
+    "family": "Ideogram 4.6",
+    "about": "A short request rewritten into a detailed caption by Ideogram's magic prompt (the text encoder with its LoRA), then drawn in 12 steps with Ideogram 4.6 dev (int8).",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_8b_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/ideogram_4.6_int8_convrot_gptq.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 4,
+      "type": "EmptyLatent",
+      "inputs": {
+        "width": 832,
+        "height": 1216
+      }
+    },
+    {
+      "id": 3,
+      "type": "IdeogramMagicPrompt",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "lora": "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+        "prompt": "A vintage travel poster for a seaside town called Port Ellis",
+        "seed": 42,
+        "max_tokens": 2048,
+        "latent": [
+          4,
+          0
+        ]
+      }
+    },
+    {
+      "id": 10,
+      "type": "ShowText",
+      "inputs": {
+        "text": [
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "",
+        "prompt_text": [
+          3,
+          0
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 12,
+        "cfg": 100,
+        "sampler": "euler",
+        "scheduler": "ideogram"
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}

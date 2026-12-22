@@ -1,0 +1,31 @@
+[package]
+name = "pixelago-engine"
+version = "0.2.11"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Pixelago's image generation engine: Rust host and graph core, CUDA kernels"
+
+[workspace]
+members = ["protocol"]
+
+[dependencies]
+pixelago-protocol = { path = "protocol" }
+cudarc = { version = "0.19.10", default-features = false, features = ["cuda-13030", "driver", "nvrtc", "cublas", "cublaslt", "std", "dynamic-loading"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+half = { version = "2.7.1", features = ["bytemuck"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "webp", "gif", "bmp", "tiff", "tga", "qoi", "pnm"] }
+image-webp = "0.2.5"
+tiff = "0.11.3"
+libz-sys = "1.1.33"
+libloading = "0.9.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "io-util"] }
+tokio-tungstenite = "0.30.0"
+notify = "9.0.0"
+sha2 = "0.11.1"
+# (protocol 18: model files fetched from an address, https through rustls)
+ureq = "3.5.2"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+getrandom = "0.4"

@@ -1,0 +1,114 @@
+{
+  "template": {
+    "name": "Inpaint",
+    "family": "FLUX.2 Klein",
+    "about": "Redraw only the masked part of a picture from a prompt; the rest stays. The mask is the picture's transparent part: pick the picture on Load image and paint the mask with Paint mask.",
+    "added": 1795552363
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen_3_8b_fp8mixed.safetensors"
+      }
+    },
+    {
+      "id": 8,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/flux-2-klein-9b-fp8.safetensors"
+      }
+    },
+    {
+      "id": 9,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/flux2-vae_small.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    {
+      "id": 2,
+      "type": "EncodeText",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "A stack of weathered wooden crates on the pavement, lit by the warm glow of the street"
+      }
+    },
+    {
+      "id": 4,
+      "type": "EncodeImageInpaint",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "image": [
+          3,
+          0
+        ],
+        "mask": [
+          3,
+          1
+        ],
+        "grow_mask_by": 6
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          8,
+          0
+        ],
+        "positive": [
+          2,
+          0
+        ],
+        "latent": [
+          4,
+          0
+        ],
+        "seed": 42,
+        "steps": 4,
+        "cfg": 100
+      }
+    },
+    {
+      "id": 6,
+      "type": "Decode",
+      "inputs": {
+        "vae": [
+          9,
+          0
+        ],
+        "latent": [
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          6,
+          0
+        ],
+        "filename_prefix": "pixelago"
+      }
+    }
+  ]
+}
