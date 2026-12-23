@@ -79,7 +79,7 @@ The fused attention kernels (`src/ops/attention.rs`, `kernels/attn_kernel.cu`, `
 
 - Tri Dao, "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning", 2023.
 - The int8 products: Jintao Zhang, Jia Wei, Haofeng Huang, Pengle Zhang, Jun Zhu, Jianfei Chen, "SageAttention: Accurate
-  8-Bit Attention for Plug-and-Play Inference Acceleration", 2025.
+  8-Bit Attention for Plug-and-play Inference Acceleration", 2025.
 
 ## The image models
 
