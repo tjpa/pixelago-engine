@@ -62,6 +62,16 @@ impl Runner for Fake {
                 },
                 "Fail" => return Err(Error::Cuda("out of memory".into())),
                 "Panic" => panic!("a bug"),
+                "Compare" => {
+                    for input in ["image_a", "image_b"] {
+                        ev(Event::Shown {
+                            node: n.id,
+                            input,
+                            png: Arc::new(vec![137, 80]),
+                        });
+                    }
+                    continue;
+                }
                 "Peek" => ev(Event::Preview {
                     node: n.id,
                     step: 1,
@@ -294,7 +304,7 @@ async fn protocol() {
 
     let hello = json(&mut a).await;
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["protocol"], 22);
+    assert_eq!(hello["protocol"], 24);
     let sample = hello["catalog"]
         .as_array()
         .unwrap()
@@ -433,6 +443,7 @@ async fn protocol() {
         (m["type"].as_str(), m["w"].as_u64(), m["h"].as_u64()),
         (Some("image_data"), Some(64), Some(32))
     );
+    assert_eq!(m["full"], json!([64, 32]));
     let Message::Binary(b) = next(&mut a).await else {
         panic!("no PNG")
     };
@@ -447,6 +458,7 @@ async fn protocol() {
         (m["w"].as_u64(), m["h"].as_u64(), m["max"].as_u64()),
         (Some(16), Some(8), Some(16))
     );
+    assert_eq!(m["full"], json!([64, 32]), "its own size, not the small copy's");
     let Message::Binary(b) = next(&mut a).await else {
         panic!("no PNG")
     };
@@ -497,6 +509,22 @@ async fn protocol() {
             "done"
         ]
     );
+
+    // images shown and not saved: which input each came in by, no path, its PNG right after
+    send(&mut a, json!({"type": "submit", "graph": graph(&["Compare"])})).await;
+    let mut shown = vec![];
+    loop {
+        let v = json(&mut a).await;
+        if v["type"] == "image" {
+            assert_eq!((&v["path"], &v["bytes"]), (&json!(""), &json!(2)));
+            shown.push(v["input"].as_str().unwrap().to_string());
+            assert!(matches!(a.next().await, Some(Ok(Message::Binary(b))) if b.len() == 2));
+        }
+        if v["type"] == "done" {
+            break;
+        }
+    }
+    assert_eq!(shown, ["image_a", "image_b"]);
 
     // a job, in order; the image's JSON comes right before its PNG
     send(&mut a, json!({"type": "submit", "graph": graph(&["Save"])})).await;

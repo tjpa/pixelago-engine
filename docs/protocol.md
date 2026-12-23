@@ -1,6 +1,6 @@
 # The Pixelago protocol
 
-How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 22.
+How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 24.
 
 A client opens a WebSocket, receives the engine's catalog of node types, submits graphs built from them, and hears
 about each run as it happens. The graph itself is described in [graph-format.md](graph-format.md).
@@ -13,7 +13,7 @@ WebAssembly. In any other language, the JSON below is all you need.
 Connect to `ws://127.0.0.1:8190/`. The engine speaks first (`←` is the engine, `→` the client):
 
 ```
-← {"type":"hello","protocol":22,"engine":"pixelago-engine 0.2.11","catalog":[...]}
+← {"type":"hello","protocol":24,"engine":"pixelago-engine 0.2.11","catalog":[...]}
 → {"type":"submit","id":1,"label":"lighthouse","graph":{"pixelago":1,"nodes":[...]}}
 ← {"type":"queued","re":1,"job":7,"ahead":0}
 ← {"type":"started","job":7}
@@ -121,7 +121,7 @@ A request the engine cannot act on is answered with an `error`: its `message`, a
 
 ### Versions
 
-`hello` carries the protocol's number. Each version only adds to the one before, so an engine at 22 has everything
+`hello` carries the protocol's number. Each version only adds to the one before, so an engine at 24 has everything
 that came earlier. Check the number before using something newer than you can rely on; the table at the end says which
 version added what.
 
@@ -188,7 +188,7 @@ Each carries `job`. A job ends with exactly one of the last four.
 | `preview` | `node`, `step`, `w`, `h` | the picture so far; a frame of `w * h * 3` bytes of RGB follows |
 | `notice` | `node`, `text` | something the person should know while it runs |
 | `text` | `node`, `text` | a text the node shows |
-| `image` | `node`, `path`, `bytes` | an image was saved; its file follows as a frame |
+| `image` | `node`, `path`, `bytes`, `input`? | an image was saved; its file follows as a frame. With `input` (protocol 23) it is only shown, not saved: Compare images' two, as PNG, by the input each came in by (`image_a`, `image_b`), and `path` is empty |
 | `node_done` | `node`, `ms` | |
 | `stopping` | | it will stop before its next node or sampler step |
 | `rejected` | `errors`, `problems`? | the graph has problems and nothing runs; `done` follows |
@@ -238,7 +238,7 @@ use it to mark the nodes a run would not have to repeat. Matching a graph agains
 | --- | --- | --- |
 | `list_files` | `folder` | `files`: `folder`, `names`, `families`? |
 | `upload` + frame | `name`, `bytes`, `to`? | `uploaded`: `name`, and `file`, the name Load image takes |
-| `get_image` | `folder` (`input` or `output`), `name`, `max`? | `image_data` + frame: `folder`, `name`, `max`, `w`, `h`, `bytes` |
+| `get_image` | `folder` (`input` or `output`), `name`, `max`? | `image_data` + frame: `folder`, `name`, `max`, `w`, `h`, `bytes`, `full` (the image's own `[width, height]`, protocol 24) |
 | `save_graph` | `name`, `graph` | `saved`: `name` |
 | `load_graph` | `name` | `graph_file`: `name`, `graph` |
 
@@ -368,5 +368,7 @@ assistant's turn and a `tool` message for each call, in order.
 | 20 | error codes |
 | 21 | error lines marked in the log |
 | 22 | `new_token`, and `renew` in `access` |
+| 23 | `input` in `image`: images shown and not saved |
+| 24 | `full` in `image_data`: the image's own size |
 
 How each came about, with measurements and the tests that cover it, is in [protocol-history.md](protocol-history.md).

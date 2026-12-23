@@ -441,6 +441,7 @@ impl Node<'_> {
             Op::SampleMinimax => self.sample_minimax(),
             Op::DecodeMinimax => self.decode_minimax(),
             Op::SaveImage => self.save_image(saved),
+            Op::CompareImages => self.compare_images(),
             Op::EncodeTextMoss => self.encode_text_moss(),
             Op::EmptyLatentMoss => self.empty_latent_moss(),
             Op::SampleMoss => self.sample_moss(),
@@ -2510,6 +2511,33 @@ impl Node<'_> {
         })
     }
 
+    /// Both images shown on the node, each at its own size; nothing is written to the output folder.
+    fn compare_images(&mut self) -> Result<Vec<Value>> {
+        // (both made before either is sent, so the node never shows a new image against an old one for long)
+        let mut both = Vec::new();
+        for (input, image) in [
+            ("image_a", self.a.wire("image_a")?),
+            ("image_b", self.a.wire("image_b")?),
+        ] {
+            let Some(Value::Image { rgb, alpha, w, h }) = image else {
+                return Err(bad(format!("Compare images: no {}", input.replace('_', " "))));
+            };
+            let png = match alpha {
+                Some(a) => crate::png::encode_text(&with_alpha(rgb, a), 4, *w, *h, &[])?,
+                None => crate::png::encode_rgb_text(rgb, *w, *h, &[])?,
+            };
+            both.push((input, png));
+        }
+        for (input, png) in both {
+            (self.ev)(Event::Shown {
+                node: self.id,
+                input,
+                png: Arc::new(png),
+            });
+        }
+        Ok(vec![])
+    }
+
     fn save_image(&mut self, saved: &mut u32) -> Result<Vec<Value>> {
         let Some(Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
             return Err(bad("SaveImage: no image".into()));
@@ -2541,12 +2569,7 @@ impl Node<'_> {
         let graph =
             serde_json::to_string(&pixelago_protocol::graph_core::unresolve(self.specs, self.g)).unwrap_or_default();
         // (with its alpha, RGBA, when the picture has one)
-        let rgba = |a: &[u8]| -> Vec<u8> {
-            rgb.chunks(3)
-                .zip(a.iter())
-                .flat_map(|(c, &al)| [c[0], c[1], c[2], al])
-                .collect()
-        };
+        let rgba = |a: &[u8]| with_alpha(rgb, a);
         let file = match (format, alpha) {
             (1, Some(a)) => crate::picture::encode_webp(&rgba(a), 4, *w, *h, &graph)?,
             (1, None) => crate::picture::encode_webp(rgb, 3, *w, *h, &graph)?,
@@ -2565,6 +2588,14 @@ impl Node<'_> {
         });
         Ok(vec![])
     }
+}
+
+/// RGB bytes with an alpha channel put beside them: RGBA.
+fn with_alpha(rgb: &[u8], alpha: &[u8]) -> Vec<u8> {
+    rgb.chunks(3)
+        .zip(alpha)
+        .flat_map(|(c, &a)| [c[0], c[1], c[2], a])
+        .collect()
 }
 
 /// A reference picture's size as Ideogram 4.6 takes it: scaled down to at most 4096 x 4096 pixels, each side then cut

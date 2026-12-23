@@ -1,7 +1,7 @@
 //! The messages between Pixelago's engine and its frontends, as serde types: both sides compile against this one
 //! definition. JSON text frames over a WebSocket; an image's PNG follows its `Image` message as one binary frame.
 //!
-//! Protocol 22 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
+//! Protocol 24 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
 //! if it was waiting, `Stopping` then `Interrupted` if it runs), `ListFiles` in a folder (`Files`), `Upload` an image
 //! (its bytes follow as one binary frame; answered `Uploaded` with the name LoadImage takes), `GetImage` from the
 //! output or input folder (`ImageData`, then the PNG), `SaveGraph` and `LoadGraph` in the graphs folder (`Saved`,
@@ -54,7 +54,9 @@
 //! connection is sent its `Hello` and answered `Error` to anything else; 20 error codes: `Error`, `Failed` and each
 //! `Problem` may carry a `code` (see `code`), a stable name for what went wrong beside the English message; 21 the
 //! log's error lines marked (`log_line`, `is_error_line`), in `Log` and in the engine's log file alike; 22 a new
-//! access token (`NewToken`, answered `Token`), from the engine's own machine only.
+//! access token (`NewToken`, answered `Token`), from the engine's own machine only; 23 images shown and not saved: an
+//! `Image` with `input`, the input of the node it came in by (Compare images' two), and no path; 24 an
+//! image's own size, `full` in `ImageData`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -64,7 +66,7 @@ pub mod models;
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this crate describes.
-pub const PROTOCOL: u32 = 22;
+pub const PROTOCOL: u32 = 24;
 
 /// What each protocol added, by name: a frontend asks `supports(protocol, Feature::...)` (with the protocol the
 /// engine's `Hello` announced) instead of comparing numbers, so the number each feature needs is written once, here.
@@ -115,11 +117,15 @@ pub enum Feature {
     ErrorLines,
     /// 22: replacing the access token (`NewToken`, `Token`).
     NewToken,
+    /// 23: images a node shows without saving them (`Image` with `input`: Compare images).
+    ShownImages,
+    /// 24: the own size of an image sent small (`ImageData`'s `full`).
+    ImageSizes,
 }
 
 impl Feature {
     /// Every feature, oldest first.
-    pub const ALL: [Feature; 22] = [
+    pub const ALL: [Feature; 24] = [
         Feature::CatalogHints,
         Feature::ImagesByName,
         Feature::GraphFormat1,
@@ -142,6 +148,8 @@ impl Feature {
         Feature::ErrorCodes,
         Feature::ErrorLines,
         Feature::NewToken,
+        Feature::ShownImages,
+        Feature::ImageSizes,
     ];
 
     /// The protocol that added it.
@@ -169,6 +177,8 @@ impl Feature {
             Feature::ErrorCodes => 20,
             Feature::ErrorLines => 21,
             Feature::NewToken => 22,
+            Feature::ShownImages => 23,
+            Feature::ImageSizes => 24,
         }
     }
 
@@ -197,6 +207,8 @@ impl Feature {
             Feature::ErrorCodes => "error codes",
             Feature::ErrorLines => "error lines marked in the log",
             Feature::NewToken => "replacing the access token",
+            Feature::ShownImages => "comparing images",
+            Feature::ImageSizes => "image sizes",
         }
     }
 }
@@ -965,6 +977,10 @@ pub enum ServerMsg {
         node: u32,
         path: String,
         bytes: u64,
+        /// (protocol 23) The input of the node the image came in by, for one the node shows and does not save (Compare
+        /// images: `image_a`, `image_b`); its path is empty.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
     },
     Stopping {
         job: u64,
@@ -1010,6 +1026,9 @@ pub enum ServerMsg {
         w: u32,
         h: u32,
         bytes: u64,
+        /// (protocol 24) The image's own width and height, before it was shrunk to `max`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full: Option<[u32; 2]>,
     },
     Saved {
         name: String,

@@ -691,6 +691,19 @@ fn send_event(to: &UnboundedSender<Message>, job: u64, e: Event) {
                 node,
                 path: path.display().to_string(),
                 bytes: png.len() as u64,
+                input: None,
+            };
+            let _ = to.send(text(m));
+            let _ = to.send(Message::binary(png.as_ref().clone()));
+            return;
+        }
+        Event::Shown { node, input, png } => {
+            let m = ServerMsg::Image {
+                job,
+                node,
+                path: String::new(),
+                bytes: png.len() as u64,
+                input: Some(input.into()),
             };
             let _ = to.send(text(m));
             let _ = to.send(Message::binary(png.as_ref().clone()));
@@ -1614,6 +1627,7 @@ fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Re
     let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes).map_err(|e| format!("{folder}/{name}: {e}"))?;
     // (any other kind is sent as a PNG, upright: the frontend shows what Load image reads)
     let not_png = crate::picture::Kind::of(&bytes) != Some(crate::picture::Kind::Png);
+    let full = Some([w, h]);
     let (png, w, h) = if max > 0 && (w > max || h > max) {
         // (a picture with an alpha keeps it, small)
         let (px, ch) = match alpha {
@@ -1655,6 +1669,7 @@ fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Re
         w,
         h,
         bytes: png.len() as u64,
+        full,
     };
     Ok((m, png))
 }

@@ -281,3 +281,15 @@ machines, whatever still holds their channels (a job running, the log watched). 
 may be asked for. With it came TLS (`--tls-cert`, `--tls-key`: `src/tls.rs`), `--new-token` and `--require-token`, the
 token's file readable by its owner only, and tokens drawn from the system's random source directly (`src/access.rs`).
 `tests/server.rs` covers replacing a token, a given token, proxies and TLS.
+
+## Protocol 23: images shown, not saved
+
+Compare images sends its two images as `image` messages with an `input` (`image_a`, then `image_b`) and an empty `path`:
+each a PNG at its own size, with its transparency, for the node to show. Nothing is written to the output folder, and a
+run's history lists only what it saved. A frontend that doesn't know `input` shows the last of the two as the node's
+image.
+
+## Protocol 24: an image's own size
+
+`image_data` says the image's own width and height as `full`, however small it was asked for, so a frontend can say how
+large a file is beside its thumbnail.

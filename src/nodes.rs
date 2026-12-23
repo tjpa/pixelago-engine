@@ -1162,6 +1162,13 @@ fn own() -> Vec<Kind> {
             output: true,
             volatile: false,
         },
+        Kind {
+            name: "CompareImages",
+            inputs: vec![("image_a", wire(PORT_IMAGE)), ("image_b", wire(PORT_IMAGE))],
+            outputs: vec![],
+            output: true,
+            volatile: false,
+        },
     ]
 }
 
@@ -1324,6 +1331,11 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Image",
             "Writes a png, webp, tiff or qoi to the output folder and shows it, with the workflow that made it inside (not in a qoi).",
         ),
+        "CompareImages" => (
+            "Compare images",
+            "Image",
+            "Shows two images on top of each other, A left of a line and B right of it: move the pointer over them to move the line. Nothing is saved.",
+        ),
         _ => return ("", "", ""),
     };
     let help = match name {
@@ -1407,6 +1419,7 @@ const PALETTE_ORDER: &[&str] = &[
     "DecodeTiled",
     "PreserveUnchanged",
     "SaveImage",
+    "CompareImages",
     // Upscale
     "UpscaleImage",
     "UpscaleImageBy",
@@ -1441,7 +1454,7 @@ pub fn type_kind(name: &str) -> &'static str {
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
         "SeedVR2Preprocess" | "SeedVR2PostProcess" | "PreserveUnchanged" => "image",
-        "SaveImage" | "ShowText" => "output",
+        "SaveImage" | "CompareImages" | "ShowText" => "output",
         "GenerateText" | "ReplaceText" | "JsonField" | "IdeogramMagicPrompt" => "text",
         _ => "",
     }

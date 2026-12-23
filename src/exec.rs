@@ -279,6 +279,12 @@ pub enum Event {
         path: PathBuf,
         png: Arc<Vec<u8>>,
     },
+    /// An image a node shows and does not save, by the input it came in by (Compare images).
+    Shown {
+        node: u32,
+        input: &'static str,
+        png: Arc<Vec<u8>>,
+    },
     NodeDone {
         node: u32,
         ms: u64,
@@ -467,6 +473,7 @@ enum Op {
     SampleMinimax,
     DecodeMinimax,
     SaveImage,
+    CompareImages,
     EncodeTextMoss,
     EmptyLatentMoss,
     SampleMoss,
@@ -575,6 +582,7 @@ const OPS: &[(&str, Op)] = &[
     ("Sample·MiniMax-H3", Op::SampleMinimax),
     ("Decode·MiniMax-H3", Op::DecodeMinimax),
     ("SaveImage", Op::SaveImage),
+    ("CompareImages", Op::CompareImages),
     ("EncodeText·MOSS-Image", Op::EncodeTextMoss),
     ("EmptyLatent·MOSS-Image", Op::EmptyLatentMoss),
     ("Sample·MOSS-Image", Op::SampleMoss),
