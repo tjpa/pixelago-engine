@@ -72,7 +72,18 @@ colour fix of StableSR, Jianyi Wang, Zongsheng Yue, Shangchen Zhou, Kelvin C.K. 
 Diffusion Prior for Real-World Image Super-Resolution", 2023). It is written independently from that description;
 no code of StableSR's, whose licence (S-Lab License 1.0) is not open source, is used.
 
+## Attention
+
+The fused attention kernels (`src/ops/attention.rs`, `kernels/attn_kernel.cu`, `kernels/attn2_kernel.cu`,
+`kernels/attn256_kernel.cu`) are written after these papers:
+
+- Tri Dao, "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning", 2023.
+- The int8 products: Jintao Zhang, Jia Wei, Haofeng Huang, Pengle Zhang, Jun Zhu, Jianfei Chen, "SageAttention: Accurate
+  8-Bit Attention for Plug-and-Play Inference Acceleration", 2025.
+
 ## The image models
+
+
 
 Each model's implementation follows its authors' description and reference code for what the model computes, so that
 it matches the model's weights.
@@ -95,12 +106,13 @@ it matches the model's weights.
   (`src/models/qwen3/te.rs`), its logit-normal schedule and its latent statistics. Its magic prompt (`src/models/ideogram/magic.rs`, generation in
   `src/models/qwen3/generate.rs`) follows the authors' description of the magic-prompt LoRA: the turns it is asked,
   its sampling, the shrinking of reference pictures and the shape of its answers. Its three system prompts
-  (`src/models/ideogram/magic_prompts.json`) are Ideogram's, as released with the LoRA. The schedule's normal quantile is
+  (`src/models/ideogram/magic_prompts.json`) are Ideogram's, as released with the LoRA (Apache-2.0, whose text is in
+  `tokenizers/LICENSE`). The schedule's normal quantile is
   Michael J. Wichura's "Algorithm AS 241: The Percentage Points of the Normal Distribution", Applied Statistics 37,
   1988.
 - MOSS-Image (`src/models/moss/`): OpenMOSS (project leads Zhe Xu, Donghua Yu, Qinyuan Cheng, Zhaoye Fei; advisors Xie
   Chen, Xipeng Qiu), "MOSS-Image Technical Report", 2026 (github.com/OpenMOSS/MOSS-Image, Apache-2.0).
-- MiniMax-H3-Image, its prompt expander and its ViT VAE (`src/models/minimax/`): MiniMax
+- MiniMax-H3-Image and its ViT VAE (`src/models/minimax/`), and its prompt expander (run by `src/models/qwen35/`): MiniMax
   (github.com/MiniMax-AI/MiniMax-H3-Image, MiniMax-H3-Image Community License Agreement).
 - The Wan 2.1 VAE (`src/models/wan/`, Krea 2's latents and, in its RGBA form at /16, Qwen-Image 2.1's): Team Wan,
   Alibaba, "Wan: Open and Advanced Large-Scale Video Generative Models", 2025 (github.com/Wan-Video/Wan2.1,
@@ -108,7 +120,7 @@ it matches the model's weights.
 
 ## The language models
 
-- Qwen3 (`src/models/qwen3/`, Z-Image's text encoder): Qwen Team, An Yang, Anfeng Li, Baosong Yang, Beichen Zhang,
+- Qwen3 (`src/models/qwen3/`, the text encoder of FLUX.2 Klein and Z-Image): Qwen Team, An Yang, Anfeng Li, Baosong Yang, Beichen Zhang,
   Binyuan Hui et al., "Qwen3 Technical Report", 2025 (github.com/QwenLM/Qwen3).
 - Qwen3-VL (`src/models/qwen3/`, the text encoder of Krea 2, Qwen-Image 2.1, Ideogram 4.6 and MiniMax-H3-Image): Qwen Team, Shuai
   Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui Chen et al., "Qwen3-VL Technical Report", 2025

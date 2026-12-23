@@ -213,6 +213,7 @@ Each of `problems` is `{node?, input?, message, code?}`:
 | `cycle` | the wires go round in a loop |
 | `wrong_value`, `out_of_range` | a value of the wrong kind; one outside its range |
 | `no_file`, `missing_file` | no file chosen; the file is not there |
+| `model_file` | the file is no model or LoRA the engine runs |
 | `wrong_model`, `unsupported_model` | models that do not go together; one the engine has no such node for |
 | `newer_format` | the graph's format is newer than the engine reads |
 

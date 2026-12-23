@@ -90,7 +90,8 @@ drift further from the f32 ones: on the poster the paper's colour changes, and a
 ## Speed and memory
 
 The two templates on both machines (the int8 text encoder), seconds. Warm is a second run with the models loaded;
-cold is the first run, its loading included. On this machine the page cache hides most disk reads.
+cold is the first run, its loading included. On the 5090's machine the page cache hides most disk
+reads.
 
 | File | RTX 5090: text to image, warm | 5090: edit, warm | RTX 4070 12 GB / 16 GB RAM: text to image, warm (cold) | 4070: edit, warm (cold) |
 | --- | --- | --- | --- | --- |
@@ -106,8 +107,8 @@ pixels with the small VAE; 2.2 s in tiles of 256 with the full one, whose wider 
 for text to image, 16.9 s for the edit). When the prompt changes every job, the text encoder stays on the GPU and the model streams from pinned host
 memory: 16 GB of RAM cannot hold copies of both, and the one evicted would be read from disk every job. The published int8 and bf16 rows were
 measured before that, with the int8 model streamed from pinned host memory every step. The bf16 file is larger than
-the host's memory, so it streams from disk every step. Use it only on large cards. The edit's time includes Restore
-unchanged areas (0.24 s). (4070 times measured 2026-12-11.)
+the host's memory, so it streams from disk every step. Use it only on large cards. The edit's time includes Preserve
+unchanged (0.24 s). (4070 times measured 2026-12-11.)
 
 **Faster (2026-12-10):** a call of the int8 file at 1024 x 1024 went from 390 to 278 ms on the 5090, with the same
 results (the 96 eval calls' errors unchanged, 1.67 % and bf16's 0.50 %):
@@ -160,7 +161,8 @@ text encoder itself, so no second language model is loaded.
 - Generation keeps a bf16 KV cache (about 0.15 MB a token), made for the prompt and the most tokens an answer may
   take: 8192 by default, about 1.4 GB with a 1000-token prompt. A step reads only the rows written, so the limit costs
   memory, not time (the 4070's magic prompt 40.3 to 41.6 s at 8192, 41.2 to 41.4 s at 2048). The prompt is
-  prefilled with the encoder's own path; each new token is an int8 GEMV per linear.
+  prefilled with the encoder's own path; each step after it runs the new token, and up to three
+  drafted from the text so far, through one int8 GEMV per linear.
 - Speed on the 5090: about 106 tokens/s without the LoRA, 89 with it. The poster template's two answers take about
   17 s; the night-bakery edit's about 5 s.
 - Check (`examples/magic_prompt_check.rs`, greedy, against the same LoRA in bf16 elsewhere): the first 98 characters

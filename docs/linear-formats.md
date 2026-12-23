@@ -1,14 +1,14 @@
 # One linear layer for every format
 
-Plan agreed 2026-12-03.
+Planned and done 2026-12-03. "Why" and the steps are the plan as it was; each step says what came of it.
 
 ## Why
 
-The engine reads four weight formats through one shared linear layer (`src/models/linear.rs`): bf16, fp8, int8
-convrot and NVFP4. Z-Image, FLUX.2 Klein and the Qwen3 text encoder use it, so they read all four, mixed layer by
-layer. MiniMax-H3 and MOSS-Image do not. Their products sit inside larger kernels that also do the rotation,
-quantisation, norms, RoPE and SwiGLU around them. Those kernels are fast, but they take int8 convrot only, so a
-MiniMax-H3 file in any other format has nowhere to go.
+When this was planned, the engine read four weight formats through one shared linear layer (`src/models/linear.rs`): bf16, fp8, int8
+convrot and NVFP4. Z-Image, FLUX.2 Klein and the Qwen3 text encoder used it, so they read all four, mixed layer by
+layer. MiniMax-H3 and MOSS-Image did not. Their products sat inside larger kernels that also did the rotation,
+quantisation, norms, RoPE and SwiGLU around them. Those kernels are fast, but they took int8 convrot only, so a
+MiniMax-H3 file in any other format had nowhere to go.
 
 A kernel library can fuse per format, not per model. Each weight format implements one operation, "a linear with an
 optional step before it", and model code never names a format:
@@ -23,8 +23,8 @@ This plan gives the engine that shape. The work then splits into two tracks:
 
 1. **The input step in the shared linear.** `Linear::mm_step(x, step)`, where the step comes before the product:
    SwiGLU first (the Qwen3 text encoder's MLP). A norm shared by several linears (q, k and v) comes with step 2, where
-   MiniMax-H3's fused int8 kernels need it. Every format runs a step unfused for now, and a format adds its fused
-   version as models bring their kernels over. The layer also reads AWQ's per-input-channel scale (`pre_quant_scale`), which multiplies the input
+   MiniMax-H3's fused int8 kernels need it. int8 convrot fuses SwiGLU with its input's
+   quantisation; the other formats run the step on its own. The layer also reads AWQ's per-input-channel scale (`pre_quant_scale`), which multiplies the input
    before the product, in every format. The accessors that fused model code uses (`int8`, `fp4`) refuse a linear
    with such a scale, so that code falls back to the shared path instead of skipping the scale.
    - Check: Z-Image, Klein and the Qwen3 text encoder give unchanged pictures and conditioning.
@@ -32,7 +32,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
    Qwen3 text encoder runs it with MiniMax's settings: 50 layers, RoPE base 5,000,000, output after layer 50. Its int8
    fused kernels become the int8 format's fused steps.
    - Check: the int8 file gives the same conditioning at the same speed.
-   - Then the NVFP4 file is read and measured against the bar with the tools pipeline.
+   - Then the NVFP4 file is read and measured against the bar with our conversion tools (not published).
 
    **Done 2026-12-03.** An all-int8-convrot file keeps the fused kernels (its release check bit for bit as before);
    any other format runs on the shared path. The int8 kernels themselves have not moved yet: they move with step 3,
@@ -75,11 +75,11 @@ This plan gives the engine that shape. The work then splits into two tracks:
    | bf16 | 40.2 GB | 1.33 % | 25.7 dB | 8.2 s (streamed: larger than the GPU) |
    | NVFP4, rounded to nearest, input scales on the 6 calibration prompts | 12.5 GB | 13.9 % | 13.5 dB | 2.4 s |
    | the same NVFP4 weights, bf16 activations | 12.5 GB | 10.0 % | 16.0 dB | 6.2 s |
-   | NVFP4, GPTQ on the 6 calibration prompts (tools 73bc153) | 12.5 GB | 10.3 % | 17.1 dB | 2.4 s |
+   | NVFP4, GPTQ on the 6 calibration prompts  | 12.5 GB | 10.3 % | 17.1 dB | 2.4 s |
    | the same GPTQ weights, bf16 activations | 12.5 GB | 6.6 % | 17.7 dB | 6.5 s |
 
    bf16 runs right through the shared path. NVFP4 runs, fast, but is far from the bar (3.77 %): its 4-bit weights
-   rounded to nearest cost 10 % alone (as the tools' simulation of 4-bit weights found, 9.6 %), and its 4-bit
+   rounded to nearest cost 10 % alone (as a simulation of 4-bit weights found, 9.6 %), and its 4-bit
    activations the rest. Calibrated weights (GPTQ, each block's scale chosen as it is reached) take a third off both,
    but not enough: 6.6 % from the weights alone and 4 more points from the activations, still nearly three times the
    bar. NVFP4 for this model needs more than calibration, such as its most sensitive linears in a wider format.
@@ -100,7 +100,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
    | rounded to fp8 (no input scale: expanded to bf16) | 0.388, 0.492, 0.361, 0.334 | 280 ms |
 
    The formats agree call by call. A file without input scales multiplies in bf16, about twice the int8 time. With
-   a LoRA merged (test_lora1), bf16 and int8 still agree to 3.0 % on one step (3.1 % without it), and the LoRA moves
+   a LoRA merged, bf16 and int8 still agree to 3.0 % on one step (3.1 % without it), and the LoRA moves
    both alike (15.2 % and 15.7 %).
 4. **Recognition per architecture.** `formats.rs` accepts a model in any format the shared layer reads, instead of
    naming one per model.
@@ -124,16 +124,17 @@ This plan gives the engine that shape. The work then splits into two tracks:
    | NVFP4 (rounded to nearest, input scales the fp8 ones / 6) | 0.311, 0.440, 0.330, 0.201 | 97 ms |
 
    bf16 and int8 read right. NVFP4 runs, natively and fastest, but its weights rounded to nearest (from fp8, twice
-   rounded) cost 0.20 to 0.33 alone: a format for the tools to calibrate, as with MiniMax-H3. Two faults these files
+   rounded) cost 0.20 to 0.33 alone: a format that needs calibrated weights, as with MiniMax-H3. Two faults these files
    found are fixed: Klein read its MLP width from a raw shape (half of it for NVFP4: `linear::dims_of`), and the shared
    int8 path's 48 KiB shared-memory row left no room for its reduction cells at exactly 12,288 wide (Klein's single
    blocks). The Z-Image, Klein 4B and Klein 9B template pictures are pixel-identical before and after.
 
 ## Where this leaves things
 
-Every model whose linears are dense matrices now reads bf16, fp8, int8 convrot and NVFP4, mixed as a file likes. A new
+Every diffusion model, and every Qwen3 and Qwen3-VL text encoder, now reads bf16, fp8, int8 convrot and NVFP4, mixed as
+a file likes. (Qwen3.5 has its own loader: int8, NVFP4 and W4A8.) A new
 format is one more `Format` in `models/linear.rs`, read by all of them; a new architecture reads all four from its
-first day. The formats' quality is the tools' work: NVFP4 rounded to nearest is too coarse for these models, and needs
+first day. The formats' quality is the converter's work: NVFP4 rounded to nearest is too coarse for these models, and needs
 calibrated weights before any file in it is recommended.
 
 ## Rules
@@ -141,5 +142,5 @@ calibrated weights before any file in it is recommended.
 - No step may slow an int8 path: its time is measured before and after.
 - Pictures and conditioning from files that ran before must stay as they were (bit-identical where the arithmetic is
   unchanged).
-- A format reading correctly is not the same as passing the bar. The tools pipeline still decides which files are
-  recommended.
+- A format reading correctly is not the same as passing the bar. Whole pictures measured against the bar
+  still decide which files are recommended.

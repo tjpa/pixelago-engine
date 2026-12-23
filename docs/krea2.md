@@ -1,6 +1,6 @@
 # Krea 2
 
-Plan drafted 2026-12-03.
+Planned and done 2026-12-03; NVFP4 added 2026-12-04.
 
 ## What it is
 
@@ -8,13 +8,13 @@ Krea 2 Turbo is a text-to-image model: a single-stream diffusion transformer wit
 Qwen3-VL 4B language model, decoding through the Wan 2.1 VAE. Its template runs it with Euler, the simple schedule, 8
 steps, CFG 1 (no negative prompt), at 1024 × 1024.
 
-| Part | What it is | Files here |
+| Part | What it is | Files |
 | --- | --- | --- |
 | Text encoder | Qwen3-VL 4B's language half (36 layers, 2560 wide). Krea 2 takes the hidden states after 12 of its layers (2, 5, 8, … 35), not one | `qwen3vl_4b_bf16` (8.9 GB), `qwen3vl_4b_fp8_scaled` (5.2 GB) |
 | Diffusion model | 28 blocks, 6144 wide, 48 query and 12 key/value heads, a sigmoid gate on attention, SwiGLU, one shared modulation (AdaLN-single), RoPE over three axes. Before them a text adapter: 2 blocks across the 12 layers of each token, a learned mix of the 12, 2 more blocks across the tokens | `krea2_turbo_bf16` (26.3 GB), `krea2_turbo_nvfp4` (7.7 GB, no input scales) |
 | VAE | The Wan 2.1 VAE, 16 latent channels, 8× down. It is a video VAE; for one picture its 3D convolutions reduce to 2D ones | `qwen_image_vae` (also Qwen-Image's) |
 
-The model is also published in fp8 and int8 convrot, which this folder does not have.
+The model is also published in fp8 and int8 convrot (`krea2_turbo_int8_convrot`, 13.5 GB, the template's).
 
 ## Steps
 
@@ -35,7 +35,7 @@ The model is also published in fp8 and int8 convrot, which this folder does not 
    Encode text, Empty latent, Sample, Decode), the sampler's schedule (shift 1.15), a template workflow, the preview's
    colour factors.
    - Check: the template picture against the recorded one at the same seed, and its time against the benchmark's.
-6. **Later, not in this plan:** LoRAs (the folder has one), image edit and the style reference, fused kernels for speed.
+6. **Later, not in this plan:** LoRAs, the style reference and fused kernels for speed (all done, below).
 
 ## Done 2026-12-03
 
@@ -78,24 +78,24 @@ layers those also patch: `img_in`, the time and text MLPs, `time_mod_proj`, the 
 darkbrush at 0.8 on the int8 file, against a benchmark run with the same LoRA: the first call 4.6 % merged into bf16,
 5.1 % kept int8, where the LoRA itself moves that call 60 %. The template's picture: 15.0 dB from the benchmark's merged
 into bf16, 15.4 dB kept int8. Merged into bf16 the model is 26 GB and streams on a 32 GB card (sampling 6.6 s); kept
-int8 it keeps the fused path (2.25 s). So the LoRA node keeps the model's format (for every family, since 2026-12-04).
+int8 it keeps the fused path (2.25 s). So the LoRA node keeps the model's format (since 2026-12-04 for
+every family it merges into, but Qwen-Image 2.1, which merges into bf16).
 
-Not yet: image edit and the style reference, fused NVFP4 blocks (that file has no input scales), and fetching the files
-from the missing-models window (Z-Image and Klein are not listed there either).
+Not yet: fused NVFP4 blocks.
 
 ## Plan: the style reference (drafted 2026-12-03)
 
 The workflow ("Image Style Reference (Krea-2 Turbo)"): the `krea2_style_reference` LoRA at 1.0; one to three pictures
 and a prompt through an edit text encode; the reference latents appended to the model's sequence (modulated as at
-timestep 0); CFG 1, euler, simple, 8 steps. The pictures reach the model two ways, and both are new to the engine:
+timestep 0); CFG 1, euler, simple, 8 steps. The pictures reach the model two ways, and both were new to the engine:
 
 - **Seen by the text encoder.** Each picture, scaled to about 384 x 384, goes through Qwen3-VL 4B's vision tower (24
   blocks, 1024 wide, 16 x 16 patches, two frames a patch); its tokens take the place of `<|image_pad|>` in "Picture 1:
   ...", and three deepstack mergers add the tower's layers 5, 11 and 17 into the language model's first three layers at
   those tokens. The positions become three-axis (Qwen3-VL's interleaved MRoPE), which text alone never needed. The
   template is the edit one ("Describe the key features of the input image ...").
-- **As reference latents.** Each picture, scaled to about 1024 x 1024, is encoded by the Wan 2.1 VAE (its encoder: only
-  the decoder runs today) and appended to the model's sequence after the image tokens, at RoPE index 1, 2, 3, modulated
+- **As reference latents.** Each picture, scaled to about 1024 x 1024, is encoded by the Wan 2.1 VAE (its encoder: only the
+  decoder ran then) and appended to the model's sequence after the image tokens, at RoPE index 1, 2, 3, modulated
   as at timestep 0.
 
 Steps, each checked against recordings:
@@ -107,7 +107,7 @@ Steps, each checked against recordings:
 5. An Encode edit node for Krea 2 (text encoder, VAE, prompt, up to three pictures) and a template.
 
 The vision tower is the largest part. It also serves any later Qwen3-VL model that looks at pictures (Qwen-Image 2.1,
-Ideogram 4), and the identity-edit LoRA in the models folder likely takes the same path.
+Ideogram 4.6).
 
 **Done 2026-12-03.** Against the recordings (a fox in a snowy forest, the doodled martini as the style; with one picture
 and with two):
@@ -177,7 +177,7 @@ tips one way in one and the other in the other (each is as near its bf16 picture
 because they keep the model's F32 norms and modulation as they are.
 
 The last row is our GPTQ file with the published file's split: the same weights, the attention gate, wo and MLP down
-marked `full_precision_matrix_mult` (convert `--full-precision '\.(attn\.(gate|wo)|mlp\.down)$'`). Their inputs left
+marked `full_precision_matrix_mult`. Their inputs left
 unquantized take the calls' error from 16.4 % to 13.8 %, the lowest of the NVFP4 files, but the pictures only come to
 the published file's (19.5 dB, LPIPS 0.233) and a call is 70 % slower. The FP4 weights themselves cost most of the
 distance: int8 stays the better file for a card that holds it.

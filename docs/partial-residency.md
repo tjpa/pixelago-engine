@@ -1,6 +1,8 @@
 # Partial residency (design, 2026-12-10; off by default) and per-step budgets (2026-12-11)
 
-A model bigger than the room the plan has for it today streams in full: every pass fetches all of its weights from
+"Why" describes the engine before either; the per-step budgets, at the end, are what the engine runs now.
+
+A model bigger than the room the plan has for it streams in full: every pass fetches all of its weights from
 host memory, however much of the card is free. Partial residency keeps as much of such a model on the GPU as fits, and
 streams only the rest.
 
@@ -8,8 +10,8 @@ streams only the rest.
 
 On the RTX 4070 (12 GB, 16 GB of RAM), Ideogram 4.6's sampler takes 1.2 s a step (14.5 s for 12 steps at 832 x 1216),
 where a step's compute alone should take about 0.7 to 0.9 s (not yet measured there). The models' budget there is 7.0 to 7.4 GB: free memory (11.4 GB)
-less the streaming window (1 GB) and what the graph needs beside its weights. That need is measured on branch
-`measured-budget` at 2.5 to 3.0 GB. The int8 diffusion model is 9.4 GB on the GPU, so it never fits: it streams all
+less the streaming window (1 GB) and what the graph needs beside its weights. That need was measured at 2.5
+to 3.0 GB. The int8 diffusion model is 9.4 GB on the GPU, so it never fits: it streams all
 9.4 GB every step. Meanwhile the text encoder (6.7 GB), which nothing uses after the encode, stays resident through
 the whole sampling.
 
@@ -87,7 +89,7 @@ whole.
 1. The plan's part action, its laws and mutants (`cargo test -p pixelago-protocol`, `protocol/examples/mutants.rs`).
 2. `Residence` and `Model` partial holds; the Ideogram 4.6 diffusion model first, then the other kinds.
 3. The eviction policy chosen above, and the copy back to host memory.
-4. The measured budget (`measured-budget`) merged with it: every GB it frees is then a GB less streamed a step.
+4. The measured budget merged with it: every GB it frees is then a GB less streamed a step.
 5. Timings on the 4070 (all four templates of Ideogram 4.6, and MOSS-Image and Krea 2, whose models also stream
    there), and a check on the 5090 that nothing changed.
 
@@ -183,7 +185,7 @@ each step its own budget:
   every job (the magic edit's third run 46.2 s against 29.9).
 - **VAE passes tile instead.** Decode, Encode image and an edit's Encode edit (FLUX.2's VAE: Ideogram 4.6 and Klein)
   are planned at 1 GB beside the weights at most, and tile to fit what the residents leave
-  (`run::untiled_or_tiled`; the tiles give the same picture). Only a pass whose smallest tiles find the card full is
+  (`run::untiled_or_tiled`; the tiles give the same picture). MiniMax-H3's and SeedVR2's VAEs do not. Only a pass whose smallest tiles find the card full is
   answered by sending models off. A tiled decode's estimate counts what it keeps for the whole picture (each stage's
   output stays on the GPU for the next), so the first tile size tried fits.
 

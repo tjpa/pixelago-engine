@@ -7,7 +7,8 @@ Version 1 was adopted on 2026-11-15.
 
 The types are in `protocol/src/lib.rs` (`Graph`, `GraphNode`, `Input`, `FORMAT`); reading a graph into the graph core's
 request in `protocol/src/graph_core/` (`node_args`, tested in `src/exec.rs`); the checks in the core
-(`protocol/src/graph_core/core.rs`, each rule a law checked by `laws.rs`); the file and clipboard parts in the frontend's `src/editor.rs`.
+(`protocol/src/graph_core/core.rs`, each rule a law checked by `laws.rs`); the file,
+clipboard and run parts in the frontend's `src/editor.rs` and `src/editor/`.
 
 ## 1. The format
 
@@ -46,12 +47,16 @@ request in `protocol/src/graph_core/` (`node_args`, tested in `src/exec.rs`); th
   full layout is laid out by the frontend.
 - **`editor`** (Pixelago's frontend): what only the editor uses. `nodes` holds, by node id, a node's `mode`
   (`"bypass"` or `"mute"`), `collapsed`, and `seed` (by input name, what the seed does after each run: `"random"`,
-  `"increment"`, `"decrement"`), and `size`, `[w, h]`, when it was resized; `reroutes` holds dots by id, `"<id>": [x, y]`; `wires` the dots each wire passes
+  `"increment"`, `"decrement"`), `size`, `[w, h]`, when it was resized, and its `title`, `color`, `locked`, `sockets` (fields shown as
+  sockets) and `boxes` (text boxes' heights) when changed; `reroutes` holds dots by id, `"<id>": [x, y]`; `wires` the dots each wire passes
   through, by the input it goes into, `"<node>:<input>": [dot ids]`; `groups` holds `{title, rect: [x, y, w, h],
-  color}` and `notes` holds `{text, rect}`. A graph file runs as it is, bypassed and muted nodes included.
+  color}` and `notes` holds `{text, rect, color}`;
+  `values` and `value_wires` hold value nodes and their wires, `vars` the workflow's variables, `choices` how a text's
+  choices are picked and `runs` how many runs it has had. A graph file runs as it is, bypassed and muted nodes included.
 - **`source`** (Pixelago's frontend): what a run carries. The frontend submits the graph with bypassed nodes passed
   through and muted ones (and the nodes needing them) left out, and the whole file as `source`; a frontend opening the
-  graph (from a saved image) reads `source` instead.
+  graph (from a saved image) reads `source` instead. `variables` holds the names its texts used, with the values put in.
+- **`targets`**: a list of node ids. Only those nodes, and what they need, are run.
 - **Any other key** is kept as it came and ignored by the engine: frontends may add their own without a new version.
   The engine passes the whole graph, these keys included, into the images it saves.
 
@@ -83,7 +88,7 @@ index (draft 0); frontends write names.
 
 **Files** are named by their path under one of the engine's folders, with forward slashes: model files under the
 models folder (`"diffusion_models/moss_image_base_int8_convrot.safetensors"`), images under the input folder (an
-uploaded image is `"uploads/<hash>.png"`). The graph holds the name, never the file; the catalog's `folder` hint says
+uploaded image is `"uploads/<hash>.<ext>"`, with its kind's extension). The graph holds the name, never the file; the catalog's `folder` hint says
 which folder an input lists.
 
 **A value left out** takes the catalog's default for that input, the one a new node starts with (a choice without a
@@ -93,16 +98,22 @@ read a graph, so what they show is what runs.
 
 ### What the engine checks
 
-The engine reports all of a graph's problems before anything runs, each at a node and input where one applies
-(`rejected`, with `problems`). The graph core checks the graph's structure and values; the host checks the three things
-the core cannot see: input names (the core sees inputs by position), file names, and the version.
+The engine reports problems before anything runs, each at a node and input where one applies (`rejected`, with
+`problems`): all those on the nodes an output depends on, or on every node when the graph has no output. The graph core checks the graph's structure and values; the host checks what the
+core cannot see: input names (the core sees inputs by position), file names, the files themselves, and the version.
 
 | Problem | Meaning |
 | --- | --- |
 | newer version | `pixelago` above what the engine reads |
 | no such input | an input name the node's type does not have, named in the message, with the family for a model's node and "delete the wire into it" for a wire (the host) |
 | not a file name | a model, LoRA or image name that would leave its folder: a leading `/`, a `..`, a `\`; on Windows also a drive (`C:`) or a device name (`CON`, `NUL`...) (the host) |
-| no output | no node of an output type (Save image) |
+| no file | a required file not chosen (the host) |
+| missing file | a file that is not in its folder (the host) |
+| model file | a file that is no model or LoRA the engine runs (the host) |
+| wrong model | models of families that do not go together (the host) |
+| unsupported model | a family the engine has no such node for (the host) |
+| resolved type | a type the engine puts in a generic loader's or node's place, named in the graph (the host) |
+| no output | no node of an output type (Save image, Compare images, Show text) and no `targets` |
 | no type | a type the catalog does not have |
 | duplicate | a second node with the same id |
 | dangling | a wire from a node not in the graph |
@@ -126,18 +137,19 @@ and a choice as its index. The core's laws are unchanged by version 1.
 
 **Model loaders.** A model comes from a generic loader (`LoadDiffusionModel`, `LoadTextEncoder`, `LoadVAE`) whose
 one input, `file`, names a file in its models folder. The engine reads the file's header to tell its family
-(MOSS-Image, FLUX.2 Klein, MiniMax-H3, by their tensor names) and checks the loader as
-that family's, so its output carries the family's port. A VAE's family is its latents' family: MOSS-Image and FLUX.2
-Klein share the FLUX.2 VAE, so a VAE file is "FLUX.2" (`LoadVAE·FLUX.2`, `Decode·FLUX.2`), and both families' samplers
-and empty latents carry FLUX.2's latent port. The nodes every family shares (`EncodeText`, `EncodeEdit`,
-`EmptyLatent`, `Sample`, `Decode`) take their family from what is wired into them, by ports: a node takes the family
+(MOSS-Image, FLUX.2 Klein, Z-Image and so on, by their tensor names) and checks the loader as
+that family's, so its output carries the family's port. A VAE's family is its latents' family: MOSS-Image, FLUX.2
+Klein and Ideogram 4.6 share the FLUX.2 VAE, so a VAE file is "FLUX.2" (`LoadVAE·FLUX.2`, `Decode·FLUX.2`), and these families' samplers
+and empty latents carry FLUX.2's latent port. The other generic nodes (`EncodeText`, `EncodeEdit`,
+`EmptyLatent`, `Sample`, `Decode`, `Lora`, `EncodeImage` and so on) take their family from what is wired into them, by ports: a node takes the family
 whose type takes, at its first wired input, the port its source gives (Encode text and Encode edit from their text
 encoder, Sample from its model, Decode from
 its VAE or from a FLUX.2 latent); failing that, the family whose type gives the port the node it feeds takes there
-(an empty latent from its sampler). A port several families share settles nothing by itself (an image; a FLUX.2
+(an empty latent from its sampler). A file two families read (Qwen3-VL 8B: Qwen-Image 2.1's and Ideogram 4.6's text
+encoder) takes the one that fits what its loader feeds. A port several families share settles nothing by itself (an image; a FLUX.2
 latent feeding a generic node), except that a node feeding one family's node takes that family. Each becomes its
-family's type, with its inputs: MOSS-Image's Sample has steps, CFG and the rest, FLUX.2 Klein's seed, steps, CFG and
-an optional negative, MiniMax-H3's only a seed. A value for an input the family's node does not have is
+family's type, with its inputs: MOSS-Image's Sample has steps, CFG and the rest, FLUX.2 Klein's the same but
+skip-layer guidance, MiniMax-H3's only a seed. A value for an input the family's node does not have is
 left out (it stays in the file); a MiniMax-H3 model wired into a sampler fed MOSS-Image conditioning is a port error.
 A file
 that is not a model the engine runs is a problem on the loader's `file`, saying what it is (another part, another
@@ -158,8 +170,8 @@ new ids and leaves out wires from nodes that were not copied.
 
 An **image** saved by Save image carries the graph that made it, as submitted (layout included): a PNG in an
 uncompressed iTXt chunk with the keyword `pixelago`, a WebP or TIFF in its XMP as `<pixelago:graph>` (QOI carries
-none). The frontend's `tests/golden` holds one of each, which it must always open. The frontend opens it from the Image tab ("Open its graph") or from a PNG
-dropped anywhere but on a Load image node (there, the PNG is uploaded as the node's image).
+none). The frontend's `tests/golden` holds one of each, which it must always open. The frontend opens it from the Image tab ("Open its workflow") or
+from a saved image dropped on the canvas (on a Load image node, it is uploaded as the node's image instead).
 
 ## 2. Draft 0
 
@@ -190,7 +202,8 @@ Building and running MOSS-Image and MiniMax-H3 graphs from the palette, saving a
 6. **A node type that gained an input broke old files.** A new required value input made every saved graph with that
    node fail "missing".
 7. **Files name, never hold, their inputs.** A graph moves between machines only with its model files and uploaded
-   images; a missing one shows in red in the frontend's drop-down, and fails when the node runs. Kept as it is.
+   images; a missing one shows in red in the frontend's drop-down, and the engine refuses the run,
+   naming it. Kept as it is.
 8. **Nothing said which format a file was.**
 9. **An image did not know its graph.**
 
@@ -205,6 +218,5 @@ The six changes, each adopted as recommended:
 | V5 | values left out take the catalog's default | version numbers per node type |
 | V6 | saved images carry their graph | images and graphs kept apart |
 
-Not part of version 1: node colours (they would go in `editor`, needing no new version);
-embedding input images in graph files; subgraphs. Groups, notes, reroutes, bypass, mute, collapse and seed control
-came later in `editor`, with no new version.
+Not part of version 1: embedding input images in graph files; subgraphs. Groups, notes, node colours, reroutes, bypass,
+mute, collapse and seed control came later in `editor`, with no new version.

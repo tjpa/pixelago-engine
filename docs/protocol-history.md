@@ -133,7 +133,7 @@ glibc's freed heap goes back to the system (`malloc_trim`). What the models made
 stays cached, so the next run loads only the models. The connection that asked is answered `unloaded` (how many
 models, and the MB of host and GPU memory the weights held before and after); watchers of the cache hear the new
 cache. `memory_settings` sets the rest, one setting for the engine (the last connection to send it sets it; the
-app sends its own as it connects: Preferences > System): `idle_unload`, seconds, unloads the same way once no job has
+app sends its own as it connects: Preferences > Engine): `idle_unload`, seconds, unloads the same way once no job has
 run for that long since the last ended (once: not again until a job runs; 0, the default, never); and
 `release_text_encoders` (off by default) has each job release a text encoder after the last node that uses it (its
 loader's output leaves the cache, it leaves the GPU, and its weights go): less memory while sampling, the prompts it
