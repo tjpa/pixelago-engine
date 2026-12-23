@@ -198,9 +198,8 @@ fn tile_progress(ev: &mut dyn FnMut(Event), id: u32) -> impl FnMut(usize, usize)
     }
 }
 
-/// Tells the person how a Decode or Encode image (`what`) was tiled: that it ran in tiles (of `tiled`'s size in cells
-/// of `k` pixels) because the whole did not fit the GPU's memory, and (`tiling`, as the VAE's last tiled pass took
-/// it) when the computer's memory was too short for exact tiles. Says nothing of a tiled node's exact tiles.
+/// Tells the person how a Decode or Encode image (`what`) was tiled, where that matters to them (`tile_notice`), and
+/// logs tiles that were not exact for want of the computer's memory.
 fn tiled_notice(
     ev: &mut dyn FnMut(Event),
     id: u32,
@@ -209,31 +208,32 @@ fn tiled_notice(
     k: usize,
     tiling: Option<Tiling>,
 ) {
-    let text = match (tiled, tiling) {
-        (Some(tile), t) => format!(
-            "Too large to {what} whole in the GPU's memory: done in tiles of {} pixels, {}",
-            tile * k,
-            match t {
-                Some(Tiling::NearExact) => {
-                    "which give nearly the same image (the computer's memory was too short to keep them exact)."
-                }
-                Some(Tiling::Blended) => {
-                    "blended at their edges, so faint seams may show (the computer's memory was too short for \
-                     exact tiles)."
-                }
-                _ => "which give the same image.",
-            }
-        ),
-        (None, Some(Tiling::NearExact)) => format!(
-            "The computer's memory was too short for exact tiles: these give nearly the same image as a whole \
-             {what}."
-        ),
-        (None, Some(Tiling::Blended)) => "The computer's memory was too short for exact tiles: the tiles are \
-                                          blended at their edges, so faint seams may show."
-            .into(),
-        _ => return,
-    };
-    ev(Event::Notice { node: id, text });
+    if tiling == Some(Tiling::NearExact) {
+        crate::elog!(
+            "pixelago-server: node {id}: free memory (RAM) was short, so the tiles' working data was kept at half \
+             precision (no visible difference)"
+        );
+    }
+    if let Some(text) = tile_notice(what, tiled.map(|t| t * k), tiling) {
+        ev(Event::Notice { node: id, text });
+    }
+}
+
+/// What a node says of its tiles: that it ran in tiles (of `tiled` pixels) because the whole did not fit the GPU's
+/// memory, and that seams may show (`tiling`, as the VAE's last tiled pass took it) when the computer's memory was too
+/// short for any but blended ones. Nothing of a tiled node's exact tiles, nor of near-exact ones: a step of 255 at
+/// most from exact is nothing to act on.
+fn tile_notice(what: &str, tiled: Option<usize>, tiling: Option<Tiling>) -> Option<String> {
+    const SEAMS: &str = "Not enough free RAM, so faint seams may show in the image. Closing other programs may help.";
+    let seams = tiling == Some(Tiling::Blended);
+    match tiled {
+        Some(px) => {
+            let done =
+                format!("Too large to {what} whole in the GPU's memory, so it was done in tiles of {px} pixels.");
+            Some(if seams { format!("{done} {SEAMS}") } else { done })
+        }
+        None => seams.then(|| SEAMS.to_string()),
+    }
 }
 
 /// A VAE that Encode image's nodes encode with: FLUX.1's or FLUX.2's, or Wan 2.1's or Qwen-Image 2.1's.
@@ -2610,8 +2610,22 @@ fn ideogram_ref_size(w: usize, h: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Memory, decode_tile, untiled_or_tiled};
+    use super::{Memory, Tiling, decode_tile, tile_notice, untiled_or_tiled};
     use crate::error::{Error, Result};
+
+    /// Tiles are spoken of where the person can see them or do something about them, and only there.
+    #[test]
+    fn a_node_speaks_of_its_tiles_only_when_it_matters() {
+        for t in [None, Some(Tiling::Exact), Some(Tiling::NearExact)] {
+            assert_eq!(tile_notice("decode", None, t), None);
+            let auto = tile_notice("decode", Some(512), t).unwrap();
+            assert!(auto.contains("tiles of 512 pixels") && !auto.contains("RAM"), "{auto}");
+        }
+        for tiled in [None, Some(512)] {
+            let seams = tile_notice("decode", tiled, Some(Tiling::Blended)).unwrap();
+            assert!(seams.contains("seams"), "{seams}");
+        }
+    }
 
     fn full<T>() -> Result<T> {
         Err(Error::OutOfMemory("full".into()))
