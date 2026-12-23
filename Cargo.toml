@@ -1,6 +1,6 @@
 [package]
 name = "pixelago-engine"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Pixelago's image generation engine: Rust host and graph core, CUDA kernels"

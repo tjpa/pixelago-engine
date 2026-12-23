@@ -13,7 +13,7 @@ WebAssembly. In any other language, the JSON below is all you need.
 Connect to `ws://127.0.0.1:8190/`. The engine speaks first (`←` is the engine, `→` the client):
 
 ```
-← {"type":"hello","protocol":24,"engine":"pixelago-engine 0.2.11","catalog":[...]}
+← {"type":"hello","protocol":24,"engine":"pixelago-engine 0.2.12","catalog":[...]}
 → {"type":"submit","id":1,"label":"lighthouse","graph":{"pixelago":1,"nodes":[...]}}
 ← {"type":"queued","re":1,"job":7,"ahead":0}
 ← {"type":"started","job":7}
