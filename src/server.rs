@@ -1881,7 +1881,7 @@ fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
     if let Err(e) = crate::picture::read_rgba(bytes) {
         return ServerMsg::Error {
             code: Some(pixelago_protocol::code::UNREADABLE_FILE.into()),
-            message: format!("upload {name}: not a picture this engine reads: {e}"),
+            message: format!("upload {name}: not an image this engine reads: {e}"),
         };
     }
     let ext = crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext);

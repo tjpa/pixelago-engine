@@ -559,7 +559,7 @@ impl Dit {
         );
         ensure!(
             h % 2 == 0 && w % 2 == 0,
-            "SeedVR2: a latent of {w} x {h}: its sides must be even (the picture's multiples of 16)"
+            "SeedVR2: a latent of {w} x {h}: its sides must be even (the image's multiples of 16)"
         );
         let d = self.d;
         let (hp, wp) = (h / 2, w / 2);

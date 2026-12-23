@@ -4,7 +4,7 @@ Done 2026-12-09.
 
 ## What it is
 
-Ideogram 4.6 dev makes pictures from a prompt and edits pictures by instruction. It is strong at lettering. Its
+Ideogram 4.6 dev makes images from a prompt and edits images by instruction. It is strong at lettering. Its
 template runs Euler with the model's own `ideogram` schedule for 12 steps, at CFG 1 (no negative prompt).
 
 | Part | What it is | Files |
@@ -15,15 +15,15 @@ template runs Euler with the model's own `ideogram` schedule for 12 steps, at CF
 
 Its pieces in the engine:
 
-- **The schedule** `ideogram` is the model's own logit-normal in time. Its mean is shifted by the log of the picture's
+- **The schedule** `ideogram` is the model's own logit-normal in time. Its mean is shifted by the log of the image's
   size: 1.25 + 0.25 ln(pixels / 512²), with std 2.25, clamped to log-SNR [-15, 18]. The last sigma is about 5.5e-4,
   not 0.
 - **Encode text** wraps the prompt in the model's chat template; the assistant turn is opened only when there are no
-  pictures. It allows at most 2048 tokens.
-- **Encode edit** takes up to three pictures. Each is resized to multiples of 32 (lanczos, at most 4096 × 4096) and
+  images. It allows at most 2048 tokens.
+- **Encode edit** takes up to three images. Each is resized to multiples of 32 (lanczos, at most 4096 × 4096) and
   encoded by the VAE. They enter the sequence as 4 × 4 latent patches, at most 20480 tokens in all, each grid placed
-  after the text. **Empty latent** wired to a picture takes its size as Encode edit does (multiples of 32, at most
-  4096 × 4096), so an edit is made at the picture's own detail (until 2026-12-10 it was scaled to about 1 MP).
+  after the text. **Empty latent** wired to an image takes its size as Encode edit does (multiples of 32, at most
+  4096 × 4096), so an edit is made at the image's own detail (until 2026-12-10 it was scaled to about 1 MP).
 - **Attention** heads of 256 run in their own kernel (`attn256_kernel.cu`): K and V converted to FP16 once a call, tiles
   of 32 keys streamed in double-buffered, the scores computed once for all 256 output columns. The Attention node's
   int8 choices run S = Q K^T in int8 (`attn_h256_i8`; P V stays FP16); the default stays FP16 (see below).
@@ -41,7 +41,7 @@ These are against recordings of the authors' model in f32, 1024 × 1024,
 | Diffusion model, with a reference | each call of an edit recording | 0.3-1.4 % |
 | Diffusion model, int8 GPTQ | the same 96 calls | mean 1.67 %; 0.56 s a call |
 
-The int8 text encoder moves the template's picture only in details (mean pixel difference 5 / 255, the same
+The int8 text encoder moves the template's image only in details (mean pixel difference 5 / 255, the same
 composition), so the templates use it.
 
 ## The int8 file and the √2 bar
@@ -73,9 +73,9 @@ calls:
 Both pass the 2.24 % bar; the published one only just, before any int8 attention.
 
 The 8 eval prompts end to end from the recorded noise (`examples/ideogram_sample_check.rs`: 12 Euler steps, the
-engine's VAE), each picture against the authors' f32 one. The authors' own bf16 pipeline is the bar for pictures:
+engine's VAE), each image against the authors' f32 one. The authors' own bf16 pipeline is the bar for images:
 
-| Pictures | dB | LPIPS | DreamSim |
+| Images | dB | LPIPS | DreamSim |
 | --- | --- | --- | --- |
 | the f32 latent through the engine's VAE (the decoder alone) | 39.7 | 0.006 | 0.0004 |
 | the authors' bf16 pipeline | 31.0 | 0.037 | 0.0065 |
@@ -83,8 +83,8 @@ engine's VAE), each picture against the authors' f32 one. The authors' own bf16 
 | the engine, ours (int8 GPTQ) | 28.5 | 0.041 | 0.0058 |
 | the engine, published int8 | 26.0 | 0.070 | 0.0129 |
 
-Ours is about as far from the f32 pictures as the authors' bf16 pipeline: slightly further by LPIPS (1.1 times),
-slightly closer by DreamSim. The published file is about twice as far by both. Its pictures are as good, but they
+Ours is about as far from the f32 images as the authors' bf16 pipeline: slightly further by LPIPS (1.1 times),
+slightly closer by DreamSim. The published file is about twice as far by both. Its images are as good, but they
 drift further from the f32 ones: on the poster the paper's colour changes, and at the lighthouse a building changes.
 
 ## Speed and memory
@@ -132,17 +132,17 @@ S on int8 tensor cores, P V in FP16 as before. 18 heads x 4352 rows: 1.69 ms aga
 | GPTQ file, per-call error | 1.76 % | 1.84 % |
 | GPTQ file, a call | 265 ms | 248 ms |
 
-The per-call error stays inside the 2.24 % bar, but the pictures do not stay inside theirs (the 8 eval prompts, as
+The per-call error stays inside the 2.24 % bar, but the images do not stay inside theirs (the 8 eval prompts, as
 above):
 
-| Pictures | dB | LPIPS | DreamSim |
+| Images | dB | LPIPS | DreamSim |
 | --- | --- | --- | --- |
 | the authors' bf16 pipeline (the bar) | 31.0 | 0.037 | 0.0065 |
 | GPTQ, FP16 attention | 28.5 | 0.041 | 0.0058 |
 | GPTQ, int8 Q K | 27.8 | 0.051 | 0.0084 |
 
 Five prompts barely move; the lighthouse's cliff grows a large rock, the poster loses the banner behind its title.
-For about 0.2 s a picture, the default stays FP16; int8 is the Attention node's choice.
+For about 0.2 s an image, the default stays FP16; int8 is the Attention node's choice.
 
 ## Magic prompt (2026-12-10)
 
@@ -153,7 +153,7 @@ text encoder itself, so no second language model is loaded.
 - **Text to image** asks twice, each with its own system prompt: first a brief (the request rewritten for the aspect
   ratio, from the wired latent's size, or `auto`), then the caption from the brief. The caption loses its aspect ratio
   and its elements' boxes, and its elements' keys are put in order (type, bbox, text, desc, color palette).
-- **An edit** asks once, with up to three reference pictures (shrunk to at most 1024 on the long side) and each one's
+- **An edit** asks once, with up to three reference images (shrunk to at most 1024 on the long side) and each one's
   aspect ratio; the answer is an instruction caption (what changes and what stays).
 - Sampling: temperature 0.7, top-k 20, top-p 0.8, the node's seed for each generation.
 - The LoRA is not merged: each patched linear adds x·Aᵀ·Bᵀ·0.25 beside the int8 weight, so the encoder stays as it is
@@ -173,14 +173,14 @@ Templates in the frontend: "Text to image, magic prompt" and "Edit an image, mag
 On the RTX 4070 (12 GB, 16 GB of RAM), the int8 GPTQ file and the int8 text encoder, seconds warm (cold), measured
 2026-12-11 (the warm run a new seed, so the magic prompt runs again):
 
-| Template | Magic prompt | The picture | All |
+| Template | Magic prompt | The image | All |
 | --- | --- | --- | --- |
 | Text to image, magic prompt (832 x 1216) | 27 | 16 | 43 (75) |
 | Edit an image, magic prompt (1024 x 1024) | 15 | 19 | 33 (65) |
 
 Its peak use is 11.9 GB of the card and 10.6 GB of RAM. Two things make the edit fit there:
 
-- The pictures go through a vision tower loaded for them and freed before the generation (the encoder's own, if it
+- The images go through a vision tower loaded for them and freed before the generation (the encoder's own, if it
   has one loaded). An encoder keeps a tower it loads, 2.3 GB on the GPU, which left the encode after it no room
   beside the encoder and the VAE: they streamed, the encoder's 9.3 GB host copy pushed the diffusion model out of RAM,
   and sampling read it from disk (145 s instead of 17).
@@ -223,38 +223,38 @@ fetches from the weight store take about 1.7 ms each, whatever their size.
 
 An edit drifts where it was not asked to change anything: colours shift a little, detail softens, and a model may
 nudge the framing. Over repeated edits this builds up. Preserve unchanged (`src/unchanged.rs`, any family's
-node) puts the pixels an edit did not change back from the picture edited. The two edit templates end with it.
+node) puts the pixels an edit did not change back from the image edited. The two edit templates end with it.
 
-- The difference between the edit and the picture, the mean over RGB on 0..255, is blurred (Gaussian, sigma 8
-  pixels, the picture reflected past its edges). A pixel counts as changed from 15. An optional mask always counts as
+- The difference between the edit and the image, the mean over RGB on 0..255, is blurred (Gaussian, sigma 8
+  pixels, the image reflected past its edges). A pixel counts as changed from 15. An optional mask always counts as
   changed.
 - Each pixel's exact distance to the changed areas gives the edit's share: a smoothstep from 1 at the changed areas
   to 0 at 60 pixels.
-- With shade match, the edit's colours are shifted in CIELAB by its mean difference from the picture in the 60-pixel
+- With shade match, the edit's colours are shifted in CIELAB by its mean difference from the image in the 60-pixel
   band around the changed areas (when there are more than 50 such pixels), so the edit meets the restored pixels
   without an edge.
-- An edit within 64 pixels a side of the picture's shape at some scale is first scaled back to the picture's size
-  (bicubic). Edit models round a picture's sides to multiples of 16 to 64 or scale it to about a megapixel, keeping
+- An edit within 64 pixels a side of the image's shape at some scale is first scaled back to the image's size
+  (bicubic). Edit models round an image's sides to multiples of 16 to 64 or scale it to about a megapixel, keeping
   its shape. An edit of another shape passes through unchanged.
 
 Checked against the authors' snapback, run on the same decoded edits:
 
-| Edit | Picture | Edit decoded at | Off by more than 1/255 | Pixels kept from the picture |
+| Edit | Image | Edit decoded at | Off by more than 1/255 | Pixels kept from the image |
 | --- | --- | --- | --- | --- |
 | A red umbrella by the door | 1024 x 1024 | 1024 x 1024 | none | 97.4 % |
 | A straw hat on the man | 1456 x 816 | 1360 x 752 | none | 86.7 % |
 
-The hat's edit was made at about 1 MP then (Empty latent's size before it kept the picture's), and was compared after
-scaling it to the picture's size the same way on both sides; the authors' node only scales an edit at the picture's size
-rounded down to multiples of 32. Made at the picture's size (1440 x 800), the same edit matches the authors' node,
+The hat's edit was made at about 1 MP then (Empty latent's size before it kept the image's), and was compared after
+scaling it to the image's size the same way on both sides; the authors' node only scales an edit at the image's size
+rounded down to multiples of 32. Made at the image's size (1440 x 800), the same edit matches the authors' node,
 scaling included, to 1/255. The node takes 34 ms at 1 megapixel and 71 ms
 at 1.2 megapixels, on the CPU.
 
 ## Large edits on a small machine (2026-12-11)
 
-An edit at the picture's own size of 2048 x 2048 is 20,502 tokens (16,384 image, 4,096 reference). On the RTX 4070
+An edit at the image's own size of 2048 x 2048 is 20,502 tokens (16,384 image, 4,096 reference). On the RTX 4070
 (12 GB, 16 GB of RAM) its nodes need, beside the models' weights (`PIXELAGO_NEED_LOG` logs each node's): Encode edit
-11.1 GB (the VAE encoding the whole picture at once), Decode 9.4 GB, Sample 7.7 to 8.7 GB. The diffusion model
+11.1 GB (the VAE encoding the whole image at once), Decode 9.4 GB, Sample 7.7 to 8.7 GB. The diffusion model
 streams. A step is 8.3 s of compute, attention 5.2 s of it.
 
 The text encoder, sent off the GPU when Encode edit found it full, kept a 9.4 GB copy in host memory, which left no
@@ -271,7 +271,7 @@ use in the job is past is now released when host memory cannot hold it beside th
 
 - A LoRA's B product fused into the int8 product's output stage, which would remove most of the LoRA's cost.
 - LoKr and LoHa files.
-- int8 attention by default: it moves the pictures past the bar (above). Keeping it out of the most sensitive blocks,
+- int8 attention by default: it moves the images past the bar (above). Keeping it out of the most sensitive blocks,
   as the published file does, is untried.
 - On a 12 GB card, Decode tiles beside the resident model: 1.9 s at 832 x 1216 in tiles of 512 pixels, where a whole
   pass takes 0.67 s and needs about 350 MB more than is free. Holding the model in part for the decode would give the

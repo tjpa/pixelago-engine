@@ -100,7 +100,7 @@ pub fn read_rgba(bytes: &[u8]) -> Result<Rgba> {
         Some(Kind::Webp) => read_webp(bytes),
         Some(k) => read_other(bytes, k),
         None => Err(Error::Shape(
-            "not a picture file this engine reads (PNG, JPEG, WebP, TIFF, QOI, GIF, BMP, TGA or PNM)".into(),
+            "not an image file this engine reads (PNG, JPEG, WebP, TIFF, QOI, GIF, BMP, TGA or PNM)".into(),
         )),
     }
 }

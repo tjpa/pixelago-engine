@@ -16,7 +16,7 @@ You don't have to build it. The app's
 `.token` in the graphs folder. Other computers can do nothing without it. Connections from the engine's own computer
 don't need it.
 
-**3. Encrypt the connection.** Do one of these, or the token and your pictures cross the network in the open:
+**3. Encrypt the connection.** Do one of these, or the token and your images cross the network in the open:
 
 - Give the engine a certificate for the name the other computers use: `--tls-cert <cert.pem> --tls-key <key.pem>`.
   Clients then connect with `wss://` or `https://`. The engine picks up a renewed certificate without a restart. The
@@ -42,8 +42,8 @@ local, and local connections don't need the token. [The protocol](protocol.md#be
 | Option | What it does |
 | --- | --- |
 | `--models <folder>` | the models folder (required) |
-| `--out <folder>` | where pictures and the run history are kept (required) |
-| `--input <folder>` | input pictures (default `input`) |
+| `--out <folder>` | where images and the run history are kept (required) |
+| `--input <folder>` | input images (default `input`) |
 | `--graphs <folder>` | saved workflows and the token (default `graphs`) |
 | `--web <folder>` | a web app to serve on the same port; without it there's a small test page |
 | `--listen <address>` | default `127.0.0.1:8190`, this computer only |
@@ -69,7 +69,7 @@ To use several GPUs, run an engine for each, with its own `--listen` port and it
 
 - **Idle:** the engine uses no GPU memory until its first job. After a job, it keeps the models loaded for the next.
   A client can ask it to unload them, now or after a time without jobs.
-- **GPU memory:** a model that doesn't fit is streamed in pieces from RAM as it runs. This is slower, and the picture
+- **GPU memory:** a model that doesn't fit is streamed in pieces from RAM as it runs. This is slower, and the image
   is the same.
 - **RAM:** the engine leaves the system 5% of its RAM, and at least 2 GB. Models that don't fit in the rest are read
   from disk as they run. `PIXELAGO_RAM_RESERVE_MB` changes how much is left.

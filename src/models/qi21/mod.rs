@@ -63,7 +63,7 @@ pub fn picture_tensor(
     h: usize,
 ) -> crate::error::Result<crate::Tensor> {
     let hw = w * h;
-    crate::error::ensure!(rgb.len() == hw * 3, "a picture of {} bytes for {w} x {h}", rgb.len());
+    crate::error::ensure!(rgb.len() == hw * 3, "an image of {} bytes for {w} x {h}", rgb.len());
     let mut v = vec![1f32; 4 * hw];
     for p in 0..hw {
         for c in 0..3 {

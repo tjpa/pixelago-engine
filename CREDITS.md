@@ -20,9 +20,9 @@ ported operation for operation.
 
 ## Scaling: PyTorch, Pillow and ComfyUI
 
-`src/scale.rs` samples pictures and latents as PyTorch's `interpolate` does without antialiasing (nearest-exact,
+`src/scale.rs` samples images and latents as PyTorch's `interpolate` does without antialiasing (nearest-exact,
 bilinear, bicubic and area; PyTorch, BSD-3-Clause). `src/resize.rs` is a port of Pillow's Lanczos resampling
-(`Image.resize` with `LANCZOS` on 8-bit pictures, libImaging/Resample.c: its weights, fixed-point arithmetic and
+(`Image.resize` with `LANCZOS` on 8-bit images, libImaging/Resample.c: its weights, fixed-point arithmetic and
 rounding; Pillow, by Jeffrey A. Clark and contributors after the Python Imaging Library by Secret Labs AB and
 Fredrik Lundh, MIT-CMU licence), so that its bytes are Pillow's exactly. Bislerp, for latents (each cell's channels
 blended spherically), follows ComfyUI's (comfyanonymous and contributors, GPL-3.0), so that Upscale latent gives the
@@ -33,7 +33,7 @@ latents a graph made there gives.
 `src/unchanged.rs` follows Ideogram's snapback for edits (Ideogram, github.com/ideogram-oss/ideogram4.6, Apache-2.0),
 as ComfyUI's Ideogram 4.6 Snapback node writes it (comfyanonymous and contributors, GPL-3.0): the blurred difference
 against a threshold, a smoothstep feather over the distance to the changed areas, and the CIELAB shift measured in the
-band around them. Pixelago applies it to any edit, scaling one of the picture's shape at another size back to it. The
+band around them. Pixelago applies it to any edit, scaling one of the image's shape at another size back to it. The
 distance transform is Pedro F. Felzenszwalb and Daniel P. Huttenlocher's, "Distance Transforms of Sampled
 Functions", Theory of Computing 8, 2012.
 
@@ -44,7 +44,7 @@ samplers step through the denoised estimate and how its schedules (`get_sigmas_*
 (comfyanonymous and contributors, GPL-3.0) for the samplers and schedules a graph names there: the uni_pc, uni_pc_bh2,
 er_sde and res_multistep samplers as it writes them, its schedules (simple, normal, ddim_uniform, beta,
 linear_quadratic, kl_optimal), and Sample's denoise as its KSampler takes it, so that a graph's sampler, scheduler and
-seed give the pictures they give there. The methods are their authors':
+seed give the images they give there. The methods are their authors':
 
 - Euler and Heun steps, and the Karras schedule: Tero Karras, Miika Aittala, Timo Aila, Samuli Laine, "Elucidating the
   Design Space of Diffusion-Based Generative Models", 2022.
@@ -99,13 +99,13 @@ it matches the model's weights.
   Gian Saß, Felix Gil, Victor Perez), the Krea 2 technical report (github.com/krea-ai/krea-2, Apache-2.0).
 - Qwen-Image 2.1 and its Turbo (`src/models/qi21/`): Qwen, Alibaba (github.com/QwenLM/Qwen-Image-2.1, Qwen Research
   License Agreement), whose system turn for the text encoder `src/models/qwen3/te.rs` uses. Krea 2's system turns
-  there (for a prompt, and for a prompt with pictures) are Qwen-Image's and Qwen-Image Edit's (Chenfei Wu, Jiahao Li,
+  there (for a prompt, and for a prompt with images) are Qwen-Image's and Qwen-Image Edit's (Chenfei Wu, Jiahao Li,
   Jingren Zhou, Junyang Lin et al., "Qwen-Image Technical Report", 2025).
 - Ideogram 4.6 (`src/models/ideogram/`, `kernels/ideogram.cu`): Ideogram (github.com/ideogram-oss/ideogram4.6,
-  Apache-2.0): its diffusion model, its reference pictures' tokens and positions, its text encoder's taps and template
+  Apache-2.0): its diffusion model, its reference images' tokens and positions, its text encoder's taps and template
   (`src/models/qwen3/te.rs`), its logit-normal schedule and its latent statistics. Its magic prompt (`src/models/ideogram/magic.rs`, generation in
   `src/models/qwen3/generate.rs`) follows the authors' description of the magic-prompt LoRA: the turns it is asked,
-  its sampling, the shrinking of reference pictures and the shape of its answers. Its three system prompts
+  its sampling, the shrinking of reference images and the shape of its answers. Its three system prompts
   (`src/models/ideogram/magic_prompts.json`) are Ideogram's, as released with the LoRA (Apache-2.0, whose text is in
   `tokenizers/LICENSE`). The schedule's normal quantile is
   Michael J. Wichura's "Algorithm AS 241: The Percentage Points of the Normal Distribution", Applied Statistics 37,
@@ -142,8 +142,8 @@ result here, the engine follows it for:
 - the quantised formats' tags and settings (`src/models/linear.rs`, `src/formats.rs`: `comfy_quant`, and
   `attn.comfy_attention.config` in `src/models/qi21/dit.rs`), and the formats of comfy-kitchen (Comfy-Org, Apache-2.0)
   that those files hold, int8 convrot among them, read and computed as it computes them;
-- scaling a picture to a number of megapixels (`src/resize.rs`, `megapixel_size`, `scale_to_megapixels`);
-- Krea 2's reference pictures and its circular padding of odd-sided latents (`src/models/krea2/dit.rs`, and the same
+- scaling an image to a number of megapixels (`src/resize.rs`, `megapixel_size`, `scale_to_megapixels`);
+- Krea 2's reference images and its circular padding of odd-sided latents (`src/models/krea2/dit.rs`, and the same
   padding in `src/models/zimage/dit.rs` and `src/models/tiles.rs`);
 - inpainting (`src/mask.rs`: the masked pixels greyed out and the mask grown before encoding, and the latent kept
   outside the mask while sampling);
@@ -153,6 +153,6 @@ result here, the engine follows it for:
 - SeedVR2's lab colour correction (`src/models/seedvr2/color.rs`: the wavelet correction, then the CIELAB a and b
   matched by histogram and the lightness mixed 0.8 to 0.2), and its attention windows run in groups of equal length
   (`src/models/seedvr2/dit.rs`);
-- the pictures Qwen3-VL sees (`src/models/qwen3/vision.rs`: shrunk by area to about 384 x 384, then scaled bilinearly
+- the images Qwen3-VL sees (`src/models/qwen3/vision.rs`: shrunk by area to about 384 x 384, then scaled bilinearly
   to multiples of 32);
 - FLUX.2's query and key norms' epsilon (`src/models/flux2/dit.rs`, `QK_EPS`: bf16's machine epsilon).

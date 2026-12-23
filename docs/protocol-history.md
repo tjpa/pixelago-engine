@@ -29,7 +29,7 @@ Two more additions:
 
 - **Images by name**: `get_image` answers a PNG from the output or input folder (names outside the folder refused),
   scaled down by a box filter so neither side exceeds `max` when asked (`png::shrink_rgb`, `png::encode_rgb`); the
-  gallery and the Load image nodes' pictures use it. `list_files` lists "output" newest first.
+  gallery and the Load image nodes' images use it. `list_files` lists "output" newest first.
 - **Graph files**: `save_graph` and `load_graph` keep any JSON as `<name>.json` in the graphs folder
   (`--graphs <dir>`, default `graphs`; names of letters, digits, spaces, `-`, `_` and `.`, not first), and
   `list_files` lists "graphs" by name. The frontend's files are the graph JSON with a `layout` beside it, which the
@@ -137,7 +137,7 @@ app sends its own as it connects: Preferences > Engine): `idle_unload`, seconds,
 run for that long since the last ended (once: not again until a job runs; 0, the default, never); and
 `release_text_encoders` (off by default) has each job release a text encoder after the last node that uses it (its
 loader's output leaves the cache, it leaves the GPU, and its weights go): less memory while sampling, the prompts it
-encoded reused from the cache, a new prompt loading it again. Pictures are unchanged either way. On the RTX 5090 a
+encoded reused from the cache, a new prompt loading it again. Images are unchanged either way. On the RTX 5090 a
 run then holds 4.5 GB of GPU memory after Z-Image Turbo nvfp4 instead of 11.6, 9.4 instead of 15.9 after Klein 9B's
 edit; as on a 12 GB card with 16 GB of RAM (`examples/ballast`, `PIXELAGO_RAM_RESERVE_MB`), 8.7 GB of RAM instead of
 11.2 after Klein 9B's edit (peak 9.4 instead of 11.8), 4.8 instead of 10.2 after MOSS-Image's edit (whose peak is
@@ -178,7 +178,7 @@ The conversation is written as the model's release writes it: the file's `chat_t
 the tool-call format while it is generated: each token must keep it a beginning of an answer that holds to it (calls
 of the tools there are, with their own parameters, the required ones given, nothing after the calls), and the turn
 may end only where it is complete. The graph's resident models leave the GPU first; the model holds what fits of
-itself. The state after the conversation so far is kept, so a turn that continues it runs only what it adds; pictures
+itself. The state after the conversation so far is kept, so a turn that continues it runs only what it adds; images
 it has already seen are not seen again. On the RTX 5090, Qwen3.8-27B W4A8: about 85 tokens a second with its MTP layer
 drafting; a turn after tool results runs 200 to 300 of its 2,000 prompt tokens in about 1 s.
 
@@ -216,7 +216,7 @@ with it. `model_uses` is answered `model_uses`, each model path with the saved g
 with `rewrite` also rewrites the saved graphs that name the model, each written whole and then swapped in, and `moved`
 lists them in `rewritten`.
 
-The input and output folders are managed the same way (roots `input` and `output`): they list the pictures, sounds and
+The input and output folders are managed the same way (roots `input` and `output`): they list the images, sounds and
 videos `file_kind` knows (by extension), and a name keeps one of those extensions. `copy_files` copies outputs into a
 folder of the input folder (answered `copied`, each `[from, to]`; a file of the same name and content there is used as
 it is, another goes beside it as "name copy"); it is the one copy between roots. `upload` with `to` keeps a file under
@@ -226,7 +226,7 @@ holding only files the root does not list (another program's, in a folder they s
 folder holding any is not deleted.
 
 A connection from the engine's own machine may change files; one from elsewhere only after `access` with the engine's
-token (answered `access`, with `write` and `local`). Reading the folders, running jobs and seeing pictures are as
+token (answered `access`, with `write` and `local`). Reading the folders, running jobs and seeing images are as
 before. An engine listening beyond its own machine makes a token at its first start and keeps it in the graphs folder
 as `.token` (its log names the file, never the token); `--token <file>` reads it from a file instead.
 

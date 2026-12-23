@@ -215,17 +215,17 @@ fn tiled_notice(
             tile * k,
             match t {
                 Some(Tiling::NearExact) => {
-                    "which give nearly the same picture (the computer's memory was too short to keep them exact)."
+                    "which give nearly the same image (the computer's memory was too short to keep them exact)."
                 }
                 Some(Tiling::Blended) => {
                     "blended at their edges, so faint seams may show (the computer's memory was too short for \
                      exact tiles)."
                 }
-                _ => "which give the same picture.",
+                _ => "which give the same image.",
             }
         ),
         (None, Some(Tiling::NearExact)) => format!(
-            "The computer's memory was too short for exact tiles: these give nearly the same picture as a whole \
+            "The computer's memory was too short for exact tiles: these give nearly the same image as a whole \
              {what}."
         ),
         (None, Some(Tiling::Blended)) => "The computer's memory was too short for exact tiles: the tiles are \
@@ -892,7 +892,7 @@ impl Node<'_> {
         let (cw, ch) = (w / cell * cell, h / cell * cell);
         if cw == 0 || ch == 0 {
             return Err(bad(format!(
-                "Encode image for inpaint: the picture is {w} x {h}, smaller than {cell} x {cell}"
+                "Encode image for inpaint: the image is {w} x {h}, smaller than {cell} x {cell}"
             )));
         }
         let t = crate::models::tiles::Tile {
@@ -1658,7 +1658,7 @@ impl Node<'_> {
         let [_, lh, lw] = lat0.shape.dims3("latent")?;
         if pos.cond.shape.0[1..] != [lh, lw] {
             return Err(bad(format!(
-                "Sample: the latent is {} x {} cells and the conditioning's picture {} x {}: wire the same encoded picture to both",
+                "Sample: the latent is {} x {} cells and the conditioning's image {} x {}: wire the same encoded image to both",
                 lw, lh, pos.cond.shape.0[2], pos.cond.shape.0[1]
             )));
         }
@@ -1710,7 +1710,7 @@ impl Node<'_> {
         let (w, h) = (*w as usize, *h as usize);
         if w.min(h) < 2 {
             return Err(bad(format!(
-                "SeedVR2 pre-process: a picture of {w} x {h}; its sides must be at least 2 pixels"
+                "SeedVR2 pre-process: an image of {w} x {h}; its sides must be at least 2 pixels"
             )));
         }
         let (pw, ph) = (w.next_multiple_of(16), h.next_multiple_of(16));
@@ -1913,7 +1913,7 @@ impl Node<'_> {
         }
         if tokens > MAX_REF_TOKENS {
             return Err(bad(format!(
-                "Encode edit: the pictures make {tokens} reference tokens (one per 32 x 32 pixels); Ideogram 4.6 takes at most {MAX_REF_TOKENS}"
+                "Encode edit: the images make {tokens} reference tokens (one per 32 x 32 pixels); Ideogram 4.6 takes at most {MAX_REF_TOKENS}"
             )));
         }
         let mut refs = Vec::new();

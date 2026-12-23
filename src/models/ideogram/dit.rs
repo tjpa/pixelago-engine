@@ -662,7 +662,8 @@ impl Dit {
         Ok(m)
     }
 
-    /// This model with attention `mode` (only FP16 products run at heads of 256: the others are taken as FP16).
+    /// This model with attention `mode` (at heads of 256 P V always runs in FP16, so both int8 modes take only S = Q K^T
+    /// in int8).
     pub fn with_attention(&self, mode: AttnMode) -> Dit {
         Dit {
             attn: Some(mode),

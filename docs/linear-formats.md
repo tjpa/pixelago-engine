@@ -27,7 +27,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
    quantisation; the other formats run the step on its own. The layer also reads AWQ's per-input-channel scale (`pre_quant_scale`), which multiplies the input
    before the product, in every format. The accessors that fused model code uses (`int8`, `fp4`) refuse a linear
    with such a scale, so that code falls back to the shared path instead of skipping the scale.
-   - Check: Z-Image, Klein and the Qwen3 text encoder give unchanged pictures and conditioning.
+   - Check: Z-Image, Klein and the Qwen3 text encoder give unchanged images and conditioning.
 2. **MiniMax-H3's text encoder on the shared layer.** Its language model is Qwen3's architecture, so the generic
    Qwen3 text encoder runs it with MiniMax's settings: 50 layers, RoPE base 5,000,000, output after layer 50. Its int8
    fused kernels become the int8 format's fused steps.
@@ -47,7 +47,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
    | NVFP4 AWQ, shared | 1.22 % | 127 ms (each weight expanded to bf16) |
    | authors' bf16 | 1.25 % | |
 
-   Whole pipeline, the 24 pictures of the int8 release (the shipping int8 model and VAE):
+   Whole pipeline, the 24 images of the int8 release (the shipping int8 model and VAE):
 
    | Text encoder | Per-call error | LPIPS | dB |
    | --- | --- | --- | --- |
@@ -55,10 +55,10 @@ This plan gives the engine that shape. The work then splits into two tracks:
    | NVFP4 AWQ | 3.54 % | 0.171 | 20.16 |
    | authors' bf16 model | 2.67 % (bar 3.77 %) | 0.135 | 21.63 |
 
-   The NVFP4 file passes the per-call bar but fails the picture gate, so it runs but is not recommended. Its text
-   encoder error is the lowest, yet the pictures are worse: relative L2 over the whole hidden state is dominated by a
+   The NVFP4 file passes the per-call bar but fails the image gate, so it runs but is not recommended. Its text
+   encoder error is the lowest, yet the images are worse: relative L2 over the whole hidden state is dominated by a
    few very large channels, and says little about the ones the model reads. Judge a text encoder by the pipeline.
-3. **MiniMax-H3's model, then MOSS-Image's,** the same way, each with a picture check and a speed check: the int8
+3. **MiniMax-H3's model, then MOSS-Image's,** the same way, each with an image check and a speed check: the int8
    times must hold.
 
    **MiniMax-H3's model: done 2026-12-03.** Its fused kernels (nq, qkv, rnq, sq, res) take a last `f32` parameter:
@@ -69,7 +69,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
 
    On the fox prompt (seed 42), against an f32 run of the authors' model, with the int8 text encoder and the f16 VAE:
 
-   | Model file | Size | Per-call error | Picture | Sampling |
+   | Model file | Size | Per-call error | Image | Sampling |
    | --- | --- | --- | --- | --- |
    | int8 GPTQ (shipping) | 21.0 GB | 1.73 % | 29.9 dB | 3.0 s |
    | bf16 | 40.2 GB | 1.33 % | 25.7 dB | 8.2 s (streamed: larger than the GPU) |
@@ -87,7 +87,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
    **MOSS-Image's model: done 2026-12-03,** the same way: its kernels (moss_mnq, moss_qkv2, moss_rnq, moss_situq,
    moss_res) take a last `f32` parameter, and a file whose blocks are not all int8 convrot runs them in F32 mode with
    the shared linear's products. A LoRA merges into a shared linear in its own format, its copy parked. The int8
-   template picture is pixel-identical before and after (sampling 6.67 s before, 6.62 s after).
+   template image is pixel-identical before and after (sampling 6.67 s before, 6.62 s after).
 
    No MOSS-Image file in another format exists (it was released in int8 alone), so the check used the int8 file
    rewritten as the same model: each block weight times its row scales, out of the rotated basis, in bf16 (10.2 GB),
@@ -127,7 +127,7 @@ This plan gives the engine that shape. The work then splits into two tracks:
    rounded) cost 0.20 to 0.33 alone: a format that needs calibrated weights, as with MiniMax-H3. Two faults these files
    found are fixed: Klein read its MLP width from a raw shape (half of it for NVFP4: `linear::dims_of`), and the shared
    int8 path's 48 KiB shared-memory row left no room for its reduction cells at exactly 12,288 wide (Klein's single
-   blocks). The Z-Image, Klein 4B and Klein 9B template pictures are pixel-identical before and after.
+   blocks). The Z-Image, Klein 4B and Klein 9B template images are pixel-identical before and after.
 
 ## Where this leaves things
 
@@ -140,7 +140,7 @@ calibrated weights before any file in it is recommended.
 ## Rules
 
 - No step may slow an int8 path: its time is measured before and after.
-- Pictures and conditioning from files that ran before must stay as they were (bit-identical where the arithmetic is
+- Images and conditioning from files that ran before must stay as they were (bit-identical where the arithmetic is
   unchanged).
-- A format reading correctly is not the same as passing the bar. Whole pictures measured against the bar
+- A format reading correctly is not the same as passing the bar. Whole images measured against the bar
   still decide which files are recommended.

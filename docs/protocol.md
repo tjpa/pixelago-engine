@@ -152,7 +152,7 @@ An input has a `name` and a `kind`, with that kind's own fields:
 
 The rest of an input's fields are hints for showing it, all optional: `label`, `help`, `default`, `decimals` (a value
 of 250 with 2 decimals is shown as 2.50, and still sent as 250), `step`, `slider`, `multiline`, `choices`, `folder`
-(the value names a file `list_files` gives for this folder), `image` (it names a picture in the input folder),
+(the value names a file `list_files` gives for this folder), `image` (it names an image in the input folder),
 `unused_when` (the value has no effect while the named input is wired) and `only_when` (`[input, [choice numbers]]`:
 it has an effect only with one of those choices).
 
@@ -185,7 +185,7 @@ Each carries `job`. A job ends with exactly one of the last four.
 | `accepted` | `run`, `reused` | the ids of the nodes that will run, and of those taken from the cache |
 | `node_start` | `node` | |
 | `progress` | `node`, `step`, `of` | |
-| `preview` | `node`, `step`, `w`, `h` | the picture so far; a frame of `w * h * 3` bytes of RGB follows |
+| `preview` | `node`, `step`, `w`, `h` | the image so far; a frame of `w * h * 3` bytes of RGB follows |
 | `notice` | `node`, `text` | something the person should know while it runs |
 | `text` | `node`, `text` | a text the node shows |
 | `image` | `node`, `path`, `bytes`, `input`? | an image was saved; its file follows as a frame. With `input` (protocol 23) it is only shown, not saved: Compare images' two, as PNG, by the input each came in by (`image_a`, `image_b`), and `path` is empty |
@@ -233,7 +233,7 @@ A summary is `{job, label?, submitted, ms, outcome, error?, images?}`. `outcome`
 use it to mark the nodes a run would not have to repeat. Matching a graph against the keys takes the graph core
 (`pixelago_protocol::graph_core`), so this is practical only for clients that can use the Rust crate.
 
-## Pictures and graph files
+## Images and graph files
 
 | Message | Fields | Answer |
 | --- | --- | --- |
@@ -247,9 +247,9 @@ use it to mark the nodes a run would not have to repeat. Matching a graph agains
   (newest first) or `graphs`. Model files are named with their folder, as a graph
   names them: `vae/x.safetensors`. For a model folder, `families` says for each file `{"Ok": family}`, `{"Err": why it does
   not run}` or null.
-- **`upload`** without `to` keeps a picture under a name made from its content. With `to`, a folder in the input folder
+- **`upload`** without `to` keeps an image under a name made from its content. With `to`, a folder in the input folder
   ("" is the top), the file keeps its own name.
-- **`get_image`** shrinks the picture so that neither side exceeds `max`; 0 sends it as it is.
+- **`get_image`** shrinks the image so that neither side exceeds `max`; 0 sends it as it is.
 - **`save_graph`** replaces a graph of the same name. A graph's name is its path in the graphs folder without `.json`,
   such as `animals/fox`.
 

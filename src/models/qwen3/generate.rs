@@ -1112,7 +1112,7 @@ impl TextEncoder {
             c.pos + t,
             c.cap
         );
-        ensure!(pics.is_none() || c.pos == 0, "generate: pictures only in the prompt");
+        ensure!(pics.is_none() || c.pos == 0, "generate: images only in the prompt");
         let (heads, kvh) = (self.heads, self.kv_heads);
         let all: Vec<Weight> = self
             .layers

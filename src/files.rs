@@ -124,7 +124,7 @@ impl Root {
             Root::Input | Root::Output => match pixelago_protocol::file_kind(name) {
                 Some(_) if !name.ends_with([' ', '.']) => Ok(()),
                 _ => Err(format!(
-                    "{name:?}: a file here ends with the extension of a picture, a sound or a video (.png, .wav, .mp4...)"
+                    "{name:?}: a file here ends with the extension of an image, a sound or a video (.png, .wav, .mp4...)"
                 )),
             },
         }

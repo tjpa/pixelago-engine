@@ -1213,7 +1213,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "Decode" => (
             "Decode",
             "Image",
-            "A latent image to pixels, with the VAE. A picture too large for the GPU's memory is decoded a tile at a time.",
+            "A latent image to pixels, with the VAE. An image too large for the GPU's memory is decoded a tile at a time.",
         ),
         "DecodeTiled" => (
             "Decode (tiled)",
@@ -1228,17 +1228,17 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "UpscaleImage" => (
             "Upscale image",
             "Upscale",
-            "A picture scaled to a width and height (0 keeps the aspect ratio from the other side), stretched or cut to the new shape at the centre. Lanczos is sharpest for enlarging, area for shrinking.",
+            "An image scaled to a width and height (0 keeps the aspect ratio from the other side), stretched or cut to the new shape at the centre. Lanczos is sharpest for enlarging, area for shrinking.",
         ),
         "UpscaleImageBy" => (
             "Upscale image by",
             "Upscale",
-            "A picture scaled by a factor. For a sharper large picture, encode the result and sample it again with denoise about 0.5 (hires fix).",
+            "An image scaled by a factor. For a sharper large image, encode the result and sample it again with denoise about 0.5 (hires fix).",
         ),
         "UpscaleLatent" => (
             "Upscale latent",
             "Sampling",
-            "A latent scaled to a picture's width and height (0 keeps the aspect ratio), stretched or cut to the new shape at the centre; sample it again with denoise about 0.5 to fill in the detail (hires fix).",
+            "A latent scaled to an image's width and height (0 keeps the aspect ratio), stretched or cut to the new shape at the centre; sample it again with denoise about 0.5 to fill in the detail (hires fix).",
         ),
         "UpscaleLatentBy" => (
             "Upscale latent by",
@@ -1248,17 +1248,17 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "SetLatentNoiseMask" => (
             "Set latent noise mask",
             "Sampling",
-            "Puts a mask on a latent: Sample then repaints only under the mask and keeps the rest of the latent. Use it with Encode image to inpaint while keeping the picture's own pixels as the start.",
+            "Puts a mask on a latent: Sample then repaints only under the mask and keeps the rest of the latent. Use it with Encode image to inpaint while keeping the image's own pixels as the start.",
         ),
         "EncodeImageInpaint" => (
             "Encode image for inpaint",
             "Image",
-            "A picture to a latent for inpainting: the pixels under the mask are greyed out first, and the mask goes with the latent so Sample repaints only there. Paint the mask on the Load image node. Keep denoise at 1.",
+            "An image to a latent for inpainting: the pixels under the mask are greyed out first, and the mask goes with the latent so Sample repaints only there. Paint the mask on the Load image node. Keep denoise at 1.",
         ),
         "EncodeImage" => (
             "Encode image",
             "Image",
-            "A picture to a latent with the VAE, for image to image: wire it into Sample's latent and set denoise below 1.",
+            "An image to a latent with the VAE, for image to image: wire it into Sample's latent and set denoise below 1.",
         ),
         "EncodeEdit" => (
             "Encode edit",
@@ -1268,17 +1268,17 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "SeedVR2Conditioning" => (
             "SeedVR2 conditioning",
             "Conditioning",
-            "The encoded picture as SeedVR2's conditioning, with the text its model carries: positive and negative, for Sample.",
+            "The encoded image as SeedVR2's conditioning, with the text its model carries: positive and negative, for Sample.",
         ),
         "SeedVR2Preprocess" => (
             "SeedVR2 pre-process",
             "Upscale",
-            "Pads a picture by reflection to multiples of 16 for SeedVR2 (its transparency is left out: SeedVR2 post-process puts it back). Scale the picture to the size wanted first.",
+            "Pads an image by reflection to multiples of 16 for SeedVR2 (its transparency is left out: SeedVR2 post-process puts it back). Scale the image to the size wanted first.",
         ),
         "SeedVR2PostProcess" => (
             "SeedVR2 post-process",
             "Upscale",
-            "Cuts SeedVR2's decoded picture back to the picture before padding and matches its colours to it, putting back its transparency.",
+            "Cuts SeedVR2's decoded image back to its size before padding, matches its colours to the original's and puts back its transparency.",
         ),
         "ControlMOSS" => (
             "Colour/depth control",
@@ -1303,7 +1303,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "IdeogramMagicPrompt" => (
             "Magic prompt",
             "Text",
-            "Rewrites a short request into the detailed caption Ideogram 4.6 reads, as its magic prompt does: the text encoder generates it with the magic-prompt LoRA (a brief first, then the caption). With pictures wired in, the request is an edit and the caption an edit instruction (for Encode edit). Wire its caption to the prompt.",
+            "Rewrites a short request into the detailed caption Ideogram 4.6 reads, as its magic prompt does: the text encoder generates it with the magic-prompt LoRA (a brief first, then the caption). With images wired in, the request is an edit and the caption an edit instruction (for Encode edit). Wire its caption to the prompt.",
         ),
         "ReplaceText" => (
             "Replace text",
@@ -1319,7 +1319,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "PreserveUnchanged" => (
             "Preserve unchanged",
             "Image",
-            "Puts back the pixels an edit did not change, from the picture edited, so the rest of the picture doesn't drift over repeated edits. Wire the decoded edit and the picture it edited. An edit that changes the whole picture only slightly, such as a subtle restyle, can be partly undone: raise the threshold or leave this node out. An edit a little smaller or larger than the picture, in the same shape, is first scaled back to its size; one of another shape passes through unchanged.",
+            "Puts back the pixels an edit did not change, from the image edited, so the rest of the image doesn't drift over repeated edits. Wire the decoded edit and the image it edited. An edit that changes the whole image only slightly, such as a subtle restyle, can be partly undone: raise the threshold or leave this node out. An edit a little smaller or larger than the image, in the same shape, is first scaled back to its size; one of another shape passes through unchanged.",
         ),
         "LoadImage" => (
             "Load image",
@@ -1351,7 +1351,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         }
         "Sample·MiniMax-H3" => "Six steps from noise to a latent image (MiniMax-H3).",
         "Sample·SeedVR2" => {
-            "The picture restored at its new size (SeedVR2): one step from noise, conditioned on the encoded picture (SeedVR2 conditioning). Keep 1 step of euler at CFG 1 and denoise 1."
+            "The image restored at its new size (SeedVR2): one step from noise, conditioned on the encoded image (SeedVR2 conditioning). Keep 1 step of euler at CFG 1 and denoise 1."
         }
         "Sample·MOSS-Image" => "Noise to a latent image, guided by the prompts (MOSS-Image).",
         "EncodeEdit·MOSS-Image" => {
@@ -1373,7 +1373,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Noise to a latent image (FLUX.2 Klein 4B, the smaller Klein): the distilled model takes 4 steps at CFG 1."
         }
         "EmptyLatent·Ideogram 4.6" => {
-            "The image's size: sides a multiple of 16, at least 256 (Ideogram 4.6); or, for an edit, the picture's own size wired in, each side cut to a multiple of 32 (a picture past 4096 x 4096 is scaled down first). A large picture takes longer to edit."
+            "The image's size: sides a multiple of 16, at least 256 (Ideogram 4.6); or, for an edit, the image's own size wired in, each side cut to a multiple of 32 (an image past 4096 x 4096 is scaled down first). A large image takes longer to edit."
         }
         "EmptyLatent·Z-Image" => "The image's size: sides a multiple of 16 (Z-Image); or an image's, wired in.",
         "Sample·Z-Image" => {
@@ -1492,7 +1492,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.help = Some("The most each of its two answers may take. A long caption runs past 2,000.".into());
         }
         ("IdeogramMagicPrompt", "image") => {
-            u.help = Some("For an edit: the picture to edit (and up to two more references), as Encode edit takes them. The request then says what to change.".into());
+            u.help = Some("For an edit: the image to edit (and up to two more references), as Encode edit takes them. The request then says what to change.".into());
         }
         ("IdeogramMagicPrompt", "latent") => {
             u.help = Some("The latent the caption is for: its aspect ratio frames the caption. Without one, the magic prompt picks the framing.".into());
@@ -1661,7 +1661,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("JsonField", "key") => u.default = text("expanded_caption"),
         ("PreserveUnchanged", "image") => u.help = Some("The edit, decoded.".into()),
         ("PreserveUnchanged", "reference") => {
-            u.help = Some("The picture that was edited (the edit's first reference).".into())
+            u.help = Some("The image that was edited (the edit's first reference).".into())
         }
         ("PreserveUnchanged", "mask") => {
             u.help = Some("Optional: areas that always keep the edit (a mask painted on the Load image node).".into())
@@ -1671,7 +1671,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.default = num(1500);
             u.decimals = 2;
             u.step = Some(50);
-            u.help = Some("The mean RGB difference (0 to 255), after blurring, from which a pixel counts as changed. Higher keeps more of the picture.".into());
+            u.help = Some("The mean RGB difference (0 to 255), after blurring, from which a pixel counts as changed. Higher keeps more of the image.".into());
         }
         ("PreserveUnchanged", "blur") => {
             u.default = num(800);
@@ -1682,16 +1682,19 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("PreserveUnchanged", "feather") => {
             u.default = num(60);
             u.step = Some(4);
-            u.help = Some("The width, in pixels, of the blend from the changed areas to the restored picture.".into());
+            u.help = Some("The width, in pixels, of the blend from the changed areas to the restored image.".into());
         }
         ("PreserveUnchanged", "shade_match") => {
             u.label = Some("shade match".into());
             u.choices = vec!["on".into(), "off".into()];
-            u.help = Some("Shift the edit's colours to the picture's just outside the changed areas, so they meet without an edge.".into());
+            u.help = Some(
+                "Shift the edit's colours to the image's just outside the changed areas, so they meet without an edge."
+                    .into(),
+            );
         }
         ("SeedVR2PostProcess", "original_image") => {
             u.label = Some("original image".into());
-            u.help = Some("The picture as it went into SeedVR2 pre-process (scaled, not padded).".into());
+            u.help = Some("The image as it went into SeedVR2 pre-process (scaled, not padded).".into());
         }
         ("SeedVR2PostProcess", "color_correction") => {
             u.label = Some("colour correction".into());
@@ -1713,14 +1716,17 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             }
         }
         ("EmptyLatent", "image") => {
-            u.help = Some("Optional: the size of this image instead of width and height (an edit's picture).".into())
+            u.help = Some(
+                "Optional: the size of this image instead of width and height (for an edit, the image being edited)."
+                    .into(),
+            )
         }
         ("DecodeTiled" | "EncodeImageTiled", "tile_size") => {
             u.label = Some("tile size".into());
             u.default = num(512);
             u.step = Some(if generic(kind) == "DecodeTiled" { 32 } else { 64 });
             u.help =
-                Some("A tile's side, in pixels: smaller tiles take less GPU memory, and give the same picture.".into());
+                Some("A tile's side, in pixels: smaller tiles take less GPU memory, and give the same image.".into());
         }
         ("Sample", "seed") => u.default = num(42),
         // (FLUX.2 Klein's distilled model: 4 steps at CFG 1; Z-Image Turbo and Krea 2 Turbo: 8 at CFG 1)
@@ -1763,7 +1769,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.default = num(100);
             u.decimals = 2;
             u.step = Some(5);
-            u.help = Some("How much of the latent's picture is replaced: 1.00 starts from noise; less keeps the picture wired into latent (an Encode image) and changes it that much.".into());
+            u.help = Some("How much of the latent's image is replaced: 1.00 starts from noise; less keeps the image wired into latent (an Encode image) and changes it that much.".into());
         }
         ("Sample", "skip_layer_guidance") => {
             u.label = Some("skip-layer guidance".into());
@@ -1799,7 +1805,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 "The standard schedulers. "
             };
             u.help = Some(format!(
-                "{own}karras and exponential spend most steps at the model's smallest sigmas, which leaves these models' pictures unfinished."
+                "{own}karras and exponential spend most steps at the model's smallest sigmas, which leaves these models' images unfinished."
             ));
         }
         ("SaveImage", "filename_prefix") => {
@@ -1809,7 +1815,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("SaveImage", "format") => {
             u.choices = vec!["png".into(), "webp".into(), "tiff".into(), "qoi".into()];
             u.default = num(0);
-            u.help = Some("Every format keeps every pixel and a transparent picture's alpha. png is the most widely read. webp is about a fifth smaller than png. tiff is for print and photo tools. qoi is quick to write, but has no place for the workflow, so it cannot be opened from the picture.".into());
+            u.help = Some("Every format keeps every pixel and a transparent image's alpha. png is the most widely read. webp is about a fifth smaller than png. tiff is for print and photo tools. qoi is quick to write, but has no place for the workflow, so it cannot be opened from the image.".into());
         }
         _ => {}
     }

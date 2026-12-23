@@ -382,7 +382,7 @@ impl Vae {
     /// -1..1 (of Qwen-Image 2.1's RGBA: RGB).
     pub fn decode_f32(&self, e: &Engine, lat: &Tensor) -> Result<Tensor> {
         let x = self.decode_all(e, lat)?;
-        let [c, _, _] = x.shape.dims3("picture")?;
+        let [c, _, _] = x.shape.dims3("image")?;
         if c == 3 { Ok(x) } else { x.slice0(0, 3) }
     }
 
@@ -424,12 +424,12 @@ impl Vae {
     /// model's).
     pub fn encode_f32(&self, e: &Engine, x: &Tensor) -> Result<Tensor> {
         ensure!(!self.downs.is_empty(), "Wan VAE: this file has no encoder");
-        let [c, h, w] = x.shape.dims3("picture")?;
+        let [c, h, w] = x.shape.dims3("image")?;
         let cin = self.t("encoder.conv1.weight")?.shape.0[1];
         let f = self.downscale();
         ensure!(
             c == cin && h % f == 0 && w % f == 0 && x.dt == DType::F32,
-            "Wan VAE: a picture of {:?} {:?}, expected F32 [{cin}, H, W], sides multiples of {f}",
+            "Wan VAE: an image of {:?} {:?}, expected F32 [{cin}, H, W], sides multiples of {f}",
             x.dt,
             x.shape
         );
@@ -602,7 +602,7 @@ impl Vae {
         let budget = vae_tiles::TILE_WORK * c0 * tile * tile;
         let side = |work: f64| ((budget as f64 / work.max(1.0)).sqrt() as usize).max(1);
         let stages = self.encode_stages(tile)?;
-        let [_, h, w] = x.shape.dims3("picture")?;
+        let [_, h, w] = x.shape.dims3("image")?;
         let (mut sh, mut sw, mut total) = (h, w, 0);
         for (_, _, c) in &stages {
             total += c.runs(sh, sw);
@@ -782,7 +782,7 @@ impl Vae {
     /// Decodes to 8-bit RGB (H x W x 3) and the picture's size.
     pub fn decode(&self, e: &Engine, lat: &Tensor) -> Result<(Vec<u8>, u32, u32)> {
         let x = self.decode_f32(e, lat)?;
-        let [_, h, w] = x.shape.dims3("picture")?;
+        let [_, h, w] = x.shape.dims3("image")?;
         Ok((ops::to_rgb8(e, &x)?, w as u32, h as u32))
     }
 
@@ -1043,7 +1043,7 @@ impl Vae {
     /// A decoded picture ([3 or 4, H, W] F32 in -1..1) as 8-bit RGB, its alpha when it has one that is not opaque
     /// everywhere, and its size.
     fn rgba(e: &Engine, x: &Tensor) -> Result<crate::png::Rgba> {
-        let [c, h, w] = x.shape.dims3("picture")?;
+        let [c, h, w] = x.shape.dims3("image")?;
         let rgb = if c == 3 {
             ops::to_rgb8(e, x)?
         } else {

@@ -1325,12 +1325,8 @@ impl Lm {
             let d = c.d;
             let mut v = x.to_f32()?;
             for (at, p) in pics {
-                let [n, pd] = p.shape.dims2("picture tokens")?;
-                ensure!(
-                    pd == d && at + n <= t,
-                    "picture tokens {:?} at row {at} of {t}",
-                    p.shape
-                );
+                let [n, pd] = p.shape.dims2("image tokens")?;
+                ensure!(pd == d && at + n <= t, "image tokens {:?} at row {at} of {t}", p.shape);
                 for (o, w) in v[at * d..(at + n) * d].iter_mut().zip(p.to_f32()?) {
                     *o = crate::models::linear::bf16_round(w);
                 }

@@ -40,7 +40,7 @@ cargo test --workspace
 These need no model files. They do need an NVIDIA GPU: without one, set `PIXELAGO_NO_GPU=1` and the GPU tests are
 skipped, each saying so.
 
-The smoke tests run every model on its real files, at small sizes, and compare the pictures with references. They take
+The smoke tests run every model on its real files, at small sizes, and compare the images with references. They take
 about two minutes on an RTX 5090.
 
 ```sh
@@ -49,7 +49,7 @@ PIXELAGO_MODELS=<models folder> cargo test --release --test smoke -- --ignored -
 
 - A model whose files you don't have is skipped by name.
 - `PIXELAGO_SMOKE=<case,case>` runs only those cases.
-- `PIXELAGO_SMOKE_UPDATE=1` writes new references. Use it only for a change that's meant to alter pictures, and look
+- `PIXELAGO_SMOKE_UPDATE=1` writes new references. Use it only for a change that's meant to alter images, and look
   at them first.
 
 Many programs in `examples/` compare one part of a model with values recorded from another implementation. The
@@ -57,7 +57,7 @@ recordings aren't published, so those can't be run from this repository alone.
 
 ## The graph core's laws
 
-Mistakes in planning are hard to spot: a stale cache hit gives a wrong picture, and a bad memory plan runs out of
+Mistakes in planning are hard to spot: a stale cache hit gives a wrong image, and a bad memory plan runs out of
 memory. So the graph core's rules are written down as laws, in
 [`laws.rs`](../protocol/src/graph_core/laws.rs). For example, only needed nodes run, a plan is refused exactly when
 the graph has an error, and the memory plan stays within its budget. `cargo test` checks every law on 20,000 random

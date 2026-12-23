@@ -61,7 +61,7 @@ Today a step evicts only to load a model whole. For a part, three policies:
 
 Chosen: **B with evicted weights copied back to host memory** when there is RAM for them: a GPU to host copy
 of 6.7 GB takes about 0.3 s, and the next fetch from pinned memory about the same, against 5 s or more of streaming
-saved a picture. Where RAM is short, the copy is skipped and the next fetch reads the file, as today.
+saved an image. Where RAM is short, the copy is skipped and the next fetch reads the file, as today.
 
 ### The engine
 
@@ -118,7 +118,7 @@ On the RTX 4070 (16 GB of RAM), same graphs, the second (warm) run; sampler time
 Sampling gains only about 10 %: on the 4070 a step is mostly compute, not streaming, so the estimate above (about
 0.8 s a step) was wrong. And a graph that uses its text encoder every job loses 10 to 13 s a job: the text encoder is
 evicted for the part, 16 GB of RAM has no room to copy it back, and the next job reads it (and some of the diffusion
-model) from disk. Only a graph whose text encoder stays cached gains, 1.5 s a picture.
+model) from disk. Only a graph whose text encoder stays cached gains, 1.5 s an image.
 
 Found on the way:
 
@@ -127,7 +127,7 @@ Found on the way:
   node, against the weights held during it, and from the pool's peak in use rather than its reserve (which keeps what
   streamed layers freed until it is trimmed).
 - Text to image loads the decoder after sampling, and the planner used to evict the part to make room for it: with
-  copy-back a 7 GB copy to host memory and back each picture, or, where RAM had no room, a read from disk. A part now
+  copy-back a 7 GB copy to host memory and back each image, or, where RAM had no room, a read from disk. A part now
   leaves room for the models later steps of the job load (`later_loads` in the core, with its law and mutants), and the
   decoder loads beside it.
 - Copy-back raises the peak of host memory (17.4 GB here against 10.7 GB): the text encoder is copied back before
@@ -148,7 +148,7 @@ number to the prompt, so the text encoder runs again, as it does when a person c
 | Edit, same prompt | 17.1 | 15.7 | 15.6 |
 | Edit, new prompt | 17.8 | 28.0 to 31.2 | 34.2 to 35.0 |
 
-The part is 7.3 GB of the diffusion model's 9.9 GB. It saves 1.4 to 1.9 s a picture when the prompt stays, and costs
+The part is 7.3 GB of the diffusion model's 9.9 GB. It saves 1.4 to 1.9 s an image when the prompt stays, and costs
 about 13 s a job when it changes: the text encoder comes back to the GPU from disk (16 GB of RAM holds no copy of it
 beside the diffusion model), and the part is held again from its file. The default stays.
 
@@ -185,8 +185,8 @@ each step its own budget:
   every job (the magic edit's third run 46.2 s against 29.9).
 - **VAE passes tile instead.** Decode, Encode image and an edit's Encode edit (FLUX.2's VAE: Ideogram 4.6 and Klein)
   are planned at 1 GB beside the weights at most, and tile to fit what the residents leave
-  (`run::untiled_or_tiled`; the tiles give the same picture). MiniMax-H3's and SeedVR2's VAEs do not. Only a pass whose smallest tiles find the card full is
-  answered by sending models off. A tiled decode's estimate counts what it keeps for the whole picture (each stage's
+  (`run::untiled_or_tiled`; the tiles give the same image). MiniMax-H3's and SeedVR2's VAEs do not. Only a pass whose smallest tiles find the card full is
+  answered by sending models off. A tiled decode's estimate counts what it keeps for the whole image (each stage's
   output stays on the GPU for the next), so the first tile size tried fits.
 
 New laws in `protocol/src/graph_core/laws.rs`: residents fit each step's budget or are all the step's own; a load's

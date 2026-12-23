@@ -567,7 +567,7 @@ impl TextEncoder {
         let mut k = 0;
         for id in ids {
             if *id == IMAGE_PAD && k < seen.len() {
-                let n = seen[k].tokens.shape.dims2("picture tokens")?[0];
+                let n = seen[k].tokens.shape.dims2("image tokens")?[0];
                 spans.push((t, n));
                 t += n;
                 k += 1;
@@ -577,7 +577,7 @@ impl TextEncoder {
         }
         ensure!(
             k == seen.len(),
-            "text encoder: {} pictures for {k} image tokens",
+            "text encoder: {} images for {k} image tokens",
             seen.len()
         );
         // the embeddings, each picture's tokens in place of its pad

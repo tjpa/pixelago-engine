@@ -618,10 +618,10 @@ pub fn generate_ids(
     for &id in &r.ids {
         if Some(id) == chat.image_pad && at.len() < r.pictures.len() {
             let p = &r.pictures[at.len()];
-            let [n, _] = p.tokens.shape.dims2("picture tokens")?;
+            let [n, _] = p.tokens.shape.dims2("image tokens")?;
             ensure!(
                 n == p.grid.0 * p.grid.1,
-                "a picture of {n} tokens for a grid of {:?}",
+                "an image of {n} tokens for a grid of {:?}",
                 p.grid
             );
             at.push((prompt.len(), p.grid));
@@ -632,7 +632,7 @@ pub fn generate_ids(
     }
     ensure!(
         at.len() == r.pictures.len(),
-        "the tokenizer gave no place for the pictures (<|image_pad|>)"
+        "the tokenizer gave no place for the images (<|image_pad|>)"
     );
     // (the start kept for the next generation ends before the first picture without a key, and not inside one; it
     // is reused only where the pictures in it are the same)

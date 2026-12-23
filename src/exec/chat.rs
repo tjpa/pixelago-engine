@@ -212,7 +212,7 @@ impl Executor {
                 None => self.cfg.input_dir.stamped_file(name)?,
             };
             let bytes =
-                std::fs::read(&path).map_err(|err| bad(format!("the picture {name:?}: {}: {err}", path.display())))?;
+                std::fs::read(&path).map_err(|err| bad(format!("the image {name:?}: {}: {err}", path.display())))?;
             let (rgb, _, w, h) = crate::picture::read_rgba(&bytes)?;
             let key = generate::picture_key(w, h, &rgb);
             let p = match self.chat_pictures.remove(&key).or_else(|| seen.get(&key).cloned()) {

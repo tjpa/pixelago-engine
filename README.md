@@ -34,7 +34,7 @@ You need:
 - Models ([which files and where to get them](https://github.com/tjpa/pixelago/blob/main/docs/models.md)).
 
 ```sh
-cargo run --release --bin pixelago-server -- --models <models folder> --out <pictures folder>
+cargo run --release --bin pixelago-server -- --models <models folder> --out <images folder>
 ```
 
 Then open <http://127.0.0.1:8190/> for a small test page, or connect the app to `ws://127.0.0.1:8190`.
@@ -45,7 +45,7 @@ The engine only accepts connections from its own computer until you say otherwis
 ## Build your own client
 
 Any language with WebSockets and JSON will do. Connect and the engine sends its catalog of nodes. Send it a
-workflow and it sends back progress, previews and the finished pictures.
+workflow and it sends back progress, previews and the finished images.
 
 - [The protocol](docs/protocol.md): connecting and every message. It starts with a complete example.
 - [The graph format](docs/graph-format.md): how a workflow is written as JSON.
