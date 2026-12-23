@@ -3,9 +3,7 @@
 A graph is what the engine runs: nodes of the engine's types, their values, and the wires between them. The same
 JSON is what a frontend submits, what a graph file holds, what the clipboard carries, and what a saved image keeps.
 
-Version 1 was adopted on 2026-11-15, from what the frontend prototype (F2 to F4) showed about the draft before it
-(section 3). Engines and frontends of protocol 3 write version 1 and still read draft 0. Importing other tools'
-graph files is not a goal.
+Version 1 was adopted on 2026-11-15.
 
 The types are in `protocol/src/lib.rs` (`Graph`, `GraphNode`, `Input`, `FORMAT`); reading a graph into the graph core's
 request in `protocol/src/graph_core/` (`node_args`, tested in `src/exec.rs`); the checks in the core
@@ -207,6 +205,6 @@ The six changes, each adopted as recommended:
 | V5 | values left out take the catalog's default | version numbers per node type |
 | V6 | saved images carry their graph | images and graphs kept apart |
 
-Not part of version 1: importing other tools' graph files; node colours (they would go in `editor`, needing no new version);
+Not part of version 1: node colours (they would go in `editor`, needing no new version);
 embedding input images in graph files; subgraphs. Groups, notes, reroutes, bypass, mute, collapse and seed control
 came later in `editor`, with no new version.

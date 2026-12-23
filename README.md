@@ -1,15 +1,15 @@
-# Pixelago engine
+# Pixelago Engine
 
-> **Looking for the app?** Go to [pixelago](https://github.com/tjpa/pixelago). Its downloads
+> **Looking for the app?** Go to [Pixelago](https://github.com/tjpa/pixelago). Its downloads
 > include this engine, so you don't need anything from here.
 
 This is the engine behind Pixelago, a node-based image generator. It loads the models, runs workflows on an NVIDIA
-GPU, and talks to its clients over a WebSocket. It's written in Rust and CUDA, with no Python.
+GPU and talks to its clients over a WebSocket. It's written in Rust and CUDA.
 
 This repository is for you if you want to:
 
-- **run the engine on a server**, and use it from other computers;
-- **build your own client**, such as a script, a bot or a mobile app;
+- **run the engine on a server** and use it from other computers;
+- **build your own client** such as a script, a bot or a mobile app;
 - **work on the engine itself.**
 
 ## What it does
@@ -17,7 +17,7 @@ This repository is for you if you want to:
 - **Runs nine image models**: MOSS-Image, MiniMax-H3, Z-Image, FLUX.2 Klein (4B and 9B), Krea 2, Qwen-Image 2.1,
   Ideogram 4.6 and SeedVR2. It also runs the Qwen3.5-family language models used to expand prompts and for the app's
   Assistant.
-- **Checks a workflow before running it**, and says which node and input each problem is on.
+- **Checks a workflow before running it** and says which node and input each problem is on.
 - **Reuses finished work.** Only the nodes a change affects run again.
 - **Fits models to the card.** What doesn't fit in GPU memory is streamed from RAM, or from disk when RAM is short.
 - **Reads common formats**: bf16, fp8, int8 (convrot) and NVFP4 safetensors, and LoRAs.
@@ -26,12 +26,12 @@ This repository is for you if you want to:
 
 You need:
 
-- an NVIDIA GPU, RTX 30 series or newer. No RTX 30 card has been tested: they have no fp8 product, so fp8 diffusion
+- An NVIDIA GPU, RTX 30 series or newer. No RTX 30 card has been tested: they have no fp8 product, so fp8 diffusion
   models are multiplied in bf16 there, which is slower. That path was tested on an RTX 5090, with `PIXELAGO_FP8_BF16=1`;
 - NVIDIA driver 580 or newer, and CUDA 13's cuBLAS and NVRTC libraries on the library path. The rest of the CUDA
   toolkit isn't needed;
 - Rust 1.93 or newer, and a C compiler;
-- a folder of models ([which files, and where to get them](https://github.com/tjpa/pixelago/blob/main/docs/models.md)).
+- Models ([which files and where to get them](https://github.com/tjpa/pixelago/blob/main/docs/models.md)).
 
 ```sh
 cargo run --release --bin pixelago-server -- --models <models folder> --out <pictures folder>
@@ -44,14 +44,14 @@ The engine only accepts connections from its own computer until you say otherwis
 
 ## Build your own client
 
-Any language with WebSockets and JSON will do. Connect, and the engine sends its catalog of nodes. Send it a
-workflow, and it sends back progress, previews and the finished pictures.
+Any language with WebSockets and JSON will do. Connect and the engine sends its catalog of nodes. Send it a
+workflow and it sends back progress, previews and the finished pictures.
 
-- [The protocol](docs/protocol.md): connecting, and every message. It starts with a complete example.
+- [The protocol](docs/protocol.md): connecting and every message. It starts with a complete example.
 - [The graph format](docs/graph-format.md): how a workflow is written as JSON.
 - [`protocol/`](protocol): the same messages as Rust types. The crate also builds for WebAssembly.
 
-The protocol still changes between versions. The engine sends its version when you connect, and
+The protocol still changes between versions. The engine sends its version when you connect and
 [the history](docs/protocol-history.md) lists what each one added.
 
 ## Work on the engine
@@ -67,5 +67,5 @@ Found a bug? [Open an issue](https://github.com/tjpa/pixelago-engine/issues).
 ## Credits and licence
 
 Pixelago is free software under the [GNU General Public License, version 3 or later](LICENSE).
-[CREDITS](CREDITS.md) lists the papers, methods and projects the engine builds on. The models aren't part of it, and
+[CREDITS](CREDITS.md) lists the papers, methods and projects the engine builds on. The models aren't part of it and
 each has its own licence.
