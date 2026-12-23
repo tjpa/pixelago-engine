@@ -283,14 +283,6 @@ fn main() {
             stop(&format!("missing {name}"), 2)
         })
     };
-    if flag("--core").is_some() {
-        pixelago_engine::elog!("pixelago-server: --core is no longer needed (the graph core is built in); ignored");
-    }
-    for old in ["--tokenizer", "--moss-tokenizer", "--qwen3-tokenizer"] {
-        if flag(old).is_some() {
-            pixelago_engine::elog!("pixelago-server: {old} is no longer needed (the tokenizers are built in); ignored");
-        }
-    }
     let cfg = Config {
         models_dir: need("--models").into(),
         out_dir: need("--out").into(),
