@@ -297,7 +297,7 @@ pub fn preview(before: &[f32], after: &[f32], l: usize, k: usize) -> crate::mode
             }
         }
         for (o, v) in rgb[p * 3..p * 3 + 3].iter_mut().zip(c) {
-            *o = (((v + 1.0) / 2.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            *o = crate::fma::to_byte((v + 1.0) / 2.0);
         }
     }
     crate::models::moss::sampler::Preview {

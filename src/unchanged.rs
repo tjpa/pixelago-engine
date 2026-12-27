@@ -97,7 +97,7 @@ pub fn restore(edit: &[u8], reference: &[u8], mask: Option<&[f32]>, w: usize, h:
         let r = unit(&reference[3 * i..]);
         for c in 0..3 {
             let v = r[c] + (e[c] - r[c]) * share[i];
-            out[3 * i + c] = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[3 * i + c] = crate::fma::to_byte(v);
         }
     }
     out

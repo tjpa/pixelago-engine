@@ -183,7 +183,7 @@ pub fn bytes(px: &[u8], ch: usize, w: usize, h: usize, ow: usize, oh: usize, met
     let s = planes(&planar, ch, h, w, oh, ow, method);
     let mut out = vec![0u8; ow * oh * ch];
     for (i, o) in out.iter_mut().enumerate() {
-        *o = (s[(i % ch) * ow * oh + i / ch] * 255.0).round().clamp(0.0, 255.0) as u8;
+        *o = crate::fma::to_byte(s[(i % ch) * ow * oh + i / ch]);
     }
     out
 }

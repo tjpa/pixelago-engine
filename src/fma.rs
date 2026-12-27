@@ -12,6 +12,14 @@ pub fn powf32(x: f32, y: f32) -> f32 {
     (x as f64).powf(y as f64) as f32
 }
 
+/// A colour of 0 to 1 as a byte: the nearest, halves up, and what is outside 0 to 1 cut to it. `f32::round` calls the C
+/// library's roundf, and MinGW's gives 1 for 0.49999997, so a picture could differ between Windows and Linux.
+#[inline]
+pub fn to_byte(v: f32) -> u8 {
+    // (exact in f64, and the cast cuts to 0..=255)
+    ((v * 255.0) as f64 + 0.5) as u8
+}
+
 /// a b + c, rounded once (as an FMA instruction computes it).
 #[inline]
 pub fn fma32(a: f32, b: f32, c: f32) -> f32 {
@@ -35,7 +43,27 @@ pub fn fma32(a: f32, b: f32, c: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::fma32;
+    use super::{fma32, to_byte};
+
+    #[test]
+    fn colours_round_to_the_nearest_byte() {
+        for b in 0..=255u8 {
+            assert_eq!(to_byte(b as f32 / 255.0), b);
+        }
+        // a colour that comes to just under a half, which MinGW's roundf takes up to 1
+        let v = (0..8)
+            .map(|k| f32::from_bits((0.5f32 / 255.0).to_bits() - k))
+            .find(|v| v * 255.0 == 0.499_999_97)
+            .unwrap();
+        assert_eq!(to_byte(v), 0);
+        assert_eq!([-0.3, 1.2, f32::NAN, f32::INFINITY].map(to_byte), [0, 255, 0, 255]);
+        // as rounding to the nearest and clamping, on systems whose roundf is right
+        #[cfg(not(windows))]
+        for bits in (0..0x4000_0000u32).step_by(997) {
+            let v = f32::from_bits(bits);
+            assert_eq!(to_byte(v), (v * 255.0).round().clamp(0.0, 255.0) as u8, "{v:e}");
+        }
+    }
 
     /// Against the processor's FMA instruction (on Linux, f32::mul_add is glibc's fmaf: one rounding), over random
     /// operands of every size and the cases where the rounding is hardest.

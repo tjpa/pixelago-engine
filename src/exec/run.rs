@@ -1741,7 +1741,7 @@ impl Node<'_> {
             (*ow as usize, *oh as usize),
             self.a.choice("color_correction")? as usize,
         );
-        let out: Vec<u8> = px.iter().map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8).collect();
+        let out: Vec<u8> = px.iter().map(|&v| crate::fma::to_byte(v)).collect();
         let alpha = alpha.as_ref().map(|a| {
             (0..h2)
                 .flat_map(|y| a[y * *ow as usize..y * *ow as usize + w2].iter().copied())
