@@ -1055,7 +1055,8 @@ fn misfits(cat: &[NodeTypeSpec], r: &Graph) -> Vec<Misfit> {
 /// The problems two families meeting make, one for each cause (`misfits`): on the loader whose file is of the family
 /// the rest does not take (rather than the diffusion model's, which the rest follows), saying what it is, what the
 /// other side is and takes, and what would fit; where no loader is the cause (the two sides go back to loaders of the
-/// same kind, two diffusion models, or to no loader), on the wire, saying what it brings and what the input takes.
+/// same kind, two diffusion models, or to no loader, or one to a node of no family), on the wire, saying what it
+/// brings and what the input takes.
 fn family_problems(cat: &[NodeTypeSpec], g: &Graph, r: &Graph, family_of: &FamilyOf, s: &Settled) -> Vec<Problem> {
     let node = |id: u32| g.nodes.iter().find(|n| n.id == id);
     let spec = |kind: &str| cat.iter().find(|t| t.name == kind);
@@ -1111,21 +1112,27 @@ fn family_problems(cat: &[NodeTypeSpec], g: &Graph, r: &Graph, family_of: &Famil
             (None, Some(_)) => Some((b, a)),
             (None, None) => None,
         };
+        let wire = || Problem {
+            node: Some(*n),
+            input: Some(input.clone()),
+            message: wrong_wire(cat, *gives, *wants),
+            code: Some(code::WRONG_WIRE.into()),
+        };
         let Some((l, o)) = pick else {
-            out.push(Problem {
-                node: Some(*n),
-                input: Some(input.clone()),
-                message: wrong_wire(cat, *gives, *wants),
-                code: Some(code::WRONG_WIRE.into()),
-            });
+            out.push(wire());
             continue;
         };
         if blamed.contains(&l) {
             continue;
         }
+        // the other side may go back to a node of no family (a Save image, where one family alone has a Decode): it
+        // is no family's then, and only the wire can be said wrong
+        let (Some(fl), Some(fo)) = (s.fam.get(&l), s.fam.get(&o)) else {
+            out.push(wire());
+            continue;
+        };
         blamed.push(l);
         let (tl, il) = loader(l).unwrap();
-        let (fl, fo) = (&s.fam[&l], &s.fam[&o]);
         let what = noun(tl);
         let mut msg = format!("{} {fl} {what}, but the ", article(fl));
         let other = match loader(o) {
@@ -1809,6 +1816,33 @@ mod family_tests {
                 message: "a wire of the wrong type: it brings an A latent, where this takes a B latent".into()
             }]
         );
+    }
+
+    /// Where one family alone has a Decode, a Decode takes that family from the Save it feeds, which has none itself:
+    /// a loader's model wired into it is the wrong wire, not a model of another family.
+    #[test]
+    fn a_family_taken_from_a_node_of_none_is_a_wrong_wire() {
+        let mut cat = cat();
+        cat.retain(|t| t.name != "Decode·B");
+        for (file, brings) in [("a.safetensors", "an A model"), ("b.safetensors", "a B model")] {
+            let mut nodes = chain(1, file);
+            nodes[3].inputs.insert("latent".into(), Input::Wire([1, 0]));
+            let g = Graph::new(nodes);
+            let (r, mut ps) = resolve(&cat, &g, &family_of);
+            assert_eq!(r.nodes[3].kind, "Decode·A");
+            let (req, read) = check_request(&cat, &r);
+            ps.extend(read);
+            ps.extend(error_problems(&cat, &r, &check(&req.unwrap())));
+            assert_eq!(
+                ps,
+                vec![Problem {
+                    node: Some(4),
+                    code: Some(code::WRONG_WIRE.into()),
+                    input: Some("latent".into()),
+                    message: format!("a wire of the wrong type: it brings {brings}, where this takes an A latent"),
+                }]
+            );
+        }
     }
 
     #[test]
