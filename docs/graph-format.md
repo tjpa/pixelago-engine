@@ -113,7 +113,7 @@ core cannot see: input names (the core sees inputs by position), file names, the
 | wrong model | models of families that do not go together (the host) |
 | unsupported model | a family the engine has no such node for (the host) |
 | resolved type | a type the engine puts in a generic loader's or node's place, named in the graph (the host) |
-| no output | no node of an output type (Save image, Compare images, Show text) and no `targets` |
+| no output | no node of an output type (Save image, Save video, Compare images, Show text) and no `targets` |
 | no type | a type the catalog does not have |
 | duplicate | a second node with the same id |
 | dangling | a wire from a node not in the graph |
@@ -172,6 +172,9 @@ An **image** saved by Save image carries the graph that made it, as submitted (l
 uncompressed iTXt chunk with the keyword `pixelago`, a WebP or TIFF in its XMP as `<pixelago:graph>` (QOI carries
 none). The frontend's `tests/golden` holds one of each, which it must always open. The frontend opens it from the Image tab ("Open its workflow") or
 from a saved image dropped on the canvas (on a Load image node, it is uploaded as the node's image instead).
+
+A **video** saved by Save video carries it in the MP4's metadata (`moov/meta`, of handler `mdta`) under the key
+`pixelago`.
 
 ## 2. Draft 0
 

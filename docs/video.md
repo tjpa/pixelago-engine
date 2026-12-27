@@ -1,0 +1,229 @@
+# Video (design, 2026-12-27; stage 1 done)
+
+Built so far: the video wire, Get video frame, Save video and protocol 25 (`src/video/`). No model makes a video yet, so
+the nodes for one family or another are not in the catalog; they come with their first model, in stage 2.
+
+Two video models with sound, MiniMax-H3 (video) and LTX-2.5, on one set of nodes. H3 comes first. The nodes are designed
+against both, so that adding LTX-2.5 adds a family and no node a workflow has to be rebuilt around.
+
+## The two models
+
+| | MiniMax-H3 video | LTX-2.5 |
+| --- | --- | --- |
+| Diffusion model | 50 blocks, 5376 wide: H3-Image's architecture with an audio stream. One file for first and last frames (`fl2va`), one for references (`ref2va`), with the same tensors | 22B, new to the engine; a dev and a distilled file |
+| Text encoder | Qwen3-VL 32B, the file H3-Image uses; it also sees the frames | Gemma 4 12B with a projection for each stream, new to the engine; text only |
+| Video latent | 24 channels, 16× down, 5 latents for every 17 frames | 128 channels, 32× down, 1 latent for every 8 frames |
+| Frames | 17k + 5, at 24 a second | 8k + 1, at a rate the model is told |
+| Audio latent | 32 channels × 2 (stereo), 40 a second; 32 kHz | its own VAE and vocoder; the rates are in the file |
+| Schedules | video shift 12, audio shift 3 | one for both streams; the distilled model has published sigmas |
+| Guidance | none in the usual workflow | a scale for each stream; 1 and 1 for the distilled model |
+| Usual workflow | one pass: 20 steps of `res_multistep`, or 4 to 8 with a turbo LoRA | two passes: 8 steps at half size, the latent upscaled 2×, 3 more steps |
+| Sides | multiples of 32 | multiples of 32 (64 for the final size, as the first pass is half of it) |
+
+## Workflows
+
+First and last frame, H3:
+
+```
+Load text encoder ─┐
+Load VAE (video) ──┼─ Encode video prompt ── Sample ── Decode video ── Save video
+Load image ────────┤          │                │            │
+Empty video latent ┴──────────┴────────────────┘     Load VAE (audio, video)
+```
+
+LTX-2.5's second pass goes between Sample and Decode video:
+
+```
+Sample ── Upscale video latent ── Sample (refine) ── Decode video
+                   └─ Frame guide ──┘      (only with a first or last frame)
+```
+
+## Nodes
+
+### Existing nodes
+
+| Node | Change |
+| --- | --- |
+| Load diffusion model, Attention | a type for each video family |
+| Load text encoder | none for H3: H3-Image's type and port serve both, as Qwen3 4B's do for Klein 4B and Z-Image. One for LTX-2.5 |
+| Load VAE | a type for each video VAE and each audio VAE; the file says which it is |
+| LoRA | a type for each video family. H3's turbo LoRAs need it (H3-Image has none today) |
+| Sample | a type for each video family (below) |
+
+Encode text, Empty latent and Decode get no video types. Encode video prompt without frames does Encode text's work.
+Keeping H3 video out of Encode text also keeps its family clear: H3-Image and H3 video share a text encoder port, so
+an Encode text would no longer know its family from its encoder alone.
+
+### New nodes for both models
+
+Inputs marked ? are optional.
+
+| Node | Inputs | Outputs |
+| --- | --- | --- |
+| `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
+| `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`? | `conditioning` |
+| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only) | `conditioning` |
+| `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (LTX only) | `latent` |
+| `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
+| `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
+| `GetVideoFrame` | `video`, `frame` (negative: from the end) | `image` |
+| `SaveVideo` | `video`, `filename_prefix`, `quality` | none (an output node) |
+
+- **Empty video latent** takes seconds, not frames, because the frame grids differ. It rounds up to the model's grid (5
+  s is 124 frames for H3, 121 for LTX at 24 fps) and the node shows the result. H3 is trained on about 124 to 362
+  frames; outside that it runs and says so.
+- **Encode video prompt** needs `latent` and `vae` once a frame is wired: the frame is scaled to the video's size, and
+  the last one's place is its last frame. A missing one is a problem on the node, before anything runs.
+  - H3: the text encoder sees each frame, after a `<Picture n>` label, and the VAE's latent of it is held as a keyframe.
+    The first frame is stretched to the size; the last is cut to its shape.
+  - LTX: the text encoder sees only the prompt. The first frame takes the place of the first latent; the last is a guide
+    with its own position.
+- **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
+  running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
+  node says which.
+- **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
+  has `width` and `height` as well.
+- **Get video frame** makes a still, or the first frame of a video that carries on from this one.
+
+### Sample
+
+| Input | H3 video | LTX-2.5 |
+| --- | --- | --- |
+| `diffusion_model`, `positive`, `negative`?, `latent`, `seed`, `steps`, `cfg`, `sampler`, `scheduler`, `denoise` | yes | yes |
+| `audio_cfg` | no | yes |
+| Defaults | 20 steps, CFG 1, `res_multistep`, `simple` | 8 steps, CFG 1, `euler_ancestral`, `distilled` |
+
+- LTX has three schedules of its own: `distilled` (1, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0),
+  `distilled refine` (0.85, 0.725, 0.4219, 0) for the second pass, and `ltx` for the dev model, whose shift follows the
+  latent's size. Fixed sigmas follow `turbo`'s rule: another number of steps interpolates between them.
+- `euler_ancestral` is a new sampler, in its form for flow models.
+- H3's two shifts need no second schedule. The audio is carried scaled onto the video's schedule, and the model undoes
+  the scale, so every sampler works as it is.
+- The preview is one frame, from the middle of the video, through the existing `preview` message.
+
+### For one model only
+
+- **H3 references** (`EncodeH3References`): up to 9 images, 3 videos (each with its sound) and 3 sounds, which the
+  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Later: videos and sounds
+  need Load video and Load audio.
+- **LTX duration:** a small model that suggests a length for a prompt. Later.
+
+The `fl2va` and `ref2va` files cannot be told apart by their tensors. The engine cannot refuse the wrong one; the node's
+help and the templates name the right one.
+
+## In the engine
+
+### Wires and values
+
+New ports, after 45: a diffusion model, conditioning, latent, video VAE and audio VAE for each family; LTX's text
+encoder; the latent upscaler of each family; `PORT_VIDEO`, which every family shares. The generic types use the existing
+"any" ports, and a latent upscaler one of its own.
+
+```rust
+/// a video's latent: both streams on one wire
+VideoLatent { video: Tensor, audio: Tensor, frames: u32, fps: Fps }
+/// decoded: 8-bit RGB frames, and the sound
+Video { frames: Arc<Frames>, w: u32, h: u32, fps: Fps, audio: Option<Arc<Audio>> }
+```
+
+One wire for both streams, because the models denoise them together and neither latent is any use to the other's
+nodes. The frame rate travels with the latent, so nobody sets it twice: LTX's Sample reads it there, and Save video
+gets it from the video.
+
+`Frames` keeps frames in memory up to a budget and in an unlinked temporary file past it. 5 s of H3 at 1344 × 768 is
+384 MB and 15 s is 1.1 GB, too much to hold in the cache of a machine with 16 GB.
+
+### Families and files
+
+- `formats.rs` refuses the H3 video model by its `audio_patch_proj`; that becomes the family `MiniMax-H3 Video`.
+- H3-Image's VAE and the *video* VAE have the same tensor names. They are told apart by width
+  (`decoder.norm_out.weight`: 1024 for the image, 2048 for the video).
+- The LTX entries now listed as known but not run are for LTX-2's files. LTX-2.5's own rules wait for its files.
+
+### Memory
+
+- 5 s of H3 at 1344 × 768 is 37,296 video tokens and about 400 for audio. LTX at 1280 × 704 is 14,080.
+- Both diffusion models stream like today's, and the text encoder is released before sampling where it has to be.
+- Decode video runs in pieces and hands over frames as they come. H3's decoder works on short overlapping runs of
+  frames and 256-pixel tiles by design, so its memory does not grow with length. LTX's decoder needs time tiles with a
+  blended overlap.
+- Audio is decoded after the video VAE has left the GPU, on a card that cannot hold both.
+
+## Saving: MP4
+
+H.264 video and AAC sound in an MP4 play everywhere, which is what a saved video is for.
+
+| Part | Choice | Why | Instead |
+| --- | --- | --- | --- |
+| Video | **NVENC**, the encoder on the graphics card | no new dependency: the driver has it and `libloading` opens it. Bindings written by hand; NVIDIA's header is MIT-style | `openh264`: compiles C. `rav1e`: Rust, but AV1 only and on the CPU |
+| Container | **a small writer of our own** | a progressive MP4 with two tracks is a few hundred lines | `muxide`, `shiguredo_mp4` |
+| Sound | **`oxideav-aac`**, in pure Rust (decision 1) | phones, editors and sites expect AAC | FLAC in MP4 (`flacenc`): lossless, but many apps don't play it |
+
+- Some data-centre cards have no NVENC. There Save video fails with a message that says so, and Get video frame still
+  works.
+- `quality` is `high` (default), `very high` or `small file`: constant quality 19, 14 and 26. A detailed picture panned
+  across at 1344 x 768 comes to 1.6, 2.8 and 0.7 Mb/s, at 51, 54 and 48 dB against the frames as 4:2:0. To be looked at
+  again with a model's own videos.
+- No frame refers to a later one, so the file needs no reordering and a frame's place is its time.
+- Sound is 128 kb/s a channel. The file skips the encoder's first 1,024 samples, so sound and picture start together.
+- The workflow goes inside the file, as it does in images, so a video opens as its workflow.
+- The file is written as a temporary name and renamed when complete.
+
+## Protocol 25 and the frontend
+
+- A new message, `video`: `node`, `path`, `size`, `w`, `h`, `frames`, `fps`, `sound`, and a JPEG of the first frame as
+  its binary frame (`bytes` long). The video itself is fetched with `get_file`, in pieces, only when it is played or
+  downloaded.
+- `list_files` takes `latent_upscale_models` (with the loader that needs it).
+- A run's summary gets `videos` beside `images`.
+
+| | Browser | Native app |
+| --- | --- | --- |
+| On the node and in Outputs | the first frame, with its length | the same |
+| Playing it | a `<video>` element over the page, with sound | first: opens the system's player. Later, inside the app: needs a video decoder and sound output (decision 2) |
+
+## Order of work
+
+Each stage ends in something that runs.
+
+1. **The nodes, without a model:** ports, types, values, graph core tests, Get video frame, and Save video with a
+   test pattern and tone. Done when the file plays in browsers and on a phone.
+2. **H3, text to video:** the audio stream and positions over time in the model, the video VAE's decoder, the audio
+   VAE's decoder. int8 files first. Done when a template runs on the 5090 and on the 12 GB card.
+3. **H3, first and last frame:** the VAE's encoder, and pictures in the text encoder (its int8 path takes only text
+   today; the vision tower's code exists for the other Qwen3-VL sizes). Then the turbo LoRAs.
+4. **The frontend:** the `video` message, posters, playing in the browser, templates.
+5. **LTX-2.5:** Gemma 4 12B, the diffusion model, both VAEs, the latent upscaler, the second pass.
+6. **Later:** H3 references with Load video and Load audio, H3's latent upscaler, the duration model, playing inside
+   the native app.
+
+### Checks
+
+- Each part against recordings of a full-precision run: text states, single model calls, both latents, frames, sound.
+- Quantised files meet the existing bar: √2 × the authors' own bf16 error a call. The W4A8 H3 video files are not
+  assumed to pass; W4A8 failed that bar on H3-Image.
+- Time and peak memory for the same workflow at the same size, on both machines. A run too large for the card must
+  finish slowly, not fail.
+- Sound and picture together: a clip with a visible beat stays within one frame of its sound to the end.
+
+## Not settled
+
+- **LTX-2.5's files.** They are gated and have not been read here; the LTX column is from its published workflow and
+  the public code for the 2.x models. The repository has two video VAEs. The default one probably has the newer decoder
+  (one denoising step, with attention over local windows) and `conv` the older convolutional one. If the headers bear
+  that out, start with `conv`.
+- **LTX and still images.** Its published workflow compresses the first frame as video at a low quality before encoding
+  it. NVENC would need a decoder beside it to do the same. Measure what leaving it out does, and whether JPEG does as
+  well.
+- **H3's speed.** Attention over 37,000 tokens for 20 steps is far more than any image model here does. Measure in
+  stage 2, before choosing the template's default size.
+
+## Decisions
+
+1. **The AAC encoder.** `oxideav-aac` 0.2.0 (MIT, pure Rust, first published 2026-04). Measured as noise against what
+   the ear masks, on 24 s of synthetic sound at 256 kb/s: better than a common encoder on instruments, level on noise,
+   worse on sharp clicks. It passed a listening test. It needs Rust 1.95, so the engine pins its compiler. `fdk-aac`
+   and `ferrite-aac` are out: the FDK licence is generally held to be incompatible with the GPL.
+2. **Sound in the native app.** `cpal` would be a new dependency. Proposed: leave it, and open the system's player,
+   until the rest works.
+3. **LTX-2.5's download,** about 39 GB for the smallest int8 set. Not needed until stage 5.

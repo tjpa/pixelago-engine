@@ -320,7 +320,8 @@ const MODELS: [Model; 32] = {
             runs: "the image VAE in fp16",
             has: &[("decoder.transformer_blocks.0.attn.to_qkv.weight", Some(F16))],
             not: &[],
-            width: None,
+            // (the video VAE has the same names, 2048 wide)
+            width: Some(("decoder.norm_out.weight", 0, 1024)),
             rotated: None,
             weight: Weight::File { num: 2, den: 1 },
             linears: &[],
@@ -701,7 +702,7 @@ const GEMMA4: &[&str] = &[
 ];
 
 /// The first that fits a file is what it is: a size before its family's catch-all.
-const OTHERS: [Other; 9] = [
+const OTHERS: [Other; 10] = [
     // any other size, in the layout the repackaged Qwen3-VL files have (MiniMax-H3's 32B has its tower outside
     // `model.`, and runs: it is not caught here)
     Other {
@@ -758,6 +759,13 @@ const OTHERS: [Other; 9] = [
         is: &[&["model.layers.0.self_attn.q_norm.weight", "model.norm.weight"]],
         width: Some((QWEN_NORM, 1024)),
         what: "Qwen3 0.6B is not used by any model Pixelago runs",
+    },
+    Other {
+        part: Part::Vae,
+        is: &[&["decoder.transformer_blocks.0.scale1", "decoder.proj_out.weight"]],
+        width: Some((&["decoder.norm_out.weight"], 2048)),
+        what: "this is MiniMax-H3's video VAE, and Pixelago does not run its video models yet: its image VAE goes with \
+               MiniMax-H3-Image",
     },
 ];
 
@@ -979,6 +987,7 @@ pub fn lora_problem(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safetensors::FileDType::F16;
 
     /// A .safetensors file holding `tensors` (name, dtype), each eight bytes long (a few values of its dtype).
     fn file(name: &str, tensors: &[(&str, &str)]) -> std::path::PathBuf {
@@ -1174,6 +1183,25 @@ mod tests {
                 .collect(),
             metadata: Default::default(),
         }
+    }
+
+    /// MiniMax-H3's image and video VAEs name their tensors alike and differ in width.
+    #[test]
+    fn minimax_h3s_two_vaes_are_told_apart() {
+        let vae = |wide: &'static [usize]| {
+            header(&[
+                ("decoder.transformer_blocks.0.scale1", F16, wide),
+                ("decoder.transformer_blocks.0.attn.to_qkv.weight", F16, &[1, 1]),
+                ("decoder.proj_out.weight", F16, &[1, 1]),
+                ("decoder.norm_out.weight", F16, wide),
+            ])
+        };
+        assert_eq!(recognise(Part::Vae, &vae(&[1024])), Ok(MINIMAX));
+        assert!(recognise(Part::Vae, &vae(&[2048])).is_err_and(|m| m.contains("video VAE")));
+        assert!(
+            recognise(Part::DiffusionModel, &vae(&[2048]))
+                .is_err_and(|m| m.contains("not a diffusion model") && m.contains("video VAE"))
+        );
     }
 
     /// Qwen3's text layers in the repackaged files' layout, `w` wide, with the norm the sizes are told by.

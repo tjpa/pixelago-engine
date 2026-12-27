@@ -1,6 +1,6 @@
 # The Pixelago protocol
 
-How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 24.
+How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 25.
 
 A client opens a WebSocket, receives the engine's catalog of node types, submits graphs built from them, and hears
 about each run as it happens. The graph itself is described in [graph-format.md](graph-format.md).
@@ -13,7 +13,7 @@ WebAssembly. In any other language, the JSON below is all you need.
 Connect to `ws://127.0.0.1:8190/`. The engine speaks first (`←` is the engine, `→` the client):
 
 ```
-← {"type":"hello","protocol":24,"engine":"pixelago-engine 0.2.12","catalog":[...]}
+← {"type":"hello","protocol":25,"engine":"pixelago-engine 0.2.12","catalog":[...]}
 → {"type":"submit","id":1,"label":"lighthouse","graph":{"pixelago":1,"nodes":[...]}}
 ← {"type":"queued","re":1,"job":7,"ahead":0}
 ← {"type":"started","job":7}
@@ -99,8 +99,8 @@ What a job sends after `queued`, and later updates to whatever is watched, carry
 
 Some messages announce a binary frame that follows.
 
-- **From the engine** (`preview`, `image`, `image_data`, `file_data`): other text messages can come between the
-  announcement and its frame. Keep a queue of announcements, give each binary frame to the oldest, and check its
+- **From the engine** (`preview`, `image`, `video`, `image_data`, `file_data`): other text messages can come between
+  the announcement and its frame. Keep a queue of announcements, give each binary frame to the oldest, and check its
   length.
 - **To the engine** (`upload`, `put_chunk`): send the frame directly after its message. Its length must be the
   `bytes` announced. A frame may hold at most 64 MiB.
@@ -121,7 +121,7 @@ A request the engine cannot act on is answered with an `error`: its `message`, a
 
 ### Versions
 
-`hello` carries the protocol's number. Each version only adds to the one before, so an engine at 24 has everything
+`hello` carries the protocol's number. Each version only adds to the one before, so an engine at 25 has everything
 that came earlier. Check the number before using something newer than you can rely on; the table at the end says which
 version added what.
 
@@ -189,6 +189,7 @@ Each carries `job`. A job ends with exactly one of the last four.
 | `notice` | `node`, `text` | something the person should know while it runs |
 | `text` | `node`, `text` | a text the node shows |
 | `image` | `node`, `path`, `bytes`, `input`? | an image was saved; its file follows as a frame. With `input` (protocol 23) it is only shown, not saved: Compare images' two, as PNG, by the input each came in by (`image_a`, `image_b`), and `path` is empty |
+| `video` | `node`, `path`, `bytes`, `size`, `w`, `h`, `frames`, `fps`, `sound`? | a video was saved (protocol 25); its first frame, a JPEG of `bytes`, follows as a frame. The file is an MP4 of `size` bytes: get it with `get_file` when it is wanted |
 | `node_done` | `node`, `ms` | |
 | `stopping` | | it will stop before its next node or sampler step |
 | `rejected` | `errors`, `problems`? | the graph has problems and nothing runs; `done` follows |
@@ -224,8 +225,8 @@ Each of `problems` is `{node?, input?, message, code?}`:
 - `history`: `runs`, a list of summaries.
 - `run_graph`: `run` and the `graph` it ran.
 
-A summary is `{job, label?, submitted, ms, outcome, error?, images?}`. `outcome` is `done`, `failed`, `interrupted` or
-`rejected`, and `images` are names in the output folder. Times called `submitted` are milliseconds since 1970.
+A summary is `{job, label?, submitted, ms, outcome, error?, images?, videos?}`. `outcome` is `done`, `failed`, `interrupted` or
+`rejected`, and `images` and `videos` are names in the output folder. Times called `submitted` are milliseconds since 1970.
 
 ### What a run would reuse
 
@@ -374,5 +375,6 @@ assistant's turn and a `tool` message for each call, in order.
 | 22 | `new_token`, and `renew` in `access` |
 | 23 | `input` in `image`: images shown and not saved |
 | 24 | `full` in `image_data`: the image's own size |
+| 25 | `video`, and `videos` in a run's summary |
 
 How each came about, with measurements and the tests that cover it, is in [protocol-history.md](protocol-history.md).

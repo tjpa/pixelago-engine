@@ -660,7 +660,8 @@ fn id_of(text: &str) -> Option<u64> {
         .as_u64()
 }
 
-/// One job's events as messages; an image is its JSON message and then the PNG as a binary frame.
+/// One job's events as messages; an image is its JSON message and then the PNG as a binary frame, a video its message
+/// and then its first frame.
 fn send_event(to: &UnboundedSender<Message>, job: u64, e: Event) {
     let m = match e {
         Event::Accepted { run, reused } => ServerMsg::Accepted { job, run, reused },
@@ -695,6 +696,28 @@ fn send_event(to: &UnboundedSender<Message>, job: u64, e: Event) {
             };
             let _ = to.send(text(m));
             let _ = to.send(Message::binary(png.as_ref().clone()));
+            return;
+        }
+        Event::Video {
+            node,
+            path,
+            about,
+            poster,
+        } => {
+            let m = ServerMsg::Video {
+                job,
+                node,
+                path: path.display().to_string(),
+                bytes: poster.len() as u64,
+                size: about.size,
+                w: about.w,
+                h: about.h,
+                frames: about.frames,
+                fps: about.fps,
+                sound: about.sound,
+            };
+            let _ = to.send(text(m));
+            let _ = to.send(Message::binary(poster.as_ref().clone()));
             return;
         }
         Event::Shown { node, input, png } => {
@@ -779,9 +802,9 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
                 .to_string()
         };
         crate::elog!("pixelago-server: job {}: started ({} nodes)", j.id, j.graph.nodes.len());
-        // the node running when the job failed, if any; the images it saved; whether it was rejected
+        // the node running when the job failed, if any; the images and videos it saved; whether it was rejected
         let mut running = None;
-        let mut images = Vec::new();
+        let (mut images, mut videos) = (Vec::new(), Vec::new());
         let mut rejected = false;
         runner.release_text_encoders(q.release_te.load(Ordering::Relaxed));
         // a panic in the runner (a bug) fails this job instead of ending the worker, which would leave the queue
@@ -816,6 +839,7 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
                             }
                         }
                         Event::Image { path, .. } => images.push(output_name(q.output.as_deref(), path)),
+                        Event::Video { path, .. } => videos.push(output_name(q.output.as_deref(), path)),
                         _ => {}
                     }
                     send_event(&to, j.id, e)
@@ -875,6 +899,7 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
             outcome: outcome.into(),
             error,
             images,
+            videos,
         };
         q.record(run, serde_json::to_value(&j.graph).unwrap_or_default());
     }
@@ -1073,7 +1098,7 @@ impl Files {
             .filter_map(|r| site.root(r).map(|d| crate::files::trash_items(r, d)))
             .flatten()
             .collect();
-        items.sort_by(|a, b| b.trashed.cmp(&a.trashed));
+        items.sort_by_key(|t| std::cmp::Reverse(t.trashed));
         ServerMsg::Trash {
             items,
             settings: *self.settings.lock().unwrap(),
@@ -2030,6 +2055,7 @@ async fn plain_http<S: AsyncRead + AsyncWrite + Unpin>(
                         Some("tif" | "tiff") => "image/tiff",
                         Some("gif") => "image/gif",
                         Some("bmp") => "image/bmp",
+                        Some("mp4") => "video/mp4",
                         _ => "application/octet-stream",
                     };
                     ("200 OK", t, b)
@@ -2139,6 +2165,8 @@ where
     let loopback = at.loopback && !s.site.require_token;
     // passed on by a proxy: from this machine, but not from someone at it
     let passed_on = AtomicBool::new(false);
+    // (the answer's type is the library's)
+    #[allow(clippy::result_large_err)]
     let check = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                  resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
         let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
@@ -2790,6 +2818,7 @@ mod tests {
             outcome: "done".into(),
             error: None,
             images: vec![],
+            videos: vec![],
         }
     }
 

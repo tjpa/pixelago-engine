@@ -130,6 +130,12 @@ it matches the model's weights.
   follows the chat template released with its weights. Its linear-attention layers are Gated DeltaNet: Songlin Yang,
   Jan Kautz, Ali Hatamizadeh, "Gated Delta Networks: Improving Mamba2 with Delta Rule", 2024.
 
+## Video files
+
+- `src/video/nvenc.rs` calls the video encoder in NVIDIA's driver by the structures' layouts, identifiers and values in
+  NVIDIA's nvEncodeAPI.h (Video Codec SDK 13.0; its licence: `licences/nvEncodeAPI.txt`).
+- Sound is encoded by the `oxideav-aac` crate (Karpelès Lab, MIT).
+
 ## Compatibility with ComfyUI
 
 So that a graph, a LoRA or a quantised file made for ComfyUI (comfyanonymous and contributors, GPL-3.0) gives the same

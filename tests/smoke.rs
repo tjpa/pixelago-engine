@@ -194,7 +194,7 @@ fn every_family_makes_its_picture_resident_and_streamed() {
         }
         match std::fs::read(&path).ok().and_then(|b| png::read_rgb(&b).ok()) {
             None => failures.push(format!("{}: no expected picture ({})", c.name, path.display())),
-            Some((want, ww, wh)) if (ww, wh) != (sw, sh) => failures.push(format!(
+            Some((_, ww, wh)) if (ww, wh) != (sw, sh) => failures.push(format!(
                 "{}: {sw}x{sh} shrunk, the expected picture is {ww}x{wh}",
                 c.name
             )),

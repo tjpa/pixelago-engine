@@ -64,6 +64,22 @@ impl Runner for Fake {
                 },
                 "Fail" => return Err(Error::Cuda("out of memory".into())),
                 "Panic" => panic!("a bug"),
+                "Film" => {
+                    ev(Event::Video {
+                        node: n.id,
+                        path: "out/x.mp4".into(),
+                        about: pixelago_engine::exec::VideoFile {
+                            size: 1 << 33,
+                            w: 1344,
+                            h: 768,
+                            frames: 124,
+                            fps: 24.0,
+                            sound: true,
+                        },
+                        poster: Arc::new(vec![255, 216, 255]),
+                    });
+                    continue;
+                }
                 "Compare" => {
                     for input in ["image_a", "image_b"] {
                         ev(Event::Shown {
@@ -312,7 +328,7 @@ async fn protocol() {
 
     let hello = json(&mut a).await;
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["protocol"], 24);
+    assert_eq!(hello["protocol"], 25);
     let sample = hello["catalog"]
         .as_array()
         .unwrap()
@@ -533,6 +549,30 @@ async fn protocol() {
         }
     }
     assert_eq!(shown, ["image_a", "image_b"]);
+
+    // a video saved: what it holds, and its first frame right after (the file is got when it is wanted)
+    send(&mut a, json!({"type": "submit", "graph": graph(&["Film"])})).await;
+    loop {
+        let v = json(&mut a).await;
+        assert_ne!(v["type"], "done", "no video was told of");
+        if v["type"] == "video" {
+            assert_eq!((&v["bytes"], &v["size"]), (&json!(3), &json!(1u64 << 33)));
+            assert_eq!(
+                (&v["w"], &v["h"], &v["frames"]),
+                (&json!(1344), &json!(768), &json!(124))
+            );
+            assert_eq!((&v["fps"], &v["sound"]), (&json!(24.0), &json!(true)));
+            assert!(v["path"].as_str().unwrap().ends_with("x.mp4"));
+            assert!(matches!(a.next().await, Some(Ok(Message::Binary(b))) if b.len() == 3));
+            break;
+        }
+    }
+    assert_eq!(json(&mut a).await["type"], "done");
+    send(&mut a, json!({"type": "list_history"})).await;
+    let h = json(&mut a).await;
+    let last = &h["runs"][0];
+    assert!(last["videos"][0].as_str().unwrap().ends_with("x.mp4"), "{last}");
+    assert!(last.get("images").is_none(), "{last}");
 
     // a job, in order; the image's JSON comes right before its PNG
     send(&mut a, json!({"type": "submit", "graph": graph(&["Save"])})).await;

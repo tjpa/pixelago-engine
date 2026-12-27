@@ -30,7 +30,7 @@ You need:
   models are multiplied in bf16 there, which is slower. That path was tested on an RTX 5090, with `PIXELAGO_FP8_BF16=1`;
 - NVIDIA driver 580 or newer, and CUDA 13's cuBLAS and NVRTC libraries on the library path. The rest of the CUDA
   toolkit isn't needed;
-- Rust 1.93 or newer, and a C compiler;
+- Rust 1.95 or newer (rustup fetches the version in `rust-toolchain.toml` by itself), and a C compiler;
 - Models ([which files and where to get them](https://github.com/tjpa/pixelago/blob/main/docs/models.md)).
 
 ```sh

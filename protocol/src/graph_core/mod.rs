@@ -2084,3 +2084,179 @@ mod cause_tests {
         assert_eq!(problems("b.safetensors", "b.safetensors"), vec![]);
     }
 }
+
+/// A video family beside an image family, as MiniMax-H3's are: they share a text encoder, and a video is decoded with
+/// two VAEs, both loaded by the one generic loader.
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+    use crate::{GraphNode, InputSpec, InputUi, OutputSpec};
+
+    const ANY: [u32; 5] = [11, 12, 13, 14, 15];
+    const VIDEO: u32 = 46;
+
+    /// The catalog: a diffusion model, text encoder, VAE, conditioning and latent port for "any" family, the image
+    /// family I, the video family V, and V's sound (a VAE alone).
+    fn cat() -> Vec<NodeTypeSpec> {
+        let ty = |name: &str, inputs: &[(&str, u32, bool)], folder: &str, outputs: &[u32]| {
+            let (generic, family) = name.split_once('·').map_or((None, None), |(g, f)| (Some(g), Some(f)));
+            let input = |name: &str, kind: InputKind, folder: Option<String>| InputSpec {
+                name: name.into(),
+                kind,
+                ui: InputUi {
+                    folder,
+                    ..Default::default()
+                },
+            };
+            let mut ins: Vec<InputSpec> = inputs
+                .iter()
+                .map(|&(n, port, required)| input(n, InputKind::Wire { port, required }, None))
+                .collect();
+            if !folder.is_empty() {
+                ins.push(input("file", InputKind::Text, Some(folder.into())));
+            }
+            NodeTypeSpec {
+                name: name.into(),
+                inputs: ins,
+                outputs: outputs
+                    .iter()
+                    .map(|&port| OutputSpec {
+                        name: "out".into(),
+                        port,
+                    })
+                    .collect(),
+                output: outputs.is_empty(),
+                title: None,
+                category: None,
+                help: None,
+                kind: None,
+                volatile: false,
+                resolves: generic.map(Into::into),
+                family: family.map(Into::into),
+            }
+        };
+        let of = |n: &str, f: &str| {
+            if f.is_empty() {
+                n.to_string()
+            } else {
+                format!("{n}·{f}")
+            }
+        };
+        let mut v = vec![ty("SaveVideo", &[("video", VIDEO, true)], "", &[])];
+        for (f, [dm, te, vae, cond, lat]) in [("", ANY), ("I", [1, 2, 3, 4, 5]), ("V", [21, 2, 23, 24, 25])] {
+            v.push(ty(&of("LoadModel", f), &[], "diffusion_models", &[dm]));
+            v.push(ty(&of("LoadVAE", f), &[], "vae", &[vae]));
+            v.push(ty(
+                &of("Sample", f),
+                &[("model", dm, true), ("positive", cond, true), ("latent", lat, true)],
+                "",
+                &[lat],
+            ));
+            if f != "V" {
+                // (V's text encoder is I's)
+                v.push(ty(&of("LoadText", f), &[], "text_encoders", &[te]));
+                v.push(ty(&of("EncodeText", f), &[("text_encoder", te, true)], "", &[cond]));
+            }
+            if f != "I" {
+                let sound = if f.is_empty() { vae } else { 33 };
+                v.push(ty(&of("EmptyVideoLatent", f), &[], "", &[lat]));
+                v.push(ty(
+                    &of("EncodeVideo", f),
+                    &[("text_encoder", te, true), ("latent", lat, false), ("vae", vae, false)],
+                    "",
+                    &[cond],
+                ));
+                v.push(ty(
+                    &of("DecodeVideo", f),
+                    &[("vae", vae, true), ("latent", lat, true), ("audio_vae", sound, false)],
+                    "",
+                    &[VIDEO],
+                ));
+            }
+        }
+        v.push(ty("LoadVAE·Sound", &[], "vae", &[33]));
+        v
+    }
+
+    /// Text to video, each file named for its family (its name's first part), with an `audio_vae` file if given: the
+    /// types its nodes resolve to, and the problems.
+    fn run(vae: &str, audio_vae: Option<&str>) -> (Vec<String>, Vec<Problem>) {
+        let node = |id: u32, kind: &str, inputs: &[(&str, Input)]| GraphNode {
+            id,
+            kind: kind.into(),
+            inputs: inputs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        };
+        let file = |f: &str| [("file", Input::Text(format!("{f}.safetensors")))];
+        let from = |id: u32| Input::Wire([id, 0]);
+        let mut decode = vec![("vae", from(3)), ("latent", from(6))];
+        if audio_vae.is_some() {
+            decode.push(("audio_vae", from(9)));
+        }
+        let mut nodes = vec![
+            node(1, "LoadModel", &file("V")),
+            node(2, "LoadText", &file("I")),
+            node(3, "LoadVAE", &file(vae)),
+            node(4, "EmptyVideoLatent", &[]),
+            node(
+                5,
+                "EncodeVideo",
+                &[("text_encoder", from(2)), ("latent", from(4)), ("vae", from(3))],
+            ),
+            node(
+                6,
+                "Sample",
+                &[("model", from(1)), ("positive", from(5)), ("latent", from(4))],
+            ),
+            node(7, "DecodeVideo", &decode),
+            node(8, "SaveVideo", &[("video", from(7))]),
+        ];
+        if let Some(a) = audio_vae {
+            nodes.push(node(9, "LoadVAE", &file(a)));
+        }
+        let g = Graph::new(nodes);
+        let cat = cat();
+        let (r, mut ps) = resolve(&cat, &g, &|_, f| {
+            f.split_once('.').map(|(family, _)| Ok(family.to_string()))
+        });
+        assert_eq!(unresolve(&cat, &r), g);
+        let (req, read) = check_request(&cat, &r);
+        ps.extend(read);
+        ps.extend(error_problems(&cat, &r, &check(&req.unwrap())));
+        (r.nodes.into_iter().map(|n| n.kind).collect(), ps)
+    }
+
+    #[test]
+    fn a_video_workflow_resolves_along_its_wires() {
+        let want = [
+            "LoadModel·V",
+            // the image family's text encoder, which the video family's node takes
+            "LoadText·I",
+            "LoadVAE·V",
+            "EmptyVideoLatent·V",
+            "EncodeVideo·V",
+            "Sample·V",
+            "DecodeVideo·V",
+            "SaveVideo",
+        ];
+        let (kinds, ps) = run("V", None);
+        assert_eq!((kinds, ps), (want.map(String::from).to_vec(), vec![]));
+        let (kinds, ps) = run("V", Some("Sound"));
+        assert_eq!(kinds[..8], want);
+        assert_eq!((kinds[8].as_str(), ps), ("LoadVAE·Sound", vec![]));
+    }
+
+    #[test]
+    fn the_two_vaes_in_each_others_place_are_told() {
+        // the video's VAE where the sound's goes: said there, and only there
+        let (_, ps) = run("V", Some("V"));
+        assert_eq!(ps.len(), 1, "{ps:?}");
+        assert!(ps[0].node == Some(9) || ps[0].node == Some(7), "{ps:?}");
+        // the sound's where the video's goes
+        let (_, ps) = run("Sound", None);
+        assert!(!ps.is_empty());
+        assert!(
+            ps.iter().all(|p| [Some(3), Some(5), Some(7)].contains(&p.node)),
+            "{ps:?}"
+        );
+    }
+}

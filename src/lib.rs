@@ -35,6 +35,7 @@ pub mod tls;
 pub mod tokenizer;
 pub mod torch_rng;
 pub mod unchanged;
+pub mod video;
 pub mod weights;
 
 use std::sync::Arc;

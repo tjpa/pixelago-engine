@@ -59,6 +59,8 @@ pub const PORT_SEEDVR2_LATENT: u32 = 42;
 pub const PORT_IDEOGRAM_TEXT_ENCODER: u32 = 43;
 pub const PORT_IDEOGRAM_DIFFUSION: u32 = 44;
 pub const PORT_IDEOGRAM_CONDITIONING: u32 = 45;
+/// a decoded video, its frames and sound: every family's
+pub const PORT_VIDEO: u32 = 46;
 
 /// The generic loaders: (type, its file input's part, output name, unresolved port).
 pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 3] = [
@@ -1106,7 +1108,7 @@ fn text_nodes() -> Vec<Kind> {
     ]
 }
 
-/// The nodes of one family only (MOSS-Image's control and LoRA), and the image nodes every family shares.
+/// The nodes of one family only (MOSS-Image's control and LoRA), and the image and video nodes every family shares.
 fn own() -> Vec<Kind> {
     vec![
         Kind {
@@ -1165,6 +1167,39 @@ fn own() -> Vec<Kind> {
         Kind {
             name: "CompareImages",
             inputs: vec![("image_a", wire(PORT_IMAGE)), ("image_b", wire(PORT_IMAGE))],
+            outputs: vec![],
+            output: true,
+            volatile: false,
+        },
+        Kind {
+            name: "GetVideoFrame",
+            // (from the end when negative: -1 is the last)
+            inputs: vec![
+                ("video", wire(PORT_VIDEO)),
+                (
+                    "frame",
+                    Spec::Num {
+                        lo: -100_000,
+                        hi: 100_000,
+                    },
+                ),
+            ],
+            outputs: vec![("image", PORT_IMAGE)],
+            output: false,
+            volatile: false,
+        },
+        Kind {
+            name: "SaveVideo",
+            inputs: vec![
+                ("video", wire(PORT_VIDEO)),
+                ("filename_prefix", Spec::Text),
+                (
+                    "quality",
+                    Spec::Enum {
+                        n: crate::video::QUALITIES.len() as u32,
+                    },
+                ),
+            ],
             outputs: vec![],
             output: true,
             volatile: false,
@@ -1336,6 +1371,16 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Image",
             "Shows two images on top of each other, A left of a line and B right of it: move the pointer over them to move the line. Nothing is saved.",
         ),
+        "GetVideoFrame" => (
+            "Get video frame",
+            "Video",
+            "One frame of a video as an image: the first is 0, and negative numbers count from the end, so -1 is the last. Wire the last frame into another video as its first to carry on from this one.",
+        ),
+        "SaveVideo" => (
+            "Save video",
+            "Video",
+            "Writes an MP4 (H.264, with AAC sound if the video has any) to the output folder, with the workflow that made it inside. It is encoded on the graphics card.",
+        ),
         _ => return ("", "", ""),
     };
     let help = match name {
@@ -1420,6 +1465,9 @@ const PALETTE_ORDER: &[&str] = &[
     "PreserveUnchanged",
     "SaveImage",
     "CompareImages",
+    // Video
+    "GetVideoFrame",
+    "SaveVideo",
     // Upscale
     "UpscaleImage",
     "UpscaleImageBy",
@@ -1450,11 +1498,11 @@ pub fn type_kind(name: &str) -> &'static str {
         "EmptyLatent" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" => "sampling",
-        "UpscaleImage" | "UpscaleImageBy" => "image",
+        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" => "image",
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
         "SeedVR2Preprocess" | "SeedVR2PostProcess" | "PreserveUnchanged" => "image",
-        "SaveImage" | "CompareImages" | "ShowText" => "output",
+        "SaveImage" | "CompareImages" | "ShowText" | "SaveVideo" => "output",
         "GenerateText" | "ReplaceText" | "JsonField" | "IdeogramMagicPrompt" => "text",
         _ => "",
     }
@@ -1808,9 +1856,17 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 "{own}karras and exponential spend most steps at the model's smallest sigmas, which leaves these models' images unfinished."
             ));
         }
-        ("SaveImage", "filename_prefix") => {
+        ("SaveImage" | "SaveVideo", "filename_prefix") => {
             u.label = Some("filename prefix".into());
             u.default = text("pixelago");
+        }
+        ("GetVideoFrame", "frame") => {
+            u.default = num(0);
+            u.help = Some("0 is the first frame. Negative numbers count from the end: -1 is the last.".into());
+        }
+        ("SaveVideo", "quality") => {
+            u.choices = crate::video::QUALITIES.iter().map(|q| q.0.into()).collect();
+            u.help = Some("How closely the file keeps the frames. very high is for editing the video further; small file is for sending it.".into());
         }
         ("SaveImage", "format") => {
             u.choices = vec!["png".into(), "webp".into(), "tiff".into(), "qoi".into()];

@@ -1,7 +1,7 @@
 //! The messages between Pixelago's engine and its frontends, as serde types: both sides compile against this one
 //! definition. JSON text frames over a WebSocket; an image's PNG follows its `Image` message as one binary frame.
 //!
-//! Protocol 24 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
+//! Protocol 25 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
 //! if it was waiting, `Stopping` then `Interrupted` if it runs), `ListFiles` in a folder (`Files`), `Upload` an image
 //! (its bytes follow as one binary frame; answered `Uploaded` with the name LoadImage takes), `GetImage` from the
 //! output or input folder (`ImageData`, then the PNG), `SaveGraph` and `LoadGraph` in the graphs folder (`Saved`,
@@ -56,7 +56,8 @@
 //! log's error lines marked (`log_line`, `is_error_line`), in `Log` and in the engine's log file alike; 22 a new
 //! access token (`NewToken`, answered `Token`), from the engine's own machine only; 23 images shown and not saved: an
 //! `Image` with `input`, the input of the node it came in by (Compare images' two), and no path; 24 an
-//! image's own size, `full` in `ImageData`.
+//! image's own size, `full` in `ImageData`; 25 videos: `Video` when a node saves one (then its first frame, a JPEG, as a
+//! binary frame; the file itself is got with `GetFile`), and `videos` in a run's summary.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -66,7 +67,7 @@ pub mod models;
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this crate describes.
-pub const PROTOCOL: u32 = 24;
+pub const PROTOCOL: u32 = 25;
 
 /// What each protocol added, by name: a frontend asks `supports(protocol, Feature::...)` (with the protocol the
 /// engine's `Hello` announced) instead of comparing numbers, so the number each feature needs is written once, here.
@@ -121,11 +122,13 @@ pub enum Feature {
     ShownImages,
     /// 24: the own size of an image sent small (`ImageData`'s `full`).
     ImageSizes,
+    /// 25: videos saved (`Video`, and `RunSummary::videos`).
+    Videos,
 }
 
 impl Feature {
     /// Every feature, oldest first.
-    pub const ALL: [Feature; 24] = [
+    pub const ALL: [Feature; 25] = [
         Feature::CatalogHints,
         Feature::ImagesByName,
         Feature::GraphFormat1,
@@ -150,6 +153,7 @@ impl Feature {
         Feature::NewToken,
         Feature::ShownImages,
         Feature::ImageSizes,
+        Feature::Videos,
     ];
 
     /// The protocol that added it.
@@ -179,6 +183,7 @@ impl Feature {
             Feature::NewToken => 22,
             Feature::ShownImages => 23,
             Feature::ImageSizes => 24,
+            Feature::Videos => 25,
         }
     }
 
@@ -209,6 +214,7 @@ impl Feature {
             Feature::NewToken => "replacing the access token",
             Feature::ShownImages => "comparing images",
             Feature::ImageSizes => "image sizes",
+            Feature::Videos => "videos",
         }
     }
 }
@@ -532,6 +538,9 @@ pub struct RunSummary {
     /// the images it saved, as names in the output folder
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// (protocol 25) the videos it saved, as names in the output folder
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub videos: Vec<String>,
 }
 
 // ---- chat (protocol 14) ----
@@ -982,6 +991,23 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
     },
+    /// (protocol 25) A video was saved. Its first frame follows as the next (binary) frame, a JPEG `bytes` long, to
+    /// show in the video's place; the file, `size` bytes of MP4, is got with `GetFile` when it is played or kept.
+    Video {
+        job: u64,
+        node: u32,
+        path: String,
+        bytes: u64,
+        size: u64,
+        w: u32,
+        h: u32,
+        frames: u32,
+        /// frames a second
+        fps: f64,
+        /// whether it has sound
+        #[serde(default, skip_serializing_if = "is_false")]
+        sound: bool,
+    },
     Stopping {
         job: u64,
     },
@@ -1269,6 +1295,7 @@ impl ServerMsg {
             | Text { job, .. }
             | Notice { job, .. }
             | Image { job, .. }
+            | Video { job, .. }
             | Stopping { job }
             | Cancelled { job }
             | Done { job, .. }

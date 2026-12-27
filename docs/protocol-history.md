@@ -293,3 +293,9 @@ image.
 
 `image_data` says the image's own width and height as `full`, however small it was asked for, so a frontend can say how
 large a file is beside its thumbnail.
+
+## Protocol 25: videos
+
+`video` tells of a video a node saved: its path, size on disk, sides, frames, frame rate and whether it has sound. What
+follows it is a JPEG of the first frame, not the file, which can be hundreds of megabytes and is wanted only when
+someone plays or keeps it: `get_file` gets it in pieces. A run's summary lists its `videos` beside its `images`.

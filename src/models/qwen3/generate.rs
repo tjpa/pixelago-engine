@@ -69,7 +69,7 @@ impl Lora {
             .find_map(|k| k.find("model.layers.0.").map(|i| k[..i].to_string()))
             .ok_or_else(|| Error::Checkpoint("LoRA: no model.layers.0. keys (not a Qwen3 language model's)".into()))?;
         let mut layers = Vec::with_capacity(te.layers.len());
-        for l in 0..te.layers.len() {
+        for (l, layer) in te.layers.iter().enumerate() {
             let mut mods = Vec::with_capacity(7);
             for (i, p) in PROJ.iter().enumerate() {
                 let at = format!("{pre}model.layers.{l}.{p}");
@@ -87,7 +87,7 @@ impl Lora {
                 let (a, b) = (load("lora_A")?, load("lora_B")?);
                 let [rank, k] = a.dims();
                 let [n, rb] = b.dims();
-                let [wn, wk] = te.layers[l].lin[i].dims();
+                let [wn, wk] = layer.lin[i].dims();
                 ensure!(
                     rb == rank && n == wn && k == wk && rank > 0,
                     "LoRA {at}: A {rank} x {k} and B {n} x {rb} for a {wn} x {wk} weight"

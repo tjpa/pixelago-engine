@@ -8,6 +8,10 @@ description = "Pixelago's image generation engine: Rust host and graph core, CUD
 [workspace]
 members = ["protocol"]
 
+[lints.clippy]
+# (chunks_exact reads as well, and its length is where the eye looks for it)
+chunks_exact_to_as_chunks = "allow"
+
 [dependencies]
 pixelago-protocol = { path = "protocol" }
 cudarc = { version = "0.19.10", default-features = false, features = ["cuda-13030", "driver", "nvrtc", "cublas", "cublaslt", "std", "dynamic-loading"] }
@@ -29,3 +33,6 @@ sha2 = "0.11.1"
 ureq = "3.5.2"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 getrandom = "0.4"
+# (Save video's sound: pure Rust AAC, measured against another encoder at 0.2.0: docs/video.md)
+oxideav-aac = "=0.2.0"
+oxideav-core = "0.1.44"

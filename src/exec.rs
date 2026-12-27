@@ -51,6 +51,7 @@ pub enum Value {
         w: u32,
         h: u32,
     },
+    Video(crate::video::Video),
     MossTextEncoder(Arc<moss::te::TextEncoder>),
     MossDiffusion(Arc<moss::dit::Dit>),
     Flux2Vae(Arc<Flux2Vae>),
@@ -131,6 +132,7 @@ impl Value {
             | Value::Latent(_)
             | Value::Mask(_)
             | Value::Image { .. }
+            | Value::Video(_)
             | Value::MossConditioning(_)
             | Value::KleinConditioning(_)
             | Value::ZImageConditioning(_)
@@ -285,10 +287,30 @@ pub enum Event {
         input: &'static str,
         png: Arc<Vec<u8>>,
     },
+    /// A video saved: its file, what it holds, and a picture (JPEG) to show in its place.
+    Video {
+        node: u32,
+        path: PathBuf,
+        about: VideoFile,
+        poster: Arc<Vec<u8>>,
+    },
     NodeDone {
         node: u32,
         ms: u64,
     },
+}
+
+/// What a saved video holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoFile {
+    /// the file's, in bytes
+    pub size: u64,
+    pub w: u32,
+    pub h: u32,
+    pub frames: u32,
+    /// frames a second
+    pub fps: f64,
+    pub sound: bool,
 }
 
 #[derive(Clone)]
@@ -474,6 +496,8 @@ enum Op {
     DecodeMinimax,
     SaveImage,
     CompareImages,
+    GetVideoFrame,
+    SaveVideo,
     EncodeTextMoss,
     EmptyLatentMoss,
     SampleMoss,
@@ -583,6 +607,8 @@ const OPS: &[(&str, Op)] = &[
     ("Decode·MiniMax-H3", Op::DecodeMinimax),
     ("SaveImage", Op::SaveImage),
     ("CompareImages", Op::CompareImages),
+    ("GetVideoFrame", Op::GetVideoFrame),
+    ("SaveVideo", Op::SaveVideo),
     ("EncodeText·MOSS-Image", Op::EncodeTextMoss),
     ("EmptyLatent·MOSS-Image", Op::EmptyLatentMoss),
     ("Sample·MOSS-Image", Op::SampleMoss),

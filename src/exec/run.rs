@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     Config, Event, Graph, IdeogramCond, KleinCond, LanguageModel, Latent, MossCond, Op, SLOW_TOKEN_S, TYPICAL_TOKENS,
-    Value, bad, inpaint_for, preview, same_latents, sampler_and_schedule, start_latent,
+    Value, VideoFile, bad, inpaint_for, preview, same_latents, sampler_and_schedule, start_latent,
 };
 use crate::Engine;
 use crate::Residency;
@@ -442,6 +442,8 @@ impl Node<'_> {
             Op::DecodeMinimax => self.decode_minimax(),
             Op::SaveImage => self.save_image(saved),
             Op::CompareImages => self.compare_images(),
+            Op::GetVideoFrame => self.get_video_frame(),
+            Op::SaveVideo => self.save_video(saved),
             Op::EncodeTextMoss => self.encode_text_moss(),
             Op::EmptyLatentMoss => self.empty_latent_moss(),
             Op::SampleMoss => self.sample_moss(),
@@ -2551,23 +2553,8 @@ impl Node<'_> {
             3 => "qoi",
             _ => "png",
         };
-        // the next number with no file yet (the count starts again when the engine does: never overwrite)
-        // (the prefix comes from the graph: it may name a folder inside the output folder, and nothing outside it)
-        let path = loop {
-            *saved += 1;
-            let p = self.cfg.out_dir.file(&format!("{prefix}_{:05}.{ext}", *saved)).map_err(|_| {
-                bad(format!(
-                    "SaveImage: the filename prefix {prefix:?} must stay inside the output folder (no leading /, no .., no \\)"
-                ))
-            })?;
-            if !p.exists() {
-                break p;
-            }
-        };
-        // the graph that made it (with the frontend's layout, its loaders generic as it was written), so the image can
-        // reopen it
-        let graph =
-            serde_json::to_string(&pixelago_protocol::graph_core::unresolve(self.specs, self.g)).unwrap_or_default();
+        let path = self.next_file("SaveImage", &prefix, ext, saved)?;
+        let graph = self.graph_text();
         // (with its alpha, RGBA, when the picture has one)
         let rgba = |a: &[u8]| with_alpha(rgb, a);
         let file = match (format, alpha) {
@@ -2585,6 +2572,81 @@ impl Node<'_> {
             node: self.id,
             path: path.clone(),
             png: Arc::new(std::fs::read(&path)?),
+        });
+        Ok(vec![])
+    }
+
+    /// The next numbered file of `prefix` in the output folder that is not there yet (the count starts again when the
+    /// engine does: nothing is overwritten). The prefix comes from the graph: it may name a folder inside the output
+    /// folder, and nothing outside it.
+    fn next_file(&self, node: &str, prefix: &str, ext: &str, saved: &mut u32) -> Result<std::path::PathBuf> {
+        loop {
+            *saved += 1;
+            let p = self.cfg.out_dir.file(&format!("{prefix}_{:05}.{ext}", *saved)).map_err(|_| {
+                bad(format!(
+                    "{node}: the filename prefix {prefix:?} must stay inside the output folder (no leading /, no .., no \\)"
+                ))
+            })?;
+            if !p.exists() {
+                return Ok(p);
+            }
+        }
+    }
+
+    /// The graph running (with the frontend's layout, its loaders generic as it was written), for a saved file to
+    /// reopen it from.
+    fn graph_text(&self) -> String {
+        serde_json::to_string(&pixelago_protocol::graph_core::unresolve(self.specs, self.g)).unwrap_or_default()
+    }
+
+    // ---- video ----
+
+    fn get_video_frame(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Video(v)) = self.a.wire("video")? else {
+            return Err(bad("Get video frame: no video".into()));
+        };
+        let (k, n) = (self.a.num("frame")?, v.frames.len());
+        let at = if k < 0 { k + n as i64 } else { k };
+        if !(0..n as i64).contains(&at) {
+            return Err(bad(format!(
+                "Get video frame: there is no frame {k}: the video has {n} (0 to {}, or -1 to -{n} from the end)",
+                n as i64 - 1
+            )));
+        }
+        let (w, h) = v.frames.size();
+        Ok(vec![image(v.frames.get(at as usize)?.into_owned(), w, h)])
+    }
+
+    fn save_video(&mut self, saved: &mut u32) -> Result<Vec<Value>> {
+        let Some(Value::Video(v)) = self.a.wire("video")? else {
+            return Err(bad("SaveVideo: no video".into()));
+        };
+        let prefix = self.a.text("filename_prefix")?;
+        let quality = crate::video::QUALITIES
+            .get(self.a.choice("quality")? as usize)
+            .ok_or_else(|| bad("SaveVideo: no such quality".into()))?
+            .1;
+        let path = self.next_file("SaveVideo", &prefix, "mp4", saved)?;
+        let graph = self.graph_text();
+        let frames = v.frames.len();
+        let (id, ev, stop) = (self.id, &mut *self.ev, self.stop);
+        let size = crate::video::save(self.e, v, quality, &graph, &path, &mut |k| {
+            step(ev, id, stop, k, frames, None)
+        })?;
+        let (w, h) = v.frames.size();
+        (self.ev)(Event::Video {
+            node: self.id,
+            path,
+            about: VideoFile {
+                size,
+                // (as saved: H.264's colours take even sides)
+                w: w & !1,
+                h: h & !1,
+                frames: frames as u32,
+                fps: v.fps(),
+                sound: v.audio.is_some(),
+            },
+            poster: Arc::new(crate::video::poster(&v.frames, 0)?),
         });
         Ok(vec![])
     }
@@ -2606,6 +2668,132 @@ fn ideogram_ref_size(w: usize, h: usize) -> (usize, usize) {
         ((w as f64 * s) as usize / 32 * 32).max(32),
         ((h as f64 * s) as usize / 32 * 32).max(32),
     )
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+    use crate::folder::Folder;
+    use crate::video::{Audio, Frames, Video};
+    use pixelago_protocol::{GraphNode, Input};
+
+    /// Get video frame and Save video, run as the executor runs them, on a video of 8 frames of one colour each.
+    #[test]
+    fn the_video_nodes_run() {
+        let Some(e) = crate::testing::engine() else { return };
+        let (w, h) = (256, 192);
+        let mut frames = Frames::new(w, h);
+        for k in 0..8u8 {
+            frames.push(&vec![k * 30; (w * h * 3) as usize]).unwrap();
+        }
+        let video = Value::Video(Video {
+            frames: Arc::new(frames),
+            fps: (24, 1),
+            audio: Some(Arc::new(Audio {
+                rate: 32000,
+                channels: vec![vec![0.0; 10667]; 2],
+            })),
+        });
+        let dir = std::env::temp_dir().join(format!("pixelago-video-nodes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            models_dir: Folder::new(&dir),
+            out_dir: Folder::new(&dir),
+            budget_mb: 0,
+            stream_mb: 0,
+            input_dir: Folder::new(&dir),
+        };
+        let kinds = crate::nodes::catalog();
+        let specs = crate::server::catalog(&kinds);
+        let tok = Source::Qwen3.load().unwrap();
+        let texts = vec!["clips/a".to_string(), "../a".to_string()];
+        let mut g = Graph::new(vec![GraphNode {
+            id: 5,
+            kind: "SaveVideo".into(),
+            inputs: [("filename_prefix".to_string(), Input::Text("clips/a".into()))].into(),
+        }]);
+        g.extra.insert("layout".into(), serde_json::json!({"5": [1, 2]}));
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        let run = |name: &str, op: Op, args: &[Arg]| {
+            let mut events = Vec::new();
+            let wired: Vec<Option<Value>> = std::iter::once(Some(video.clone()))
+                .chain(args[1..].iter().map(|_| None))
+                .collect();
+            let r = Node {
+                id: 5,
+                e: &e,
+                cfg: &cfg,
+                tok: &tok,
+                specs: &specs,
+                g: &g,
+                a: Ins {
+                    id: 5,
+                    kind: kinds.iter().find(|k| k.name == name).unwrap(),
+                    args,
+                    wired: &wired,
+                    texts: &texts,
+                },
+                ev: &mut |e| events.push(e),
+                stop: &AtomicBool::new(false),
+            }
+            .run(op, &mut 0);
+            (r, events)
+        };
+        let video_wire = || Arg::Wire { node: 1, slot: 0 };
+
+        // (a number is sent as its distance from the range's low end)
+        let frame = |k: i64| {
+            run(
+                "GetVideoFrame",
+                Op::GetVideoFrame,
+                &[video_wire(), Arg::Num((k + 100_000) as u32)],
+            )
+            .0
+        };
+        for (k, want) in [(0, 0), (3, 90), (7, 210), (-1, 210), (-8, 0)] {
+            match &frame(k).unwrap()[..] {
+                [
+                    Value::Image {
+                        rgb, w: 256, h: 192, ..
+                    },
+                ] => assert!(rgb.iter().all(|v| *v == want), "frame {k}"),
+                _ => panic!("frame {k}: not an image"),
+            }
+        }
+        for k in [8, -9] {
+            assert!(frame(k).is_err_and(|e| e.to_string().contains("the video has 8")));
+        }
+
+        let save = |prefix: u32| [video_wire(), Arg::Text(prefix), Arg::Enum(0)];
+        for n in 1..=2 {
+            let (r, events) = run("SaveVideo", Op::SaveVideo, &save(0));
+            assert!(r.unwrap().is_empty());
+            let Some(Event::Video {
+                node: 5,
+                path,
+                about,
+                poster,
+            }) = events.last()
+            else {
+                panic!("{events:?}")
+            };
+            // (the second does not take the first's name)
+            assert!(path.ends_with(format!("clips/a_{n:05}.mp4")), "{}", path.display());
+            assert_eq!(about.size, std::fs::metadata(path).unwrap().len());
+            assert_eq!((about.w, about.h, about.frames), (w, h, 8));
+            assert_eq!((about.fps, about.sound), (24.0, true));
+            assert_eq!(poster[..2], [0xff, 0xd8]);
+            let text = crate::video::read_text(&mut std::fs::File::open(path).unwrap()).unwrap();
+            assert_eq!(serde_json::from_str::<Graph>(&text).unwrap(), g);
+        }
+        let (r, _) = run("SaveVideo", Op::SaveVideo, &save(1));
+        assert!(r.is_err_and(|e| e.to_string().contains("must stay inside")));
+        for f in ["clips/a_00001.mp4", "clips/a_00002.mp4"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        std::fs::remove_dir(dir.join("clips")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
