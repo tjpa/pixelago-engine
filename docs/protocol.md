@@ -276,8 +276,11 @@ reaches outside a root.
 
 - An entry is `{path, dir?, size, modified, family?}`. `free` is the bytes left on the disk.
 - `moved` and `deleted` also go to every connection watching the root, so each can follow its open files.
-- With `rewrite`, saved graphs that name a moved model are changed to its new name; `rewritten` lists them.
+- With `rewrite`, saved graphs that name a moved model (in an input that takes a model file) are changed to its new name;
+  `rewritten` lists them.
 - A file that a waiting or running job needs is not moved or deleted.
+- If one of several files cannot be moved or deleted, none is, and the answer is `error`. Should the disk fail part way
+  and some have gone for good, the watchers (the asker too) are sent `moved` or `deleted` for those, before the `error`.
 - A trash item is `{id, root, path, dir?, size, trashed}`. With `trash` false in the settings, files are deleted at
   once. `keep_days` 0 keeps them until the trash is emptied.
 

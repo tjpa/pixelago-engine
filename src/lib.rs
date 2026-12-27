@@ -17,6 +17,7 @@ pub mod formats;
 pub mod graph;
 mod launch;
 pub mod mask;
+mod model_names;
 pub mod models;
 pub mod nodes;
 pub mod ops;

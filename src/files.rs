@@ -343,9 +343,94 @@ pub fn list(root: Root, dir: &Folder) -> Vec<FileEntry> {
     out
 }
 
-/// Moves `paths` into the folder `to` of the root, each keeping its name. Answers each `[from, to]` moved; stops at
-/// the first that cannot move (those before it stay moved).
-pub fn move_files(root: Root, dir: &Folder, paths: &[String], to: &str) -> Result<Vec<[String; 2]>, String> {
+/// A change of several files that did not go through. What could not go is found before anything changes, and what a
+/// failure at the disk leaves half done is undone, so mostly nothing has changed; `done` is what did and could not be
+/// undone (a file deleted at once), for the caller to follow up.
+#[derive(Debug)]
+pub struct Halted<T> {
+    pub why: String,
+    pub done: Vec<T>,
+    /// a folder being deleted at once when it failed: some of what it held may be gone
+    pub partly: Option<String>,
+}
+
+impl<T> From<String> for Halted<T> {
+    fn from(why: String) -> Self {
+        Halted {
+            why,
+            done: Vec::new(),
+            partly: None,
+        }
+    }
+}
+
+/// `why`, and which files had gone (`verb`: "moved") by then and stay so.
+fn why_halted<'a>(why: String, verb: &str, gone: impl ExactSizeIterator<Item = &'a str>) -> String {
+    const NAMED: usize = 5;
+    let n = gone.len();
+    if n == 0 {
+        return why;
+    }
+    let names: Vec<String> = gone.take(NAMED).map(|p| format!("{p:?}")).collect();
+    let more = match n.saturating_sub(NAMED) {
+        0 => String::new(),
+        k => format!(" and {k} more"),
+    };
+    format!("{why} (already {verb}: {}{more})", names.join(", "))
+}
+
+/// Refuses `path` when it is one of `before` or inside one: gone with it by the time its turn comes.
+fn not_twice<'a>(path: &str, mut before: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    match before.find(|b| within(path, b)) {
+        Some(b) if b == path => Err(format!("{path:?} is named twice")),
+        Some(b) => Err(format!("{path:?} is in {b:?}, which goes too")),
+        None => Ok(()),
+    }
+}
+
+/// Moves `paths` into the folder `to` of the root, each keeping its name: all of them, or (if one cannot move) none.
+/// Answers each `[from, to]` moved.
+pub fn move_files(
+    root: Root,
+    dir: &Folder,
+    paths: &[String],
+    to: &str,
+) -> Result<Vec<[String; 2]>, Halted<[String; 2]>> {
+    let plan = plan_moves(root, dir, paths, to)?;
+    for (k, m) in plan.iter().enumerate() {
+        // (looked at again: a rename would take the place of a file that came since)
+        let r = if exists(&m.dest) {
+            Err(format!("{:?} is there already", m.names[1]))
+        } else {
+            std::fs::rename(&m.src, &m.dest).map_err(|e| format!("moving {:?}: {e}", m.names[0]))
+        };
+        let Err(why) = r else { continue };
+        // those before it go back, the last first
+        let mut done: Vec<[String; 2]> = plan[..k]
+            .iter()
+            .rev()
+            .filter(|m| exists(&m.src) || std::fs::rename(&m.dest, &m.src).is_err())
+            .map(|m| m.names.clone())
+            .collect();
+        done.reverse();
+        return Err(Halted {
+            why: why_halted(why, "moved", done.iter().map(|[from, _]| from.as_str())),
+            done,
+            partly: None,
+        });
+    }
+    Ok(plan.into_iter().map(|m| m.names).collect())
+}
+
+/// A move that may go: `[from, to]` in the client's terms, and the real paths.
+struct Move {
+    names: [String; 2],
+    src: PathBuf,
+    dest: PathBuf,
+}
+
+/// The moves of `paths` into `to`, each checked (one there already is left out).
+fn plan_moves(root: Root, dir: &Folder, paths: &[String], to: &str) -> Result<Vec<Move>, String> {
     let target = if to.is_empty() {
         dir.path().to_path_buf()
     } else {
@@ -355,7 +440,7 @@ pub fn move_files(root: Root, dir: &Folder, paths: &[String], to: &str) -> Resul
         return Err(format!("{to:?} is not a folder"));
     }
     root.holds(to)?;
-    let mut moved = Vec::new();
+    let mut plan: Vec<Move> = Vec::new();
     for from in paths {
         root.fixed(from)?;
         let src = resolve(dir, from)?;
@@ -367,18 +452,25 @@ pub fn move_files(root: Root, dir: &Folder, paths: &[String], to: &str) -> Resul
         if dest_rel == *from {
             continue;
         }
-        if to == from.as_str() || to.starts_with(&format!("{from}/")) {
+        if within(to, from) {
             return Err(format!("{from:?} cannot go inside itself"));
         }
+        not_twice(from, plan.iter().map(|m| m.names[0].as_str()))?;
         root.name_ok(name, src.is_dir())?;
         let dest = resolve(dir, &dest_rel)?;
         if exists(&dest) {
             return Err(format!("{dest_rel:?} is there already"));
         }
-        std::fs::rename(&src, &dest).map_err(|e| format!("moving {from:?}: {e}"))?;
-        moved.push([from.clone(), dest_rel]);
+        if let Some(m) = plan.iter().find(|m| m.names[1] == dest_rel) {
+            return Err(format!("{:?} and {from:?} have the same name", m.names[0]));
+        }
+        plan.push(Move {
+            names: [from.clone(), dest_rel],
+            src,
+            dest,
+        });
     }
-    Ok(moved)
+    Ok(plan)
 }
 
 /// Renames a file or folder in place.
@@ -803,68 +895,99 @@ fn new_id(taken: &[Kept]) -> String {
         .unwrap()
 }
 
-/// Deletes `paths`: into the trash (answering each item's id) or, without one, at once (answering none).
-pub fn delete(root: Root, dir: &Folder, paths: &[String], trash: bool) -> Result<Vec<String>, String> {
+/// Deletes `paths`: into the trash (answering each item's id) or, without one, at once (answering none). If one cannot
+/// go, none does, but for a failure at the disk while deleting at once: what went before it is gone (`Halted::done`,
+/// each path with its trash item's id).
+pub fn delete(
+    root: Root,
+    dir: &Folder,
+    paths: &[String],
+    trash: bool,
+) -> Result<Vec<String>, Halted<(String, Option<String>)>> {
+    let mut plan: Vec<(&str, PathBuf)> = Vec::new();
     for p in paths {
         root.fixed(p)?;
+        let at = resolve(dir, p)?;
+        if !exists(&at) {
+            return Err(format!("{p:?} is not there").into());
+        }
+        not_twice(p, plan.iter().map(|(b, _)| *b))?;
         // (a folder holding what this root does not list is another's: the browser does not show what would go)
-        let n = resolve(dir, p).map(|at| unlisted(root, &at)).unwrap_or(0);
+        let n = unlisted(root, &at);
         if n > 0 {
             return Err(format!(
                 "{p:?} holds {n} file(s) this folder does not list, which deleting it would take too: delete it outside Pixelago"
-            ));
+            )
+            .into());
         }
+        plan.push((p, at));
     }
-    let mut index = read_index(dir);
-    let mut ids = Vec::new();
-    let mut result = Ok(());
-    for path in paths {
-        let src = match resolve(dir, path) {
-            Ok(p) if exists(&p) => p,
-            Ok(_) => {
-                result = Err(format!("{path:?} is not there"));
-                break;
-            }
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        };
-        let is_dir = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir());
-        if !trash {
-            let r = if is_dir {
-                std::fs::remove_dir_all(&src)
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !trash {
+        for (k, (path, at)) in plan.iter().enumerate() {
+            let dir = is_dir(at);
+            let r = if dir {
+                std::fs::remove_dir_all(at)
             } else {
-                std::fs::remove_file(&src)
+                std::fs::remove_file(at)
             };
             if let Err(e) = r {
-                result = Err(format!("deleting {path:?}: {e}"));
-                break;
+                let gone = plan[..k].iter().map(|(p, _)| *p);
+                return Err(Halted {
+                    why: why_halted(format!("deleting {path:?}: {e}"), "deleted", gone.clone()),
+                    done: gone.map(|p| (p.to_string(), None)).collect(),
+                    partly: dir.then(|| path.to_string()),
+                });
             }
-            continue;
         }
+        return Ok(vec![]);
+    }
+    let mut index = read_index(dir);
+    let before = index.len();
+    let mut result = Ok(());
+    for (path, src) in &plan {
         let id = new_id(&index);
         let into = trash_dir(dir).join(&id);
-        let size = size_of(&src);
-        let r = std::fs::create_dir_all(&into).and_then(|_| std::fs::rename(&src, into.join(base_of(path))));
+        let item = Kept {
+            id,
+            path: path.to_string(),
+            dir: is_dir(src),
+            size: size_of(src),
+            trashed: now(),
+        };
+        let r = std::fs::create_dir_all(&into).and_then(|_| std::fs::rename(src, into.join(base_of(path))));
         if let Err(e) = r {
             let _ = std::fs::remove_dir(&into);
             result = Err(format!("moving {path:?} to the trash: {e}"));
             break;
         }
-        index.push(Kept {
-            id: id.clone(),
-            path: path.clone(),
-            dir: is_dir,
-            size,
-            trashed: now(),
-        });
-        ids.push(id);
+        index.push(item);
     }
-    if !ids.is_empty() {
-        write_index(dir, &index)?;
+    let Err(why) = result.and_then(|_| write_index(dir, &index)) else {
+        return Ok(index.drain(before..).map(|k| k.id).collect());
+    };
+    // those before it come back, the last first
+    let mut done = Vec::new();
+    for k in (before..index.len()).rev() {
+        let into = trash_dir(dir).join(&index[k].id);
+        let (path, src) = &plan[k - before];
+        if !exists(src) && std::fs::rename(into.join(base_of(path)), src).is_ok() {
+            let _ = std::fs::remove_dir(&into);
+            index.remove(k);
+        } else {
+            done.insert(0, (path.to_string(), Some(index[k].id.clone())));
+        }
     }
-    result.map(|_| ids)
+    if done.is_empty() {
+        let _ = std::fs::remove_dir(trash_dir(dir));
+    } else {
+        let _ = write_index(dir, &index);
+    }
+    Err(Halted {
+        why: why_halted(why, "moved to the trash", done.iter().map(|(p, _)| p.as_str())),
+        done,
+        partly: None,
+    })
 }
 
 /// The items in a root's trash, newest first.
@@ -1001,72 +1124,48 @@ fn graph_files(graphs: &Folder) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The saved workflows that name each model file (any text in them ending in .safetensors), by the model's path.
+/// The saved workflows that name each model file (`model_names`), by the model's path.
 pub fn model_uses(graphs: &Folder) -> std::collections::BTreeMap<String, Vec<String>> {
+    let catalog = crate::nodes::catalog();
     let mut uses: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for (name, file) in graph_files(graphs) {
-        let Some(v) = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        else {
+        let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
-        let mut texts = Vec::new();
-        texts_of(&v, &mut texts);
-        texts.retain(|t| t.to_lowercase().ends_with(".safetensors"));
-        texts.sort();
-        texts.dedup();
-        for t in texts {
-            uses.entry(t).or_default().push(name.clone());
+        for m in crate::model_names::named(&text, &catalog) {
+            uses.entry(m).or_default().push(name.clone());
         }
     }
     uses
 }
 
 /// A text with each move applied: a model moved, or one in a folder moved (`[from, to]`, paths in the models folder).
-fn moved_text(t: &str, moves: &[[String; 2]]) -> Option<String> {
+pub(crate) fn moved_text(t: &str, moves: &[[String; 2]]) -> Option<String> {
     moves
         .iter()
         .find(|[from, _]| within(t, from))
         .map(|[from, to]| format!("{to}{}", &t[from.len()..]))
 }
 
-fn rewrite_texts(v: &mut serde_json::Value, moves: &[[String; 2]]) -> bool {
-    match v {
-        serde_json::Value::String(s) => match moved_text(s, moves) {
-            Some(n) => {
-                *s = n;
-                true
-            }
-            None => false,
-        },
-        serde_json::Value::Array(a) => a.iter_mut().fold(false, |c, x| rewrite_texts(x, moves) | c),
-        serde_json::Value::Object(o) => o.values_mut().fold(false, |c, x| rewrite_texts(x, moves) | c),
-        _ => false,
-    }
-}
-
-/// Changes the saved workflows that name moved models to name them where they went; answers the workflows changed.
-/// Each file is written beside and moved over the old one.
-pub fn rewrite_graphs(graphs: &Folder, moves: &[[String; 2]]) -> Result<Vec<String>, String> {
+/// Changes the saved workflows that name moved models to name them where they went, the rest of each file as it was;
+/// answers the workflows changed. Each file is written beside and moved over the old one; one that cannot be written
+/// is logged, and the others still follow.
+pub fn rewrite_graphs(graphs: &Folder, moves: &[[String; 2]]) -> Vec<String> {
+    let catalog = crate::nodes::catalog();
     let mut changed = Vec::new();
     for (name, file) in graph_files(graphs) {
-        let Some(mut v) = std::fs::read_to_string(&file)
+        let Some(new) = std::fs::read_to_string(&file)
             .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|t| crate::model_names::follow(&t, &catalog, moves))
         else {
             continue;
         };
-        if !rewrite_texts(&mut v, moves) {
-            continue;
+        match write_whole(&file, new.as_bytes()) {
+            Ok(()) => changed.push(name),
+            Err(e) => crate::elog_error!("pixelago-server: updating the workflow {name:?}: {e}"),
         }
-        let part = file.with_file_name(format!(".{}.part", base_of(&name)));
-        std::fs::write(&part, serde_json::to_string_pretty(&v).unwrap_or_default())
-            .and_then(|_| std::fs::rename(&part, &file))
-            .map_err(|e| format!("updating the workflow {name:?}: {e}"))?;
-        changed.push(name);
     }
-    Ok(changed)
+    changed
 }
 
 // ---- settings ----
@@ -1274,13 +1373,190 @@ mod tests {
         std::fs::write(g.path().join("b.json"), "{\"nodes\": []}").unwrap();
         assert_eq!(model_uses(&g)["diffusion_models/old/m.safetensors"], ["a"]);
         let moves = move_files(Root::Models, &d, &["diffusion_models/old".into()], "vae").unwrap();
-        assert_eq!(rewrite_graphs(&g, &moves).unwrap(), ["a"]);
+        assert_eq!(rewrite_graphs(&g, &moves), ["a"]);
         let back: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(g.path().join("a.json")).unwrap()).unwrap();
         assert_eq!(back["nodes"][0]["inputs"]["file"], "vae/old/m.safetensors");
         assert_eq!(back["nodes"][0]["inputs"]["p"], "old");
         let _ = std::fs::remove_dir_all(d.path());
         let _ = std::fs::remove_dir_all(g.path());
+    }
+
+    /// A folder's files, with what each holds (the trash and the engine's own files too).
+    fn contents(d: &Path) -> std::collections::BTreeMap<String, String> {
+        fn walk(base: &Path, d: &Path, out: &mut std::collections::BTreeMap<String, String>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else {
+                    let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                    out.insert(rel, String::from_utf8_lossy(&std::fs::read(&p).unwrap()).to_string());
+                }
+            }
+        }
+        let mut out = Default::default();
+        walk(d, d, &mut out);
+        out
+    }
+
+    /// Several files moved or deleted in one go: if one of them cannot go, none does.
+    #[test]
+    fn a_change_of_several_files_is_all_or_nothing() {
+        let d = fresh("whole");
+        for f in ["loras/to", "loras/f/g", "loras/h", "vae"] {
+            std::fs::create_dir_all(d.path().join(f)).unwrap();
+        }
+        for f in [
+            "loras/a.safetensors",
+            "loras/taken.safetensors",
+            "loras/to/taken.safetensors",
+            "loras/f/twin.safetensors",
+            "loras/h/twin.safetensors",
+            "loras/bad.txt",
+        ] {
+            std::fs::write(d.path().join(f), f).unwrap();
+        }
+        let before = contents(d.path());
+        let a = "loras/a.safetensors";
+        for (paths, to) in [
+            (vec![a, "loras/gone.safetensors"], "loras/to"),
+            (vec![a, "loras/taken.safetensors"], "loras/to"),
+            (
+                vec![a, "loras/f/twin.safetensors", "loras/h/twin.safetensors"],
+                "loras/to",
+            ),
+            (vec![a, "loras/bad.txt"], "loras/to"),
+            (vec![a, "loras/f"], "loras/f/g"),
+            (vec![a, "loras/f", "loras/f/twin.safetensors"], "loras/to"),
+            (vec![a, a], "loras/to"),
+            (vec![a, "../x"], "loras/to"),
+            (vec![a, "vae"], "loras/to"),
+        ] {
+            let paths: Vec<String> = paths.into_iter().map(String::from).collect();
+            assert!(move_files(Root::Models, &d, &paths, to).is_err(), "{paths:?}");
+            assert_eq!(contents(d.path()), before, "moving {paths:?}");
+        }
+        for trash in [true, false] {
+            for last in ["loras/gone.safetensors", a, "../x", "vae"] {
+                let paths = [a.to_string(), last.to_string()];
+                assert!(delete(Root::Models, &d, &paths, trash).is_err(), "{paths:?}");
+                assert_eq!(contents(d.path()), before, "deleting {paths:?}");
+            }
+        }
+        // (what is in a folder may go before the folder itself)
+        let both = ["loras/f/twin.safetensors".to_string(), "loras/f".into()];
+        assert_eq!(move_files(Root::Models, &d, &both, "vae").unwrap().len(), 2);
+        std::fs::remove_dir_all(d.path()).unwrap();
+    }
+
+    /// One that fails at the disk, after every check: those before it are put back.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_the_disk_refuses_is_undone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = fresh("undone");
+        for f in ["loras/locked", "vae"] {
+            std::fs::create_dir_all(d.path().join(f)).unwrap();
+        }
+        let paths = ["loras/a.safetensors".to_string(), "loras/locked/b.safetensors".into()];
+        for f in &paths {
+            std::fs::write(d.path().join(f), f).unwrap();
+        }
+        let locked = d.path().join("loras/locked");
+        let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        // (root is refused nothing: there is no failure to see)
+        if std::fs::write(locked.join("probe"), b"").is_err() {
+            let before = contents(d.path());
+            assert!(move_files(Root::Models, &d, &paths, "vae").is_err());
+            assert_eq!(contents(d.path()), before);
+            assert!(delete(Root::Models, &d, &paths, true).is_err());
+            assert!(d.path().join(&paths[0]).exists(), "back from the trash");
+            assert!(trash_items(Root::Models, &d).is_empty());
+        }
+        mode(0o755);
+        std::fs::remove_dir_all(d.path()).unwrap();
+    }
+
+    /// The workflows follow a moved model where they name a model, and nowhere else: not in a prompt, a file name
+    /// prefix, a note or a title that reads the same.
+    #[test]
+    fn only_model_inputs_follow_a_move() {
+        let g = fresh("inputs");
+        let m = "loras/old/m.safetensors";
+        let wf = serde_json::json!({
+            "nodes": [
+                {"id": 1, "type": "Lora", "inputs": {"model": [9, 0], "lora": m, "strength": 100}},
+                {"id": 2, "type": "EncodeText", "inputs": {"prompt": "loras/old"}},
+                {"id": 3, "type": "EncodeText", "inputs": {"prompt": m}},
+                {"id": 4, "type": "SaveImage", "inputs": {"filename_prefix": "loras/old/x"}},
+                {"id": 5, "type": "some-plugin/Blend", "inputs": {"first": m, "second": "loras/old/x", "third": format!("like\n{m}")}},
+                {"id": 6, "type": "Lora", "inputs": {"lora": "{{ mine }}"}}
+            ],
+            "editor": {
+                "nodes": {"2": {"title": "loras/old"}},
+                "notes": [{"text": m}],
+                "values": {
+                    "20": {"kind": "\u{0}value:Lora\u{2}lora", "value": m},
+                    "21": {"kind": "\u{0}value:SaveImage\u{2}filename_prefix", "value": "loras/old/x"},
+                    "22": {"kind": "\u{0}value:SaveImage\u{2}filename_prefix", "value": m}
+                },
+                "value_wires": [[21, 4, "filename_prefix"], [22, 1, "lora"]],
+                "vars": [
+                    {"name": "mine", "kind": "list", "value": format!("{m}\nloras/other.safetensors")},
+                    {"name": "style", "value": m}
+                ]
+            },
+            "source": {"nodes": [
+                {"id": 1, "type": "Lora", "inputs": {"lora": m}},
+                {"id": 2, "type": "EncodeText", "inputs": {"prompt": m}}
+            ]}
+        });
+        std::fs::write(g.path().join("a.json"), wf.to_string()).unwrap();
+        // (it names no model: a prompt reads as one)
+        let prompt = serde_json::json!({"nodes": [{"id": 1, "type": "EncodeText", "inputs": {"prompt": m}}]});
+        std::fs::write(g.path().join("prompt.json"), prompt.to_string()).unwrap();
+        let uses = model_uses(&g);
+        assert_eq!(uses[m], ["a"]);
+        assert_eq!(uses["loras/other.safetensors"], ["a"], "a variable a loader takes");
+        assert_eq!(rewrite_graphs(&g, &[["loras/old".into(), "loras/new".into()]]), ["a"]);
+        let n = "loras/new/m.safetensors";
+        let mut want = wf.clone();
+        want["nodes"][0]["inputs"]["lora"] = n.into();
+        want["nodes"][4]["inputs"]["first"] = n.into();
+        want["editor"]["values"]["20"]["value"] = n.into();
+        want["editor"]["values"]["22"]["value"] = n.into();
+        want["editor"]["vars"][0]["value"] = format!("{n}\nloras/other.safetensors").into();
+        want["source"]["nodes"][0]["inputs"]["lora"] = n.into();
+        let back = std::fs::read_to_string(g.path().join("a.json")).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&back).unwrap(), want);
+        std::fs::remove_dir_all(g.path()).unwrap();
+    }
+
+    /// A workflow that follows a move changes in the names alone: its layout, its keys' order and its numbers stay.
+    #[test]
+    fn a_rewrite_leaves_the_rest_of_the_file() {
+        let g = fresh("bytes");
+        let wf = concat!(
+            "{ \"zeta\": 1.50, \"nodes\" : [\r\n\t{\"type\":\"Lora\",\"id\":1,",
+            "\"inputs\":{\"strength\":1e2, \"lora\":\"loras\\/\u{e9}\\\\ \\\"q\\\" [{.safetensors\"}},\r\n",
+            "\t{\"type\":\"EncodeText\",\"inputs\":{\"prompt\":\"a \\u00e9 \\\"b\\\" ] } \u{1f98a}\"}}\r\n],",
+            "\"alpha\":[ ], \"o\":{ }, \"t\":true,\"n\":null }\n\n"
+        );
+        std::fs::write(g.path().join("a.json"), wf).unwrap();
+        let from = "loras/\u{e9}\\ \"q\" [{.safetensors";
+        assert_eq!(
+            rewrite_graphs(&g, &[[from.into(), "vae/new.safetensors".into()]]),
+            ["a"]
+        );
+        let old = "\"loras\\/\u{e9}\\\\ \\\"q\\\" [{.safetensors\"";
+        assert!(wf.contains(old));
+        assert_eq!(
+            std::fs::read_to_string(g.path().join("a.json")).unwrap(),
+            wf.replace(old, "\"vae/new.safetensors\"")
+        );
+        std::fs::remove_dir_all(g.path()).unwrap();
     }
 
     #[test]

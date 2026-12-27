@@ -398,6 +398,56 @@ impl Rate {
     }
 }
 
+/// Asks for `item` from byte `have` on. Answers None when `have` is all of it: the server has nothing past there, and
+/// says its size is that (an earlier fetch whose size was not known ended before its file was put in place). A server
+/// that has nothing past there but another size, or tells none, is asked once more, for the whole file: what is here
+/// is then written over.
+fn ask(item: &FetchItem, local: bool, have: u64) -> Result<Option<ureq::http::Response<ureq::Body>>, Why> {
+    let url = &item.url;
+    // (a refusal is an answer too: a 416 tells the file's size)
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(!local)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let whole = || agent.get(url).call().map_err(|e| format!("{url}: {e}"));
+    let mut resp = if have == 0 {
+        whole()?
+    } else {
+        let part = agent.get(url).header("Range", format!("bytes={have}-"));
+        part.call().map_err(|e| format!("{url}: {e}"))?
+    };
+    if have > 0 && resp.status().as_u16() == 416 {
+        // ("bytes */1234")
+        let total = resp
+            .headers()
+            .get("content-range")
+            .and_then(|r| r.to_str().ok()?.trim().strip_prefix("bytes")?.trim().strip_prefix("*/"))
+            .and_then(|n| n.trim().parse::<u64>().ok());
+        if total == Some(have) {
+            return match item.size {
+                Some(want) if want != have => Err(Why::Failed(wrong_size(have, want))),
+                _ => Ok(None),
+            };
+        }
+        resp = whole()?;
+    }
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        return Err(Why::Failed(format!(
+            "{url}: {}",
+            ureq::Error::StatusCode(status.as_u16())
+        )));
+    }
+    Ok(Some(resp))
+}
+
+fn wrong_size(is: u64, want: u64) -> String {
+    format!("the file at the address is {is} bytes, not the {want} expected")
+}
+
 /// Fetches `item` into its place: answers its size.
 fn fetch_one(inner: &Inner, item: &FetchItem, stop: &AtomicBool) -> Result<u64, Why> {
     let local = address_ok(&item.url)?;
@@ -435,18 +485,9 @@ fn fetch_one(inner: &Inner, item: &FetchItem, stop: &AtomicBool) -> Result<u64, 
         have = read;
     }
     let mut size = item.size;
-    if size != Some(have) {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .https_only(!local)
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .build()
-            .into();
-        let mut req = agent.get(&item.url);
-        if have > 0 {
-            req = req.header("Range", format!("bytes={have}-"));
-        }
-        let resp = req.call().map_err(|e| format!("{}: {e}", item.url))?;
+    if size != Some(have)
+        && let Some(resp) = ask(item, local, have)?
+    {
         let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
         let partial = have > 0 && resp.status().as_u16() == 206;
         let length = header("content-length").and_then(|l| l.trim().parse::<u64>().ok());
@@ -460,9 +501,7 @@ fn fetch_one(inner: &Inner, item: &FetchItem, stop: &AtomicBool) -> Result<u64, 
         if let (Some(want), Some(t)) = (item.size, total)
             && want != t
         {
-            return Err(Why::Failed(format!(
-                "the file at the address is {t} bytes, not the {want} expected"
-            )));
+            return Err(Why::Failed(wrong_size(t, want)));
         }
         size = size.or(total);
         let mut out = if partial {

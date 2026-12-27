@@ -24,6 +24,8 @@ struct Fake {
     runs: u32,
     /// times it unloaded (protocol 11), which its cache tells too
     unloads: u32,
+    /// model files it was told to forget (protocol 16), which its cache tells too
+    forgot: Vec<String>,
 }
 
 impl Runner for Fake {
@@ -102,8 +104,13 @@ impl Runner for Fake {
             texts: vec![format!("{} runs", self.runs)]
                 .into_iter()
                 .chain((self.unloads > 0).then(|| format!("{} unloads", self.unloads)))
+                .chain(self.forgot.iter().map(|p| format!("forgot {p}")))
                 .collect(),
         }
+    }
+
+    fn forget_files(&mut self, paths: &[String]) {
+        self.forgot.extend(paths.iter().cloned());
     }
 
     fn unload(&mut self) -> (u32, (u64, u64), (u64, u64)) {
@@ -217,6 +224,7 @@ async fn start_with(root: &std::path::Path, at: &str, change: impl FnOnce(&mut S
                 hold,
                 runs: 0,
                 unloads: 0,
+                forgot: vec![],
             })
         })
         .await
@@ -1325,6 +1333,12 @@ fn sha256_hex(b: &[u8]) -> String {
 /// An HTTP server on this machine serving `body` (honouring Range) for `n` requests: answers its address and the
 /// Range each request asked for (None: the whole file).
 fn serve_file(body: Vec<u8>, n: usize) -> (String, Arc<Mutex<Vec<Option<usize>>>>) {
+    let whole = format!("bytes */{}", body.len());
+    serve_file_past(body, n, Some(whole))
+}
+
+/// `serve_file`, with the Content-Range its answer to a Range past the file's end (416) has.
+fn serve_file_past(body: Vec<u8>, n: usize, says: Option<String>) -> (String, Arc<Mutex<Vec<Option<usize>>>>) {
     use std::io::{Read, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
@@ -1342,6 +1356,14 @@ fn serve_file(body: Vec<u8>, n: usize) -> (String, Arc<Mutex<Vec<Option<usize>>>
                 .and_then(|r| r.split('-').next()?.trim().parse::<usize>().ok());
             a2.lock().unwrap().push(from);
             let head = match from {
+                Some(f) if f >= body.len() => {
+                    let says = says
+                        .as_ref()
+                        .map_or(String::new(), |r| format!("Content-Range: {r}\r\n"));
+                    format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\n{says}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                }
                 Some(f) => format!(
                     "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {f}-{}/{}\r\nConnection: close\r\n\r\n",
                     body.len() - f,
@@ -1354,7 +1376,7 @@ fn serve_file(body: Vec<u8>, n: usize) -> (String, Arc<Mutex<Vec<Option<usize>>>
                 ),
             };
             let _ = s.write_all(head.as_bytes());
-            let _ = s.write_all(&body[from.unwrap_or(0)..]);
+            let _ = s.write_all(&body[from.unwrap_or(0).min(body.len())..]);
         }
     });
     (format!("http://127.0.0.1:{port}/model.safetensors"), asked)
@@ -1474,6 +1496,119 @@ async fn models_are_fetched_by_the_engine() {
     )
     .await;
     until_type(&mut a, "error").await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Protocol 16: a delete that stops part way (deleting at once, which cannot be undone) is followed up for what went:
+/// its loads are forgotten, everyone watching the folder hears which files went, and the asker why it stopped.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_delete_that_stops_part_way_is_followed_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("pixelago-part-way-test-{}", std::process::id()));
+    let (url, _release) = start(&root).await;
+    let locked = root.join("models/diffusion_models/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("l.safetensors"), b"x").unwrap();
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // (root is refused nothing: there is no failure to see)
+    if std::fs::write(locked.join("probe"), b"").is_err() {
+        let mut a = connect(&url).await;
+        let mut b = connect(&url).await;
+        json(&mut a).await;
+        json(&mut b).await;
+        send(
+            &mut a,
+            json!({"type": "set_file_settings", "settings": {"trash": false, "keep_days": 0}}),
+        )
+        .await;
+        until_type(&mut a, "trash").await;
+        for ws in [&mut a, &mut b] {
+            send(ws, json!({"type": "watch_folder", "root": "models"})).await;
+            until_type(ws, "folder").await;
+        }
+        let mut c = connect(&url).await;
+        json(&mut c).await;
+        send(&mut c, json!({"type": "watch_cache"})).await;
+        until_type(&mut c, "cache").await;
+        let (gone, stays) = ("diffusion_models/b.safetensors", "diffusion_models/locked");
+        send(
+            &mut a,
+            json!({"type": "delete_files", "root": "models", "paths": [gone, stays]}),
+        )
+        .await;
+        let told = json!({"type": "deleted", "root": "models", "paths": [gone]});
+        assert_eq!(until_type(&mut a, "deleted").await, told);
+        assert_eq!(until_type(&mut b, "deleted").await, told);
+        let e = until_type(&mut a, "error").await;
+        let why = e["message"].as_str().unwrap();
+        assert!(why.contains(stays) && why.contains(gone), "{why}");
+        let cache = until_type(&mut c, "cache").await;
+        assert!(
+            cache["texts"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("forgot {gone}"))),
+            "{cache}"
+        );
+    }
+    mode(0o755);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Protocol 18: a file that had all come, its size not known (so the fetch before could not tell): the server has
+/// nothing past its end (416), and the fetch ends with what is there, checked. Where the server's size is another, or
+/// not told, the file comes again from the start, once.
+#[tokio::test]
+async fn a_whole_part_is_finished() {
+    let root = std::env::temp_dir().join(format!("pixelago-fetch-whole-test-{}", std::process::id()));
+    let (url, _release) = start(&root).await;
+    let models = root.join("models");
+    let body = model_bytes(3_000);
+    let n = body.len();
+    let sha = sha256_hex(&body);
+    let mut a = connect(&url).await;
+    json(&mut a).await;
+    send(&mut a, json!({"type": "watch_fetches"})).await;
+    until_type(&mut a, "fetches").await;
+    let longer: Vec<u8> = body.iter().copied().chain([1; 10]).collect();
+    let mut wrong = body.clone();
+    wrong[n - 1] ^= 1;
+    let told = Some(format!("bytes */{n}"));
+    for (k, (part, says, extra, asked, end)) in [
+        // whole: nothing more asked for
+        (&body, told.clone(), json!({}), vec![Some(n)], "done"),
+        (&body, told.clone(), json!({"sha256": sha}), vec![Some(n)], "done"),
+        // of another length than the server's, or one not told: again from the start
+        (&longer, told.clone(), json!({}), vec![Some(n + 10), None], "done"),
+        (&body, None, json!({}), vec![Some(n), None], "done"),
+        (&body, Some("bytes */*".into()), json!({}), vec![Some(n), None], "done"),
+        // whole, but not what was asked for
+        (&wrong, told.clone(), json!({"sha256": sha}), vec![Some(n)], "SHA-256"),
+        (&body, told.clone(), json!({"size": n + 5}), vec![Some(n)], "expected"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("diffusion_models/w{k}.safetensors");
+        let left = models.join(format!("diffusion_models/.w{k}.safetensors.part"));
+        std::fs::write(&left, part).unwrap();
+        let (addr, was_asked) = serve_file_past(body.clone(), 2, says);
+        let mut m = json!({"type": "fetch", "path": path, "url": addr});
+        m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        send(&mut a, m).await;
+        let e = fetch_ended(&mut a, &path).await;
+        assert_eq!(*was_asked.lock().unwrap(), asked, "{k}: {e}");
+        if end == "done" {
+            assert_eq!(e["state"], "done", "{k}: {e}");
+            assert_eq!(std::fs::read(models.join(&path)).unwrap(), body, "{k}");
+            assert!(!left.exists(), "{k}");
+        } else {
+            assert!(e["error"].as_str().unwrap().contains(end), "{k}: {e}");
+            assert!(!models.join(&path).exists(), "{k}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

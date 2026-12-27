@@ -1288,10 +1288,7 @@ fn moved(s: &Shared, r: Root, root: String, moves: Vec<[String; 2]>, rewrite: bo
     s.q.forget(&from);
     let rewrite = rewrite && r == Root::Models;
     let rewritten = rewrite.then(|| match s.site.graphs.as_ref() {
-        Some(g) => crate::files::rewrite_graphs(g, &moves).unwrap_or_else(|e| {
-            crate::elog_error!("pixelago-server: {e}");
-            vec![]
-        }),
+        Some(g) => crate::files::rewrite_graphs(g, &moves),
         None => vec![],
     });
     if rewritten.as_ref().is_some_and(|w| !w.is_empty()) {
@@ -1342,7 +1339,13 @@ async fn change_files(s: &Arc<Shared>, conn: u64, access: Access, msg: ClientMsg
                 Err(e) => (err(e), None, false),
                 Ok((r, dir)) => match f::move_files(r, &dir, &paths, &to) {
                     Ok(moves) => done(moved(&s2, r, root, moves, rewrite), r, false),
-                    Err(e) => (err(e), Some(r), false),
+                    Err(h) => {
+                        // (what moved all the same is followed up, and told to the asker too, before why it stopped)
+                        if !h.done.is_empty() {
+                            s2.files.tell(r, 0, &moved(&s2, r, root, h.done, rewrite));
+                        }
+                        (err(h.why), Some(r), false)
+                    }
                 },
             },
             ClientMsg::RenameFile {
@@ -1395,8 +1398,25 @@ async fn change_files(s: &Arc<Shared>, conn: u64, access: Access, msg: ClientMsg
                         r,
                         trash,
                     ),
-                    // (some may have gone before the one that could not)
-                    Err(e) => (err(e), Some(r), trash),
+                    Err(h) => {
+                        // (what went all the same is followed up, and told to the asker too, before why it stopped)
+                        let (gone, ids): (Vec<String>, Vec<Option<String>>) = h.done.into_iter().unzip();
+                        if matches!(r, Root::Models | Root::Input) {
+                            let touched: Vec<String> = gone.iter().cloned().chain(h.partly).collect();
+                            if !touched.is_empty() {
+                                s2.q.forget(&touched);
+                            }
+                        }
+                        if !gone.is_empty() {
+                            let m = ServerMsg::Deleted {
+                                root,
+                                paths: gone,
+                                trash: ids.into_iter().flatten().collect(),
+                            };
+                            s2.files.tell(r, 0, &m);
+                        }
+                        (err(h.why), Some(r), trash)
+                    }
                 },
             },
             ClientMsg::CopyFiles {
