@@ -341,6 +341,10 @@ pub struct InputUi {
     /// The value is used only while this input (a choice) has one of these choices (Save image's quality: a JPEG's); a frontend shows it greyed otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_when: Option<(String, Vec<u32>)>,
+    /// An optional wire that has to be connected once any of these inputs (wires) is (Encode video prompt's latent and
+    /// VAE, with a frame wired): without it the graph has a problem there (`code::MISSING_INPUT`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needed_with: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

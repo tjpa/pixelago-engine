@@ -75,6 +75,8 @@ impl Lin {
 }
 
 pub struct VideoVae {
+    /// its file, which the frame encoder is read from
+    pub path: std::path::PathBuf,
     res: Residence,
     dim: usize,
     ff: usize,
@@ -188,6 +190,7 @@ impl VideoVae {
         let mut stat = read(&ck, "latents_mean", 24)?;
         stat.extend(read(&ck, "latents_std", 24)?);
         Ok(VideoVae {
+            path: ck.path.clone(),
             res: Residence::new(res),
             dim: d,
             ff,

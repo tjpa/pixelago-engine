@@ -10,8 +10,8 @@ mod matmul;
 
 pub use attention::{AttnMode, AttnOpts, OutLayout, attention, attention_into};
 pub use conv::{
-    conv2d, conv2d_s2, conv2d_scratch, copy_window, from_rgb8, group_moments, group_norm, group_norm_given, patch2,
-    scale_shift_ch, softmax_rows, to_rgb8, to_u8, unpatch2, upsample2,
+    add_channels, conv2d, conv2d_s2, conv2d_scratch, copy_window, from_rgb8, group_moments, group_norm,
+    group_norm_given, patch2, scale_shift_ch, softmax_rows, to_rgb8, to_u8, unpatch2, upsample2,
 };
 pub use elementwise::{add, cast, cast_into, copy_cols, mul, rms_norm, scale_cols_bf16, silu, timestep_embedding};
 pub use fx::{Fx, bits, fx};

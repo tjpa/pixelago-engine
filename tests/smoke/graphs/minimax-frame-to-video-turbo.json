@@ -1,0 +1,148 @@
+{
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadTextEncoder",
+      "inputs": {
+        "file": "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "type": "LoadDiffusionModel",
+      "inputs": {
+        "file": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/minimax_h3_video_vae_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 4,
+      "type": "LoadVAE",
+      "inputs": {
+        "file": "vae/minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 5,
+      "type": "EncodeVideo",
+      "inputs": {
+        "text_encoder": [
+          1,
+          0
+        ],
+        "prompt": "The camera slowly moves closer",
+        "latent": [
+          6,
+          0
+        ],
+        "vae": [
+          3,
+          0
+        ],
+        "first_frame": [
+          11,
+          0
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "type": "EmptyVideoLatent",
+      "inputs": {
+        "width": 320,
+        "height": 256,
+        "seconds": 50
+      }
+    },
+    {
+      "id": 7,
+      "type": "Sample",
+      "inputs": {
+        "diffusion_model": [
+          12,
+          0
+        ],
+        "positive": [
+          5,
+          0
+        ],
+        "latent": [
+          6,
+          0
+        ],
+        "seed": 42,
+        "steps": 4,
+        "cfg": 100,
+        "sampler": "res_multistep",
+        "scheduler": "simple",
+        "denoise": 100
+      }
+    },
+    {
+      "id": 8,
+      "type": "DecodeVideo",
+      "inputs": {
+        "vae": [
+          3,
+          0
+        ],
+        "latent": [
+          7,
+          0
+        ],
+        "audio_vae": [
+          4,
+          0
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "type": "GetVideoFrame",
+      "inputs": {
+        "video": [
+          8,
+          0
+        ],
+        "frame": 10
+      }
+    },
+    {
+      "id": 10,
+      "type": "SaveImage",
+      "inputs": {
+        "image": [
+          9,
+          0
+        ],
+        "filename_prefix": "smoke",
+        "format": "png"
+      }
+    },
+    {
+      "id": 11,
+      "type": "LoadImage",
+      "inputs": {
+        "image": "source.png"
+      }
+    },
+    {
+      "id": 12,
+      "type": "Lora",
+      "inputs": {
+        "diffusion_model": [
+          2,
+          0
+        ],
+        "lora": "loras/MiniMax_H3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "strength": 100
+      }
+    }
+  ]
+}

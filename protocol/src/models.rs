@@ -266,6 +266,17 @@ pub const FILES: &[(&str, &str, &[Download])] = &[
         )],
     ),
     (
+        "Lora",
+        "MiniMax-H3 Video",
+        &[same(
+            MINIMAX_VIDEO,
+            "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+            "turbo, 4 to 8 steps",
+            1_956_193_000,
+            "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e",
+        )],
+    ),
+    (
         "LoadVAE",
         "MiniMax-H3 Video",
         &[

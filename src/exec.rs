@@ -81,6 +81,8 @@ pub enum Value {
     IdeogramDiffusion(Arc<crate::models::ideogram::dit::Dit>),
     /// Ideogram 4.6's text states (Qwen3-VL 8B's 13 tapped layers side by side), and its reference pictures' latents
     IdeogramConditioning(Arc<IdeogramCond>),
+    /// MiniMax-H3's video conditioning: its text states and the frames held
+    VideoConditioning(Arc<crate::models::minimax::video::Cond>),
     /// a video's latent and its sound's
     VideoLatent(Arc<VideoLatent>),
     /// MiniMax-H3's video VAE, and its sound's
@@ -150,6 +152,7 @@ impl Value {
             | Value::Image { .. }
             | Value::Video(_)
             | Value::VideoLatent(_)
+            | Value::VideoConditioning(_)
             | Value::MossConditioning(_)
             | Value::KleinConditioning(_)
             | Value::ZImageConditioning(_)
@@ -508,6 +511,8 @@ enum Op {
     EmptyLatentFLUX2Klein,
     SampleFLUX2Klein,
     EncodeTextMinimax,
+    EncodeVideoMinimax,
+    LoraMinimaxVideo,
     EmptyLatentMinimax,
     SampleMinimax,
     DecodeMinimax,
@@ -710,9 +715,10 @@ const OPS: &[(&str, Op)] = &[
     ("EmptyLatent·Ideogram 4.6", Op::EmptyLatentIdeogram),
     ("Sample·Ideogram 4.6", Op::SampleIdeogram),
     ("PreserveUnchanged", Op::PreserveUnchanged),
-    // (MiniMax-H3's video: its model loads as the image model does, and its prompt is encoded as an image's)
+    // (MiniMax-H3's video: its model loads as the image model does)
     ("LoadDiffusionModel·MiniMax-H3 Video", Op::LoadDiffusionModelMinimax),
-    ("EncodeVideo·MiniMax-H3 Video", Op::EncodeTextMinimax),
+    ("EncodeVideo·MiniMax-H3 Video", Op::EncodeVideoMinimax),
+    ("Lora·MiniMax-H3 Video", Op::LoraMinimaxVideo),
     ("LoadVAE·MiniMax-H3 Video", Op::LoadVAEMinimaxVideo),
     ("LoadVAE·MiniMax-H3 Audio", Op::LoadVAEMinimaxAudio),
     ("EmptyVideoLatent·MiniMax-H3 Video", Op::EmptyVideoLatentMinimax),
@@ -1037,7 +1043,16 @@ impl Executor {
                 } else {
                     None
                 };
-                let mb = vec![src.unwrap_or(0).max(wide.unwrap_or(0)).max(1)];
+                // (a LoRA kept beside MiniMax-H3's weights adds its file's size)
+                let beside = match nodes[i].args.get(1) {
+                    Some(Arg::Text(f)) if self.kinds[nodes[i].ty as usize].name == "Lora·MiniMax-H3 Video" => {
+                        let file = self.cfg.models_dir.stamped_file(self.text(*f)).ok();
+                        file.and_then(|f| std::fs::metadata(f).ok())
+                            .map_or(0, |m| (m.len() >> 20) as u32)
+                    }
+                    _ => 0,
+                };
+                let mb = vec![(src.unwrap_or(0) + beside).max(wide.unwrap_or(0)).max(1)];
                 if nodes[i].weight_mb != mb {
                     nodes[i].weight_mb = mb;
                     changed = true;

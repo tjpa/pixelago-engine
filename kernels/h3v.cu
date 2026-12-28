@@ -139,3 +139,41 @@ extern "C" __global__ void a_add(float* o, const float* x, float f, u32 fresh, u
   ITEM(i, n);
   o[i] = (fresh ? 0.0f : o[i]) + x[i] * f;
 }
+
+// ---- the video VAE's encoder, on one frame ----
+
+// a 3 x 3 convolution's columns: col[ch * 9 + k][j] is what tap k of output place p0 + j reads of channel ch, places off
+// the picture mirrored about its edge. stride 1 is padded by one all round, 2 by one below and to the right
+extern "C" __global__ void e_cols(const float* x, float* col, int c, int h, int w, int stride, u64 p0, int pc) {
+  int wo = w / stride, pad = stride == 1;
+  ITEM(i, (u64)c * 9 * pc);
+  u64 r = i / pc, p = p0 + i % pc;
+  int k = (int)(r % 9), ch = (int)(r / 9);
+  int y = (int)(p / wo) * stride + k / 3 - pad, xx = (int)(p % wo) * stride + k % 3 - pad;
+  y = y < 0 ? -y : y >= h ? 2 * h - 2 - y : y;
+  xx = xx < 0 ? -xx : xx >= w ? 2 * w - 2 - xx : xx;
+  col[i] = x[((u64)ch * h + y) * w + xx];
+}
+
+// ---- a LoRA beside an int8 product ----
+
+// o = x as bf16 (int8 values fit it exactly)
+extern "C" __global__ void l_wide(const signed char* x, unsigned short* o, u64 n) {
+  ITEM(i, n);
+  float v = (float)x[i];
+  u32 b;
+  memcpy(&b, &v, 4);
+  o[i] = (unsigned short)(b >> 16);
+}
+
+// an int8 product's sums plus the LoRA's, which is in their units
+extern "C" __global__ void l_add_i32(int* c, const float* x, u64 n) {
+  ITEM(i, n);
+  c[i] += (int)lrintf(x[i]);
+}
+
+// an F32 product plus the LoRA's
+extern "C" __global__ void l_add_f32(float* c, const float* x, u64 n) {
+  ITEM(i, n);
+  c[i] += x[i];
+}

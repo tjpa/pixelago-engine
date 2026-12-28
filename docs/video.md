@@ -1,8 +1,10 @@
-# Video (design, 2026-12-27; stages 1 and 2 built)
+# Video (design, 2026-12-27; stages 1 to 3 built)
 
 Built so far: the video wire, Get video frame, Save video and protocol 25 (`src/video/`), and MiniMax-H3's video model
 from a prompt (`src/models/minimax/video.rs`, `video_vae.rs`, `audio_vae.rs`): Empty video latent, Encode video prompt,
-Decode video, and types of the loaders, Attention and Sample. [Stage 2](#stage-2-as-built) has the measurements.
+Decode video, and types of the loaders, Attention, LoRA and Sample; then the first and last frame
+(`frame_encoder.rs`) and the turbo LoRAs. [Stage 2](#stage-2-as-built) and [stage 3](#stage-3-as-built) have the
+measurements.
 
 Two video models with sound, MiniMax-H3 (video) and LTX-2.5, on one set of nodes. H3 comes first. The nodes are designed
 against both, so that adding LTX-2.5 adds a family and no node a workflow has to be rebuilt around.
@@ -247,6 +249,49 @@ from a cold start: 1,073 s, with 52 s for the text, 986 s for sampling (49 s a s
 It used at most 11.9 GB of the GPU and left 1.7 GB of system memory free. Most of the model is read from the disk again
 at each step, as the system memory does not hold it. A call there is 2.2 to 4.1 % from the recording for the picture
 and 1.3 to 4.3 % for the sound, on a small video whose own noise is 1.8 to 3.4 %.
+
+## Stage 3, as built
+
+Measured on the RTX 5090 with the same files, against recordings of the same implementation as in stage 2.
+
+**First and last frame.** On a small video (512 × 320, 22 frames) with both frames:
+
+| | Result |
+| --- | --- |
+| A frame's latent, from the VAE's encoder (0.4 GB on the GPU while it runs) | 0.8–0.9 % from the recording |
+| What the text encoder's vision tower sees of a frame | 0.9–1.2 % |
+| The prompt's states | the middle row 1.5 % for text, 1.8 % for pictures (1.3 % for a prompt alone) |
+| A call of the diffusion model | 2.1–4.3 % for the picture, 3.0–4.2 % for the sound; its own noise is 1.5–3.4 % |
+
+A few of the states' rows are far larger than the rest, and there the int8 text encoder turns on very small
+differences: moving what it sees of the pictures by a thousandth takes one such row from 6,100 to 200. They are not
+compared one by one.
+
+At 1344 × 768 and 5 s the held frames add a tenth to the rows of a call: 271 s for 20 steps, 290 s for the whole
+workflow from a cold start.
+
+**The turbo LoRAs** change a weight by 0.01 to 0.2 %, where an int8 step's rounding is 4 to 220 times that. Merged into
+int8 weights and rounded to the nearest, most of the change would be gone. The blocks' part therefore runs beside each
+int8 product, as two small bf16 products, and nothing of it is rounded away. That takes the LoRA's own size (2 GB)
+instead of a second copy of the model (21 GB). The token refiner's part is merged, as its weights are kept in F32.
+
+| | 8-step LoRA, 6 steps | 4-step LoRA, 4 steps |
+| --- | --- | --- |
+| A call, from the recording: picture | 4.1–5.7 % | 7.7–9.8 % |
+| A call, from the recording: sound | 3.8–7.5 % | 5.1–12.9 % |
+| Its own noise | 3.1–4.4 % | 5.3–8.2 % |
+
+Without the LoRA a call is about 30 % from the 4-step recording. The recordings merge the LoRA and round, so part of
+what is left is theirs: with the refiner's merged weights rounded to bf16 as well, its text is 0.9 % from the recording,
+and unrounded 2.2 % and 5.3 %.
+
+The template (first and last frame, 8-step LoRA, 6 steps, 1344 × 768, 5 s) takes 121 s from a cold start: text and
+frames 8 s, the LoRA 6 s, sampling 91 s, decoding with sound 9 s.
+
+On the machine with an RTX 4070 (12 GB) and 16 GB of memory the same template takes 504 s: text and frames 64 s, the
+LoRA 12 s, sampling 394 s, decoding with sound 30 s. The GPU held at most 11.9 GB, and at least 1.7 GB of memory stayed
+free. A step takes 66 s, against 49 s from a prompt alone without a LoRA; what each of the two adds was not measured
+there.
 
 ## Not settled
 

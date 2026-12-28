@@ -9,7 +9,9 @@ use std::path::Path;
 
 use crate::Engine;
 use crate::error::{Result, ensure};
+use crate::launch::{arg, launch};
 use crate::models::linear::{ALL, Linear, Product};
+use crate::models::lora::{Mat, Module, Owned, merge_plain, park, read_modules};
 use crate::ops::{self, AttnMode, AttnOpts, Fx, OutLayout, Precision, bits, fx, gemm_f32_strided};
 use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
@@ -166,6 +168,53 @@ impl Blocks {
     }
 }
 
+/// A LoRA on one linear, run beside its product: `down` ([r, k]) takes the rows to its rank, `up` ([n, r]) to the
+/// product's columns, both bf16. The turbo LoRAs change a weight by a hundredth of an int8 step or so, which merging
+/// into int8 would round away.
+#[derive(Clone)]
+struct Side {
+    down: Weight,
+    up: Weight,
+}
+
+impl Side {
+    /// Rows a side product takes at once (its widest output, 28,672 F32 values a row: 117 MB).
+    const ROWS: usize = 1024;
+
+    /// Adds the LoRA's product of the rows `x` (int8 or F32) to `c`, the linear's (int8 sums or F32).
+    fn add(&self, e: &Engine, x: &Tensor, c: &Tensor) -> Result<()> {
+        let [n, k] = x.shape.dims2("a LoRA's rows")?;
+        let [_, m] = c.shape.dims2("a LoRA's product")?;
+        let run = |name: &str, items: usize, a: &Tensor, b: &Tensor| {
+            let (ap, bp, i) = (a.ptr(), b.ptr(), items as u64);
+            launch(
+                &e.dev,
+                &e.dev.function(&super::H3V, name)?,
+                (items.div_ceil(256) as u32, 1, 1),
+                256,
+                0,
+                &mut [arg(&ap), arg(&bp), arg(&i)],
+            )
+        };
+        for a in (0..n).step_by(Self::ROWS) {
+            let rows = Self::ROWS.min(n - a);
+            let part = x.slice0(a, rows)?;
+            let wide = if x.dt == DType::I8 {
+                let t = Tensor::alloc(&e.dev, DType::BF16, [rows, k])?;
+                run("l_wide", rows * k, &part, &t)?;
+                t
+            } else {
+                ops::cast(e, &part, DType::BF16)?
+            };
+            let low = ops::matmul(e, &wide, &self.down, Precision::F32)?;
+            let y = ops::matmul(e, &ops::cast(e, &low, DType::BF16)?, &self.up, Precision::F32)?;
+            let add = if c.dt == DType::I32 { "l_add_i32" } else { "l_add_f32" };
+            run(add, rows * m, &c.slice0(a, rows)?, &y)?;
+        }
+        Ok(())
+    }
+}
+
 /// Whether every block's linears (those run) are int8, which the fused kernels multiply.
 fn all_int8(ck: &Checkpoint, blocks: usize) -> bool {
     (0..blocks).all(|b| {
@@ -230,6 +279,10 @@ pub struct Sampler {
     zeros2: Tensor,
     ones: Tensor,
     zinvf: Tensor,
+    /// the LoRAs on each block's linears (none in a model as loaded)
+    sides: Vec<[Vec<Side>; 4]>,
+    /// what holds the LoRAs' weights
+    owned: Owned,
 }
 
 fn upload(e: &Engine, ck: &Checkpoint, name: &str, n: usize) -> Result<Tensor> {
@@ -548,12 +601,105 @@ impl Sampler {
             refiner_res: Residence::new(refiner_res),
             dit_res: Residence::new(dit_res),
             attn: None,
+            sides: vec![],
+            owned: vec![],
         })
     }
 
     /// The model's sizes (the real model's: hidden 5376, 50 blocks).
     pub fn dims(&self) -> Dims {
         self.dims
+    }
+
+    /// The modules a LoRA may name: the blocks' linears and the token refiner's.
+    fn lora_modules(&self) -> Vec<Module> {
+        let Dims { d, f, .. } = self.dims;
+        let sizes = [[self.dims.nq(), d], [d, self.dims.ao()], [2 * f, d], [d, f]];
+        let blocks = (0..self.blocks.len()).map(|b| format!("blocks.{b}"));
+        let refiner = (0..self.refiner.len()).map(|b| format!("token_refiner.blocks.{b}"));
+        let mut v = vec![];
+        for pre in blocks.chain(refiner) {
+            for (l, [n, k]) in LIN.iter().zip(sizes) {
+                let name = format!("{pre}.{l}");
+                v.push((name.clone(), name, 0, n, n, k));
+            }
+        }
+        v
+    }
+
+    /// This model with a LoRA file at `strength` (a new model; this one is unchanged and shares its weights). The
+    /// blocks' part runs beside their products (`Side`), not merged into them; the token refiner's, whose weights are
+    /// widened, is merged. The model must have been loaded parked, as the engine loads it: the LoRA's weights are
+    /// parked too.
+    pub fn with_lora(&self, e: &Engine, path: impl AsRef<Path>, strength: f32) -> Result<Sampler> {
+        ensure!(self.dit_res.parked(), "MiniMax-H3: a LoRA goes on a parked model");
+        let file = read_modules(
+            path.as_ref(),
+            strength,
+            &self.lora_modules(),
+            &[],
+            "MiniMax-H3's blocks and token refiner",
+        )?;
+        let mut s = self.clone();
+        s.sides.resize_with(self.blocks.len(), Default::default);
+        // (an int8 product's row scales, in P)
+        let p = self.p.to_f32()?;
+        for (target, patch) in &file.patches {
+            let (pre, k) = LIN
+                .iter()
+                .enumerate()
+                .find_map(|(k, l)| Some((target.strip_suffix(l)?.strip_suffix('.')?, k)))
+                .expect("a module's name ends in a linear's");
+            let (group, b) = pre.rsplit_once('.').expect("a block's number");
+            let b: usize = b.parse().expect("a block's number");
+            if group != "blocks" {
+                let w = &mut s.refiner[b].w[k];
+                *w = park(e, &merge_plain(e, &Mat::W(w.clone()), patch)?, &mut s.owned)?;
+                continue;
+            }
+            let (mut down, mut up) = (patch.a.clone(), patch.b.clone());
+            if self.fused() {
+                // the product's rows are rotated and its sums unscaled: so are the LoRA's
+                down.chunks_exact_mut(patch.k).for_each(crate::models::moss::hadamard);
+                let o = PBASE + b * self.dims.pblock() + self.dims.pfield(["sqkv", "sout", "sfc1", "sfc2"][k]);
+                for (row, ws) in up.chunks_exact_mut(patch.r).zip(&p[o..o + patch.n]) {
+                    row.iter_mut().for_each(|v| *v /= ws);
+                }
+            }
+            let mut store = |v: &[f32], shape: [usize; 2]| -> Result<Weight> {
+                let t = ops::cast(e, &Tensor::from_f32(&e.dev, shape, v)?, DType::BF16)?;
+                park(e, &t, &mut s.owned)
+            };
+            s.sides[b][k].push(Side {
+                down: store(&down, [patch.r, patch.k])?,
+                up: store(&up, [patch.n, patch.r])?,
+            });
+        }
+        Ok(s)
+    }
+
+    /// Block b's parked weights, its LoRAs' among them.
+    fn block_weights(&self, b: usize) -> Vec<Weight> {
+        let sides = self.sides.get(b).into_iter().flatten().flatten();
+        let mut v = self.blocks.weights(b);
+        v.extend(sides.flat_map(|s| [s.down.clone(), s.up.clone()]));
+        v
+    }
+
+    fn all_weights(&self) -> Vec<Weight> {
+        (0..self.blocks.len()).flat_map(|b| self.block_weights(b)).collect()
+    }
+
+    /// Block b's product `l` of the rows `x`: int8 sums, or F32 from a shared linear.
+    fn product(&self, e: &Engine, b: usize, l: usize, x: &Tensor) -> Result<Tensor> {
+        let c = match &self.blocks {
+            Blocks::Fused(bs) => ops::matmul(e, x, &bs[b][l], Precision::F32)?,
+            Blocks::Shared(bs) => bs[b][l].mm(e, x)?,
+        };
+        for side in self.sides.get(b).map_or(&[][..], |s| &s[l]) {
+            side.add(e, x, &c)?;
+        }
+        Ok(c)
     }
 
     /// This model with attention `mode` in its DiT (the Attention node): a copy sharing its weights, its residency its
@@ -820,15 +966,12 @@ impl Sampler {
         // rows a .. a + n of k values each in a buffer
         let at = |t: &Tensor, k: usize, a: usize, n: usize| t.prefix([s, k])?.slice0(a, n);
         let at_once = w.rows.heads.min(heads);
-        let _pass = self.dit_res.stream(&e.weights, self.blocks.all())?;
+        let _pass = self.dit_res.stream(&e.weights, self.all_weights())?;
         let stream = _pass.is_some();
         for b in 0..nb {
             let po = |tag: &str| (b * pb + PBASE + dims.pfield(tag)) as u32;
             let mo = |part: &Part, c: usize| (b * mb + part.base + c * d) as u32;
-            let product = |l: usize, x: &Tensor| match &self.blocks {
-                Blocks::Fused(bs) => ops::matmul(e, x, &bs[b][l], Precision::F32),
-                Blocks::Shared(bs) => bs[b][l].mm(e, x),
-            };
+            let product = |l: usize, x: &Tensor| self.product(e, b, l, x);
             for q in &all {
                 fx(
                     e,
@@ -967,7 +1110,7 @@ impl Sampler {
                 }
             }
             if stream {
-                for wt in self.blocks.weights(b) {
+                for wt in self.block_weights(b) {
                     e.weights.drop_gpu(&wt)?;
                 }
             }
@@ -1059,7 +1202,7 @@ impl Sampler {
 
     /// Puts parked DiT weights on the GPU until `evict` (a no-op if they are there).
     pub fn make_resident(&self, e: &Engine) -> Result<()> {
-        self.dit_res.make_resident(&e.weights, self.blocks.all()).map(|_| ())
+        self.dit_res.make_resident(&e.weights, self.all_weights()).map(|_| ())
     }
 
     /// Takes resident parked DiT weights off the GPU (a no-op if they are not there).

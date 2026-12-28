@@ -113,18 +113,30 @@ pub fn conv2d_scratch(
         }
     }
     if let Some(b) = b {
-        let f = e.dev.function(&CONV, "bias_ch_f32")?;
-        let (op, bp, hw, n) = (o.ptr(), b.ptr(), p as u64, (cout * p) as u64);
-        launch(
-            &e.dev,
-            &f,
-            (blocks_for(cout * p), 1, 1),
-            256,
-            0,
-            &mut [arg(&op), arg(&bp), arg(&hw), arg(&n)],
-        )?;
+        add_channels(e, &o, b)?;
     }
     Ok(o)
+}
+
+/// x[c] += b[c], in place, for F32 [C, H, W] and a value a channel.
+pub fn add_channels(e: &Engine, x: &Tensor, b: &Tensor) -> Result<()> {
+    let (c, h, w) = dims(x, "add_channels")?;
+    ensure!(
+        b.dt == DType::F32 && b.numel() == c,
+        "add_channels: {:?} {:?} for {c} channels",
+        b.dt,
+        b.shape
+    );
+    let f = e.dev.function(&CONV, "bias_ch_f32")?;
+    let (op, bp, hw, n) = (x.ptr(), b.ptr(), (h * w) as u64, (c * h * w) as u64);
+    launch(
+        &e.dev,
+        &f,
+        (blocks_for(c * h * w), 1, 1),
+        256,
+        0,
+        &mut [arg(&op), arg(&bp), arg(&hw), arg(&n)],
+    )
 }
 
 /// GroupNorm over `groups` groups of channels, with per-channel scale and shift, then SiLU if `silu`.

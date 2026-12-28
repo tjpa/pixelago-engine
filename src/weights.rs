@@ -1002,10 +1002,14 @@ fn reserve(total: u64) -> u64 {
 }
 
 /// The system's memory: (available, total), in bytes (Linux's /proc/meminfo, Windows' GlobalMemoryStatusEx: the
-/// figures the engine reports as its machine's load).
+/// figures the engine reports as its machine's load), or what a limit on this process leaves of it.
 fn host_memory() -> Option<(u64, u64)> {
     let (used, total) = crate::system::memory()?;
-    Some((total.saturating_sub(used), total))
+    let free = total.saturating_sub(used);
+    Some(match crate::system::memory_limit() {
+        Some((left, limit)) => (free.min(left), total.min(limit)),
+        None => (free, total),
+    })
 }
 
 fn unhold_in(sh: &Shared, id: usize) -> Result<()> {

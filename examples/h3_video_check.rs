@@ -2,13 +2,16 @@
 //! refined text, single calls on the recorded inputs, a whole sampling from the recorded noise, the frames decoded from
 //! the recorded latent, and the sound.
 //! Usage: h3_video_check <recording dir> <video model> <video VAE> <audio VAE> [part ...]
-//! (parts: calls, sample, video, audio; all of them without any)
+//! (parts: calls, sample, video, audio; all of them without any. For a recording with held frames also `frames`, their
+//! latents, and `te=<text encoder>`, what it sees of them and the prompt's states. `own` samples from these states and
+//! latents, not the recorded ones. `lora=<file>`: a LoRA the recording has.)
 use std::path::Path;
 use std::time::Instant;
 
 use pixelago_engine::models::minimax::audio_vae::AudioVae;
+use pixelago_engine::models::minimax::frame_encoder::FrameEncoder;
 use pixelago_engine::models::minimax::sampler::Sampler;
-use pixelago_engine::models::minimax::video::{SHIFT, VideoShape, noise, split};
+use pixelago_engine::models::minimax::video::{Cond, Held, SHIFT, VideoShape, noise, prompt_ids, split};
 use pixelago_engine::models::minimax::video_vae::VideoVae;
 use pixelago_engine::sampling::schedule::{ModelSampling, schedule};
 use pixelago_engine::sampling::solvers::{self, Pred};
@@ -31,6 +34,10 @@ fn error(got: &[f32], want: &[f32]) -> f64 {
     (n / d).sqrt()
 }
 
+fn norm(v: &[f32]) -> f64 {
+    v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt()
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
@@ -48,19 +55,187 @@ fn main() {
     };
     let sync = || e.dev.synchronize().unwrap();
     let up = |v: &[f32], s: &[usize]| Tensor::from_f32(&e.dev, s.to_vec(), v).unwrap();
+    let pictures = (0..2).take_while(|i| dir.join(format!("key{i}.f32")).exists()).count();
+    let (w, h) = (num("width"), num("height"));
+    // (the tag of a picture's rows, its opening and closing tokens among them, is 0)
+    let mut spans: Vec<(usize, usize)> = vec![];
+    if pictures > 0 {
+        for (i, tag) in read(dir, "tags").iter().enumerate() {
+            match spans.last_mut() {
+                _ if *tag != 0.0 => {}
+                Some((at, n)) if *at + *n == i => *n += 1,
+                _ => spans.push((i, 1)),
+            }
+        }
+        println!("pictures' rows: {spans:?}");
+    }
+    let mut held: Vec<Held> = (0..pictures)
+        .map(|i| Held {
+            // (two are the first and last frames; one alone is taken as the first)
+            frame: if i == 0 { 0 } else { frames - 1 },
+            latent: up(&read(dir, &format!("key{i}")), &[24, 1, shape.h, shape.w]),
+        })
+        .collect();
+    let mut text = pictures.gt(&0).then(|| read(dir, "cond"));
+    if a[5..].iter().any(|p| p == "frames") {
+        let enc = FrameEncoder::load(&e, &a[3]).unwrap();
+        for (i, k) in held.iter_mut().enumerate() {
+            let t = Instant::now();
+            let own = enc.encode(&e, &read(dir, &format!("pic{i}")), w, h).unwrap();
+            println!(
+                "frame {i}'s latent: {:.3e} in {:.2} s",
+                error(&own.to_f32().unwrap(), &read(dir, &format!("key{i}"))),
+                t.elapsed().as_secs_f64()
+            );
+            if a[5..].iter().any(|p| p == "own") {
+                k.latent = own;
+            }
+        }
+        peak("encoding frames");
+    }
+    if let Some(te) = a[5..].iter().find_map(|p| p.strip_prefix("te=")) {
+        use pixelago_engine::models::minimax::te::TextEncoder;
+        let te = TextEncoder::load(&e, te).unwrap();
+        let tower = te.vision(&e).unwrap();
+        let mut seen = vec![];
+        for i in 0..pictures {
+            let s = tower
+                .see(&e, &read(dir, &format!("pic{i}")), w, h, &mut |_, _| Ok(()))
+                .unwrap();
+            let ds: Vec<String> = (s.deepstack.iter().enumerate())
+                .map(|(j, d)| {
+                    format!(
+                        "{:.2e}",
+                        error(&d.to_f32().unwrap(), &read(dir, &format!("see{i}_ds{j}")))
+                    )
+                })
+                .collect();
+            let rows = error(&s.tokens.to_f32().unwrap(), &read(dir, &format!("see{i}")));
+            println!("picture {i} seen: {rows:.3e}, deepstack {ds:?}");
+            // (H3_SEEN: what the recorded run saw, each value moved by up to this share of it)
+            let s = match std::env::var("H3_SEEN") {
+                Ok(by) => {
+                    let by: f32 = by.parse().unwrap();
+                    let mut k = 1u32;
+                    let mut take = |name: String, like: &Tensor| {
+                        let v: Vec<f32> = (read(dir, &name).iter())
+                            .map(|v| {
+                                k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+                                v * (1.0 + by * (k as f32 / 2f32.powi(31) - 1.0))
+                            })
+                            .collect();
+                        up(&v, &like.shape.0)
+                    };
+                    let tokens = take(format!("see{i}"), &s.tokens);
+                    let deepstack = (s.deepstack.iter().enumerate())
+                        .map(|(j, d)| take(format!("see{i}_ds{j}"), d))
+                        .collect();
+                    pixelago_engine::models::qwen3::vision::Seen {
+                        tokens,
+                        deepstack,
+                        grid: s.grid,
+                    }
+                }
+                Err(_) => s,
+            };
+            seen.push(s);
+        }
+        drop(tower);
+        let tok = pixelago_engine::tokenizer::Source::Qwen3.load().unwrap();
+        let ids = prompt_ids(&tok, m["prompt"].as_str().unwrap(), pictures).unwrap();
+        let want: Vec<i64> = m["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let same = ids.len() == want.len() && ids.iter().zip(&want).all(|(a, b)| *b == -1 || *a as i64 == *b);
+        println!("tokens the same: {same}");
+        let t = Instant::now();
+        let (own, at) = te.encode_pictures(&e, &ids, &seen).unwrap();
+        let own = own.to_f32().unwrap();
+        println!(
+            "text states: {:.3e} in {:.1} s; rows as recorded: {}",
+            error(&own, &read(dir, "cond")),
+            t.elapsed().as_secs_f64(),
+            Cond::with_frames(up(&[0.0], &[1]), &at, vec![]).pictures == spans
+        );
+        // (row by row, the middle one of each kind: a few rows are much larger than the rest)
+        let want = read(dir, "cond");
+        let mut by: [Vec<f64>; 2] = [vec![], vec![]];
+        for (i, (g, w)) in own.chunks(5120).zip(want.chunks(5120)).enumerate() {
+            if std::env::var("H3_ROWS").is_ok() && error(g, w) > 0.05 {
+                println!(
+                    "  row {i}: {:.3} (size {:.1}, recorded {:.1})",
+                    error(g, w),
+                    norm(g),
+                    norm(w)
+                );
+            }
+            by[spans.iter().any(|(at, n)| (*at..at + n).contains(&i)) as usize].push(error(g, w));
+        }
+        for (name, v) in ["text", "picture"].iter().zip(&mut by) {
+            v.sort_by(f64::total_cmp);
+            if let (Some(mid), Some(worst)) = (v.get(v.len() / 2), v.last()) {
+                println!("  {name} rows: {mid:.3e} in the middle, {worst:.3e} at worst");
+            }
+        }
+        if a[5..].iter().any(|p| p == "own") {
+            text = Some(own);
+        }
+        drop(te);
+        peak("the text encoder");
+    }
     if on("calls") || on("sample") {
-        let mut sm = Sampler::load(&e, &a[2]).unwrap();
+        let lora = a[5..].iter().find_map(|p| p.strip_prefix("lora="));
+        let mut sm = match lora {
+            // (`park`: streamed, for a GPU the model does not fit on)
+            None if a[5..].iter().any(|p| p == "park") => {
+                Sampler::load_as(&e, &a[2], Residency::Park, Residency::Park).unwrap()
+            }
+            None => Sampler::load(&e, &a[2]).unwrap(),
+            Some(l) => {
+                let base = Sampler::load_as(&e, &a[2], Residency::Park, Residency::Park).unwrap();
+                let t = Instant::now();
+                let m = base.with_lora(&e, l, 1.0).unwrap();
+                println!("LoRA on in {:.1} s", t.elapsed().as_secs_f64());
+                // (room for the model, its LoRA and the refiner's weights, which are fetched as they are used)
+                e.weights.set_budget(27 << 30);
+                // (how much of the recording's change to the refined text the LoRA's is: 1 along it, 0 across it)
+                let rows = read(dir, "cond");
+                let rows = up(&rows, &[rows.len() / 5120, 5120]);
+                let [with, without] = [&m, &base].map(|m| m.refine(&e, &rows).unwrap().to_f32().unwrap());
+                let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+                for ((w, o), r) in with.iter().zip(&without).zip(&read(dir, "refined")) {
+                    let (x, y) = ((w - o) as f64, (r - o) as f64);
+                    (ab, aa, bb) = (ab + x * y, aa + x * x, bb + y * y);
+                }
+                println!(
+                    "refined text's change: {:.3} of the recording's size, {:.3} along it",
+                    (aa / bb).sqrt(),
+                    ab / (aa * bb).sqrt()
+                );
+                m.make_resident(&e).unwrap();
+                m
+            }
+        };
         if a[5..].iter().any(|x| x == "fp16") {
             sm = sm.with_attention(pixelago_engine::ops::AttnMode::Fp16);
         }
         e.weights.ready().unwrap();
-        let text = read(dir, "cond");
-        let txt = sm.refine(&e, &up(&text, &[text.len() / 5120, 5120])).unwrap();
+        let text = text.unwrap_or_else(|| read(dir, "cond"));
+        let cond = Cond {
+            text: up(&text, &[text.len() / 5120, 5120]),
+            pictures: spans,
+            held,
+        };
+        let refined = sm.refine(&e, &cond.text).unwrap();
         println!(
             "refined text: {:.3e}",
-            error(&txt.to_f32().unwrap(), &read(dir, "refined"))
+            error(&refined.to_f32().unwrap(), &read(dir, "refined"))
         );
-        let run = sm.video_run(&e, &txt, shape).unwrap();
+        let prompt = sm.video_prompt(&e, &cond, &shape, num("seed") as u64).unwrap();
+        let run = sm.video_run(&e, &prompt, shape).unwrap();
         let steps = num("steps");
         if on("calls") {
             for i in [0, steps / 2, steps - 1] {

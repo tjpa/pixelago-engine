@@ -284,6 +284,7 @@ pub const RESOLVED: &[Resolved] = &[
     Resolved::new("LoadVAE·MiniMax-H3 Audio", "LoadVAE", crate::formats::MINIMAX_AUDIO),
     Resolved::new("Attention·MiniMax-H3 Video", "Attention", crate::formats::MINIMAX_VIDEO),
     Resolved::new("Sample·MiniMax-H3 Video", "Sample", crate::formats::MINIMAX_VIDEO),
+    Resolved::new("Lora·MiniMax-H3 Video", "Lora", crate::formats::MINIMAX_VIDEO),
     Resolved::new(
         "EmptyVideoLatent·MiniMax-H3 Video",
         "EmptyVideoLatent",
@@ -830,6 +831,11 @@ fn video_nodes(names: [&'static str; 3], p: &Ports, audio_vae: u32) -> Vec<Kind>
                 ("text_encoder", wire(p.text_encoder)),
                 ("prompt", Spec::Text),
                 ("prompt_text", text_wire()),
+                // (the video's size and length, and its VAE: for the frames held)
+                ("latent", optional(p.latent)),
+                ("vae", optional(p.vae)),
+                ("first_frame", optional(PORT_IMAGE)),
+                ("last_frame", optional(PORT_IMAGE)),
             ],
             vec![("conditioning", p.conditioning)],
         ),
@@ -1068,6 +1074,7 @@ pub fn catalog() -> Vec<Kind> {
         Settings::Guided,
     ));
     v.push(attention_node(r("Attention", MINIMAX_VIDEO), PORT_H3V_DIFFUSION));
+    v.push(lora_node(r("Lora", MINIMAX_VIDEO), PORT_H3V_DIFFUSION));
     v.extend(video_nodes(video(MINIMAX_VIDEO), &H3V_PORTS, PORT_H3_AUDIO_VAE));
     for (f, p) in [(MINIMAX_VIDEO, PORT_H3V_VAE), (MINIMAX_AUDIO, PORT_H3_AUDIO_VAE)] {
         v.push(kind(r("LoadVAE", f), vec![("file", Spec::Text)], vec![("vae", p)]));
@@ -1348,7 +1355,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeVideo" => (
             "Encode video prompt",
             "Conditioning",
-            "A video's prompt as conditioning, for the text encoder's model. Describe what happens and what is heard.",
+            "A video's prompt as conditioning, for the text encoder's model. Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both.",
         ),
         "EmptyVideoLatent" => (
             "Empty video latent",
@@ -1711,6 +1718,24 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("EncodeText" | "EncodeEdit" | "EncodeVideo", "prompt_text") => {
             u.label = Some("prompt (wired)".into());
             u.help = Some("Optional: a text wired in (Generate text's, say) is the prompt instead.".into());
+        }
+        ("EncodeVideo", "first_frame") => {
+            u.label = Some("first frame".into());
+            u.help = Some("Optional: the image the video starts from. It is stretched to the video's size.".into());
+        }
+        ("EncodeVideo", "last_frame") => {
+            u.label = Some("last frame".into());
+            u.help = Some("Optional: the image the video ends on. It is cut to the video's shape.".into());
+        }
+        ("EncodeVideo", "latent") => {
+            u.needed_with = vec!["first_frame".into(), "last_frame".into()];
+            u.help = Some(
+                "For a first or last frame: the latent the sampler takes, for the video's size and length.".into(),
+            );
+        }
+        ("EncodeVideo", "vae") => {
+            u.needed_with = vec!["first_frame".into(), "last_frame".into()];
+            u.help = Some("For a first or last frame: the video VAE, which encodes it.".into());
         }
         ("GenerateText", "prompt") => {
             u.multiline = true;

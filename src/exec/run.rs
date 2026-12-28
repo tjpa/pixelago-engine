@@ -437,6 +437,8 @@ impl Node<'_> {
             Op::EmptyLatentFLUX2Klein => self.empty_latent_klein(),
             Op::SampleFLUX2Klein => self.sample_klein(),
             Op::EncodeTextMinimax => self.encode_text_minimax(),
+            Op::LoraMinimaxVideo => self.lora_minimax_video(),
+            Op::EncodeVideoMinimax => self.encode_video_minimax(),
             Op::EmptyLatentMinimax => self.empty_latent_minimax(),
             Op::SampleMinimax => self.sample_minimax(),
             Op::DecodeMinimax => self.decode_minimax(),
@@ -2159,13 +2161,7 @@ impl Node<'_> {
         let Some(Value::TextEncoder(te)) = self.a.wire("text_encoder")? else {
             return Err(bad("Encode text: no text encoder".into()));
         };
-        let prompt = self.a.text_or("prompt")?;
-        let ids = self
-            .tok
-            .encode(prompt.as_str(), false)
-            .map_err(|err| bad(format!("tokenizer: {err}")))?
-            .get_ids()
-            .to_vec();
+        let ids = crate::models::minimax::video::prompt_ids(self.tok, &self.a.text_or("prompt")?, 0)?;
         Ok(vec![Value::Conditioning(te.encode(self.e, &ids)?)])
     }
 
@@ -2215,6 +2211,15 @@ impl Node<'_> {
 
     // ---- MiniMax-H3's video ----
 
+    fn lora_minimax_video(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Diffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let strength = self.a.num("strength")? as f32 / 100.0;
+        let dit = dit.with_lora(self.e, self.model_file("lora")?, strength)?;
+        Ok(vec![Value::Diffusion(Arc::new(dit))])
+    }
+
     fn load_minimax_video_vae(&mut self) -> Result<Vec<Value>> {
         Ok(vec![Value::VideoVae(Arc::new(
             crate::models::minimax::video_vae::VideoVae::load(self.e, self.model_file("file")?, Residency::Park)?,
@@ -2225,6 +2230,56 @@ impl Node<'_> {
         Ok(vec![Value::AudioVae(Arc::new(
             crate::models::minimax::audio_vae::AudioVae::load(self.model_file("file")?)?,
         ))])
+    }
+
+    /// The prompt with the frames held: each picture scaled to the video's size, seen by the text encoder's vision
+    /// tower and encoded by the video VAE.
+    fn encode_video_minimax(&mut self) -> Result<Vec<Value>> {
+        use crate::models::minimax::{frame_encoder::FrameEncoder, video};
+        let (a, e) = (&self.a, self.e);
+        let Some(Value::TextEncoder(te)) = a.wire("text_encoder")? else {
+            return Err(bad("Encode video prompt: no text encoder".into()));
+        };
+        let prompt = a.text_or("prompt")?;
+        let (first, last) = (a.wire("first_frame")?, a.wire("last_frame")?);
+        let cond = if first.is_none() && last.is_none() {
+            video::Cond::text(te.encode(e, &video::prompt_ids(self.tok, &prompt, 0)?)?)
+        } else {
+            let (Some(Value::VideoLatent(lat)), Some(Value::VideoVae(vae))) = (a.wire("latent")?, a.wire("vae")?)
+            else {
+                return Err(bad(
+                    "Encode video prompt: a first or last frame needs the latent and the VAE".into(),
+                ));
+            };
+            let s = video::VideoShape::of_latent(&lat.video, &lat.audio)?;
+            let (w, h) = (s.w * 16, s.h * 16);
+            let mut pictures = Vec::new();
+            for (v, frame, cut) in [(first, 0, false), (last, lat.frames - 1, true)] {
+                if let Some(Value::Image { rgb, w: pw, h: ph, .. }) = v {
+                    pictures.push((frame, video::to_canvas(rgb, *pw as usize, *ph as usize, w, h, cut)));
+                }
+            }
+            // (one after the other, so only one of the tower and the encoder is on the GPU at a time)
+            let mut held = Vec::new();
+            {
+                let enc = FrameEncoder::load(e, &vae.path)?;
+                for (frame, px) in &pictures {
+                    held.push(video::Held {
+                        frame: *frame,
+                        latent: enc.encode(e, px, w, h)?,
+                    });
+                }
+            }
+            let seen = {
+                let tower = te.vision(e)?;
+                let see = |(_, px): &(usize, Vec<f32>)| tower.see(e, px, w, h, &mut |_, _| Ok(()));
+                pictures.iter().map(see).collect::<Result<Vec<_>>>()?
+            };
+            let ids = video::prompt_ids(self.tok, &prompt, seen.len())?;
+            let (text, spans) = te.encode_pictures(e, &ids, &seen)?;
+            video::Cond::with_frames(text, &spans, held)
+        };
+        Ok(vec![Value::VideoConditioning(Arc::new(cond))])
     }
 
     fn empty_video_latent_minimax(&mut self) -> Result<Vec<Value>> {
@@ -2265,17 +2320,23 @@ impl Node<'_> {
     fn sample_minimax_video(&mut self) -> Result<Vec<Value>> {
         use crate::models::minimax::video;
         let (a, e) = (&self.a, self.e);
-        let (Some(Value::Diffusion(dit)), Some(Value::Conditioning(pos)), Some(Value::VideoLatent(lat0))) =
+        let (Some(Value::Diffusion(dit)), Some(Value::VideoConditioning(pos)), Some(Value::VideoLatent(lat0))) =
             (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
         else {
             return Err(bad("Sample: missing inputs".into()));
         };
         let cfg = a.num("cfg")? as f32 / 100.0;
-        let neg = match a.wire("negative")? {
-            Some(Value::Conditioning(c)) if cfg != 1.0 => Some(dit.refine(e, c)?),
+        let shape = video::VideoShape::of_latent(&lat0.video, &lat0.audio)?;
+        let seed = a.num("seed")? as u64;
+        for c in [Some(pos), wired_video_cond(a.wire("negative")?)].into_iter().flatten() {
+            if let Some(why) = c.misfit(&shape) {
+                return Err(bad(format!("Sample: {why}")));
+            }
+        }
+        let neg = match wired_video_cond(a.wire("negative")?) {
+            Some(c) if cfg != 1.0 => Some(dit.video_prompt(e, c, &shape, seed)?),
             _ => None,
         };
-        let shape = video::VideoShape::of_latent(&lat0.video, &lat0.audio)?;
         let (kind, sig) = sampler_and_schedule(
             a.choice("sampler")?,
             a.choice("scheduler")?,
@@ -2285,13 +2346,12 @@ impl Node<'_> {
             a.num("steps")? as usize,
             0,
         )?;
-        let seed = a.num("seed")? as u64;
         let x = video::noise(e, &shape, seed)?;
         if !start_latent(e, &x, &video::join(e, &lat0.video, &lat0.audio, &shape)?, &sig)? {
             return Ok(vec![Value::VideoLatent(lat0.clone())]);
         }
         let g = video::Guidance {
-            cond: &dit.refine(e, pos)?,
+            cond: &dit.video_prompt(e, pos, &shape, seed)?,
             uncond: neg.as_ref(),
             cfg,
         };
@@ -2999,5 +3059,13 @@ mod tests {
         assert_eq!(decode_tile(512, 16), 32);
         assert_eq!(decode_tile(512, 8), 64);
         assert_eq!(decode_tile(-1, 8), 0);
+    }
+}
+
+/// The video conditioning on a wire.
+fn wired_video_cond(v: Option<&Value>) -> Option<&Arc<crate::models::minimax::video::Cond>> {
+    match v {
+        Some(Value::VideoConditioning(c)) => Some(c),
+        _ => None,
     }
 }

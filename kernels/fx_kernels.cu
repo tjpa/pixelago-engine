@@ -251,7 +251,8 @@ extern "C" __global__ void __launch_bounds__(128) fx_qkv(float* cc, float* P, fl
 
 // tq: one of the text encoder's q, k, v, one block of 128 threads a (row, head): dequantize (weight scales at
 // P[woff + head * 128 + j]); if norm, RMS-normalize over the head (eps) times P[noff + j], then RoPE on the pairs
-// (j, j + 64), angle row * invf[j]; head-major output o[(head * s + row) * 128 + j]. p: nc, nh, s, eps, norm, woff, noff
+// (j, j + 64), angle row * invf[j], or with own the row's own angles invf[row * 64 + j] (a prompt with pictures);
+// head-major output o[(head * s + row) * 128 + j]. p: nc, nh, s, eps, norm, woff, noff, own
 extern "C" __global__ void __launch_bounds__(128) fx_tq(float* cc, float* P, float* xs, float* invf, float* o, float* a5, Px p) {
   __shared__ float y[128];
   __shared__ float red[4];
@@ -269,7 +270,7 @@ extern "C" __global__ void __launch_bounds__(128) fx_tq(float* cc, float* P, flo
   y[j] = (f * inv) * P[noff + j];
   __syncthreads();
   if (j < 64) {
-    float ang = (float)r * invf[j];
+    float ang = p.v[7] ? invf[(long long)r * 64 + j] : (float)r * invf[j];
     float cs = cosf(ang), sn = sinf(ang), a = y[j], b = y[j + 64];
     o[ob + j] = a * cs - b * sn;
     o[ob + j + 64] = b * cs + a * sn;

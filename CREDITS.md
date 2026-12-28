@@ -115,10 +115,10 @@ it matches the model's weights.
 - MiniMax-H3-Image and its ViT VAE (`src/models/minimax/`), and its prompt expander (run by `src/models/qwen35/`): MiniMax
   (github.com/MiniMax-AI/MiniMax-H3-Image, MiniMax-H3-Image Community License Agreement).
 - MiniMax-H3's video model, with its video VAE and audio VAE (`src/models/minimax/video.rs`, `video_vae.rs`,
-  `audio_vae.rs`, `kernels/h3v.cu`): MiniMax. The audio VAE's decoder is of BigVGAN's design: Sang-gil Lee, Wei Ping,
+  `audio_vae.rs`, `frame_encoder.rs`, `kernels/h3v.cu`): MiniMax. The audio VAE's decoder is of BigVGAN's design: Sang-gil Lee, Wei Ping,
   Boris Ginsburg, Bryan Catanzaro, Sungroh Yoon, "BigVGAN: A Universal Neural Vocoder with Large-Scale Training", 2023
   (github.com/NVIDIA/BigVGAN, MIT). How the sound is carried on the video's noise schedule, so that one sampler takes
-  both, was learnt from ComfyUI (GPL-3.0).
+  both, and how the first and last frames are fitted to the video and held in it, were learnt from ComfyUI (GPL-3.0).
 - The Wan 2.1 VAE (`src/models/wan/`, Krea 2's latents and, in its RGBA form at /16, Qwen-Image 2.1's): Team Wan,
   Alibaba, "Wan: Open and Advanced Large-Scale Video Generative Models", 2025 (github.com/Wan-Video/Wan2.1,
   Apache-2.0).

@@ -170,7 +170,7 @@ pub fn fx(e: &Engine, id: Fx, arrays: [Option<&Tensor>; 6], rows: u32, params: &
             need[0] = r * v[0];
             need[1] = (v[5] + v[1] * 128).max(v[6] + 128);
             need[2] = r;
-            need[3] = 64;
+            need[3] = if v[7] != 0 { r * 64 } else { 64 };
             need[4] = v[1] * v[2] * 128;
             gy = v[1] as u32;
             block = 128;

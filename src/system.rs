@@ -37,6 +37,47 @@ pub(crate) fn memory() -> Option<(u64, u64)> {
     Some((total.saturating_sub(avail), total))
 }
 
+/// The memory (available, total), bytes, a limit on this process's control group leaves it: a container's, or a
+/// systemd scope's with MemoryMax. The tightest of the group's and those it is in; None without one.
+#[cfg(not(windows))]
+pub(crate) fn memory_limit() -> Option<(u64, u64)> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let own = root.join(own);
+    let read = |dir: &std::path::Path, name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    own.ancestors()
+        .take_while(|d| d.starts_with(root))
+        .filter_map(|d| {
+            limit_leaves(
+                &read(d, "memory.max")?,
+                &read(d, "memory.current")?,
+                &read(d, "memory.stat")?,
+            )
+        })
+        .min()
+}
+
+/// What a control group's `memory.max` leaves, given its other files: file pages it holds count as free, as the kernel
+/// drops them first.
+#[cfg(not(windows))]
+fn limit_leaves(max: &str, current: &str, stat: &str) -> Option<(u64, u64)> {
+    let max: u64 = max.trim().parse().ok()?;
+    let used: u64 = current.trim().parse().ok()?;
+    let files: u64 = stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(k, _)| matches!(*k, "inactive_file" | "active_file"))
+        .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+        .sum();
+    Some((max.saturating_sub(used.saturating_sub(files)), max))
+}
+
+#[cfg(windows)]
+pub(crate) fn memory_limit() -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(windows)]
 use win::cpu_times;
 #[cfg(windows)]
@@ -254,5 +295,16 @@ mod tests {
         if let (Some(u), Some(t)) = (st.vram_used, st.vram_total) {
             assert!(u <= t);
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod limit_tests {
+    #[test]
+    fn a_memory_limit_counts_file_pages_as_free() {
+        let stat = "anon 100\nfile 700\ninactive_file 200\nactive_file 50\nshmem 450\n";
+        assert_eq!(super::limit_leaves("1000\n", "900\n", stat), Some((350, 1000)));
+        assert_eq!(super::limit_leaves("max\n", "900\n", stat), None);
+        assert_eq!(super::limit_leaves("800\n", "1200\n", ""), Some((0, 800)));
     }
 }

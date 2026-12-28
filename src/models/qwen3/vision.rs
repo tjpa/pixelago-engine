@@ -350,10 +350,14 @@ pub struct Vision {
 }
 
 impl Vision {
-    /// The tower of a Qwen3-VL file (under `model.visual.`), loaded to the GPU.
+    /// The tower of a Qwen3-VL file (under `model.visual.`, or MiniMax-H3's `visual.`), loaded to the GPU.
     pub fn load(e: &Engine, path: impl AsRef<Path>) -> Result<Vision> {
         let ck = Checkpoint::open(path)?;
-        let pre = "model.visual";
+        let pre = if ck.tensors.contains_key("visual.patch_embed.proj.weight") {
+            "visual"
+        } else {
+            "model.visual"
+        };
         let pw = ck.get(&format!("{pre}.patch_embed.proj.weight"))?.shape.clone();
         ensure!(
             pw.len() == 5 && pw[1..] == [3, 2, PATCH, PATCH],

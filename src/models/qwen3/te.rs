@@ -71,7 +71,10 @@ pub const IDEOGRAM_TAPS: [usize; 13] = [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 
 const TEMPLATE_IDEOGRAM: (&str, &str) = ("<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n");
 const TEMPLATE_IDEOGRAM_REFS: (&str, &str) = ("<|im_start|>user\n", "<|im_end|>\n");
 const IM_START: u32 = 151_644;
-const IMAGE_PAD: u32 = 151_655;
+pub(crate) const IMAGE_PAD: u32 = 151_655;
+/// The tokens that open and close a picture's rows.
+pub(crate) const VISION_START: u32 = 151_652;
+pub(crate) const VISION_END: u32 = 151_653;
 /// Qwen-Image Edit's template, which Krea 2's encode with pictures uses.
 const TEMPLATE_EDIT: (&str, &str) = (
     "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, \
@@ -82,14 +85,14 @@ const TEMPLATE_EDIT: (&str, &str) = (
 );
 
 /// A prompt's pictures, where each picture's tokens are (first row, count), and the position offset after them.
-pub(super) type PictureRows = (Pictures, Vec<(usize, usize)>, f32);
+pub(crate) type PictureRows = (Pictures, Vec<(usize, usize)>, f32);
 
 /// A prompt's pictures, ready for the language model: the expanded embeddings, each row's RoPE angles, and each
 /// picture's first row with its deepstack rows (one a layer).
-pub(super) struct Pictures {
-    pub(super) x: Tensor,
-    pub(super) ang: Tensor,
-    pub(super) spans: Vec<(usize, Vec<Tensor>)>,
+pub(crate) struct Pictures {
+    pub(crate) x: Tensor,
+    pub(crate) ang: Tensor,
+    pub(crate) spans: Vec<(usize, Vec<Tensor>)>,
 }
 /// RoPE's base for Qwen3-VL (its text positions all on one axis, so its interleaved MRoPE is plain RoPE).
 const THETA_VL: f64 = 5_000_000.0;
@@ -550,100 +553,19 @@ impl TextEncoder {
         Ok((out, slots))
     }
 
-    /// The rows of token ids with pictures the vision tower has seen: the expanded embeddings (each picture's tokens
-    /// in place of its pad), each row's RoPE angles (Qwen2-VL's three-axis positions, interleaved), and each picture's
-    /// deepstack rows; each picture's span (its first row and its tokens); and how far the positions after the last
-    /// picture run from the rows (a row j after it is at position j + that).
+    /// `picture_rows` of its file.
     pub(super) fn picture_rows(
         &self,
         e: &Engine,
         ids: &[u32],
         seen: &[crate::models::qwen3::vision::Seen],
     ) -> Result<PictureRows> {
-        let d = self.d;
-        // where each picture's tokens go in the expanded sequence
-        let mut spans = Vec::with_capacity(seen.len());
-        let mut t = 0;
-        let mut k = 0;
-        for id in ids {
-            if *id == IMAGE_PAD && k < seen.len() {
-                let n = seen[k].tokens.shape.dims2("image tokens")?[0];
-                spans.push((t, n));
-                t += n;
-                k += 1;
-            } else {
-                t += 1;
-            }
-        }
-        ensure!(
-            k == seen.len(),
-            "text encoder: {} images for {k} image tokens",
-            seen.len()
-        );
-        // the embeddings, each picture's tokens in place of its pad
-        let text = embed(e, &self.ck, &self.pre, ids, d)?;
-        let x = Tensor::alloc(&e.dev, DType::F32, [t, d])?;
-        let (mut at, mut k) = (0, 0);
-        for (i, id) in ids.iter().enumerate() {
-            if *id == IMAGE_PAD && k < seen.len() {
-                let n = spans[k].1;
-                ops::copy_cols(e, &seen[k].tokens, &x.slice0(at, n)?, 0)?;
-                at += n;
-                k += 1;
-            } else {
-                ops::copy_cols(e, &text.slice0(i, 1)?, &x.slice0(at, 1)?, 0)?;
-                at += 1;
-            }
-        }
-        // three-axis positions (Qwen2-VL's multimodal RoPE), then the interleaved angles
-        let mut pos = vec![[0f32; 3]; t];
-        for (i, p) in pos.iter_mut().enumerate() {
-            *p = [i as f32; 3];
-        }
-        let mut offset = 0f32;
-        for ((start, n), s) in spans.iter().zip(seen) {
-            let (gh, gw) = s.grid;
-            let len_max = gh.max(gw) as f32;
-            let (start_f, end) = (*start as f32, start + n);
-            for (j, p) in pos.iter_mut().enumerate().skip(end) {
-                *p = [start_f + len_max + offset + (j - end) as f32; 3];
-            }
-            for j in 0..*n {
-                let base = start_f + offset;
-                pos[start + j] = [base, base + (j / gw) as f32, base + (j % gw) as f32];
-            }
-            offset += len_max - *n as f32;
-        }
-        let invf: Vec<f32> = inv_freq(THETA_VL);
-        let mut ang = Vec::with_capacity(t * HD / 2);
-        for p in &pos {
-            for (j, f) in invf.iter().enumerate() {
-                // (T by default; H at 1, 4, .. 58; W at 2, 5, .. 59: rope_dims (24, 20, 20) interleaved)
-                let axis = if j < 60 && j % 3 == 1 {
-                    1
-                } else if j < 60 && j % 3 == 2 {
-                    2
-                } else {
-                    0
-                };
-                ang.push(p[axis] * f);
-            }
-        }
-        let pics = Pictures {
-            x,
-            ang: Tensor::from_f32(&e.dev, [t, HD / 2], &ang)?,
-            spans: spans
-                .iter()
-                .zip(seen)
-                .map(|(sp, s)| (sp.0, s.deepstack.clone()))
-                .collect(),
-        };
-        Ok((pics, spans, offset))
+        picture_rows(e, &self.ck, &self.pre, self.d, ids, seen)
     }
 
     /// The conditioning for token ids with pictures the vision tower has seen (`u`'s), and each picture's span (its
     /// first row in the whole sequence and its tokens).
-    fn encode_pictures(
+    pub(crate) fn encode_pictures(
         &self,
         e: &Engine,
         ids: &[u32],
@@ -906,7 +828,99 @@ pub fn qi21_start(ids: &[u32]) -> usize {
         .map_or(0, |(p, _)| p)
 }
 
-pub(super) fn embed(e: &Engine, ck: &Checkpoint, pre: &str, ids: &[u32], d: usize) -> Result<Tensor> {
+/// The rows of token ids with pictures the vision tower has seen: the expanded embeddings (each picture's tokens
+/// in place of its pad), each row's RoPE angles (Qwen2-VL's three-axis positions, interleaved), and each picture's
+/// deepstack rows; each picture's span (its first row and its tokens); and how far the positions after the last
+/// picture run from the rows (a row j after it is at position j + that).
+pub(crate) fn picture_rows(
+    e: &Engine,
+    ck: &Checkpoint,
+    pre: &str,
+    d: usize,
+    ids: &[u32],
+    seen: &[crate::models::qwen3::vision::Seen],
+) -> Result<PictureRows> {
+    // where each picture's tokens go in the expanded sequence
+    let mut spans = Vec::with_capacity(seen.len());
+    let mut t = 0;
+    let mut k = 0;
+    for id in ids {
+        if *id == IMAGE_PAD && k < seen.len() {
+            let n = seen[k].tokens.shape.dims2("image tokens")?[0];
+            spans.push((t, n));
+            t += n;
+            k += 1;
+        } else {
+            t += 1;
+        }
+    }
+    ensure!(
+        k == seen.len(),
+        "text encoder: {} images for {k} image tokens",
+        seen.len()
+    );
+    // the embeddings, each picture's tokens in place of its pad
+    let text = embed(e, ck, pre, ids, d)?;
+    let x = Tensor::alloc(&e.dev, DType::F32, [t, d])?;
+    let (mut at, mut k) = (0, 0);
+    for (i, id) in ids.iter().enumerate() {
+        if *id == IMAGE_PAD && k < seen.len() {
+            let n = spans[k].1;
+            ops::copy_cols(e, &seen[k].tokens, &x.slice0(at, n)?, 0)?;
+            at += n;
+            k += 1;
+        } else {
+            ops::copy_cols(e, &text.slice0(i, 1)?, &x.slice0(at, 1)?, 0)?;
+            at += 1;
+        }
+    }
+    // three-axis positions (Qwen2-VL's multimodal RoPE), then the interleaved angles
+    let mut pos = vec![[0f32; 3]; t];
+    for (i, p) in pos.iter_mut().enumerate() {
+        *p = [i as f32; 3];
+    }
+    let mut offset = 0f32;
+    for ((start, n), s) in spans.iter().zip(seen) {
+        let (gh, gw) = s.grid;
+        let len_max = gh.max(gw) as f32;
+        let (start_f, end) = (*start as f32, start + n);
+        for (j, p) in pos.iter_mut().enumerate().skip(end) {
+            *p = [start_f + len_max + offset + (j - end) as f32; 3];
+        }
+        for j in 0..*n {
+            let base = start_f + offset;
+            pos[start + j] = [base, base + (j / gw) as f32, base + (j % gw) as f32];
+        }
+        offset += len_max - *n as f32;
+    }
+    let invf: Vec<f32> = inv_freq(THETA_VL);
+    let mut ang = Vec::with_capacity(t * HD / 2);
+    for p in &pos {
+        for (j, f) in invf.iter().enumerate() {
+            // (T by default; H at 1, 4, .. 58; W at 2, 5, .. 59: rope_dims (24, 20, 20) interleaved)
+            let axis = if j < 60 && j % 3 == 1 {
+                1
+            } else if j < 60 && j % 3 == 2 {
+                2
+            } else {
+                0
+            };
+            ang.push(p[axis] * f);
+        }
+    }
+    let pics = Pictures {
+        x,
+        ang: Tensor::from_f32(&e.dev, [t, HD / 2], &ang)?,
+        spans: spans
+            .iter()
+            .zip(seen)
+            .map(|(sp, s)| (sp.0, s.deepstack.clone()))
+            .collect(),
+    };
+    Ok((pics, spans, offset))
+}
+
+pub(crate) fn embed(e: &Engine, ck: &Checkpoint, pre: &str, ids: &[u32], d: usize) -> Result<Tensor> {
     use crate::fileio::ReadAt;
     let emb = ck.get(&format!("{pre}embed_tokens.weight"))?;
     let f = std::fs::File::open(&ck.path)?;

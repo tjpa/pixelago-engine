@@ -14,7 +14,9 @@ use common::*;
 use pixelago_engine::formats::{MINIMAX, MINIMAX_AUDIO, MINIMAX_VIDEO, Part, recognise};
 use pixelago_engine::models::minimax::video::{self, VideoShape};
 use pixelago_engine::models::minimax::video_vae::VideoVae;
-use pixelago_engine::models::minimax::{audio_vae::AudioVae, sampler::Sampler, te::TextEncoder, vae::Vae};
+use pixelago_engine::models::minimax::{
+    audio_vae::AudioVae, frame_encoder::FrameEncoder, sampler::Sampler, te::TextEncoder, vae::Vae,
+};
 use pixelago_engine::safetensors::Checkpoint;
 use pixelago_engine::{Engine, Residency, Tensor};
 
@@ -715,7 +717,7 @@ fn video_model_pinned_in_chunks_and_streamed_alike() {
     let x = r.vec_f32(s.values());
     let x = Tensor::from_f32(&e.dev, [x.len()], &x).unwrap();
     let call = |m: &Sampler, split: (usize, usize)| {
-        let t = m.refine(&e, &text).unwrap();
+        let t = video::Prompt::text(m.refine(&e, &text).unwrap());
         let run = m.video_run_in(&e, &t, s, split).unwrap();
         run.velocity(&e, &x, 0.7).unwrap().to_f32().unwrap()
     };
@@ -764,7 +766,7 @@ fn video_model_pinned_in_chunks_and_streamed_alike() {
     for split in [(16, 1), (100, 2)] {
         assert!(bits(&call(&m, split)) == bits(&want), "split {split:?}: another result");
     }
-    let t = m.refine(&e, &text).unwrap();
+    let t = video::Prompt::text(m.refine(&e, &text).unwrap());
     let mut steps = vec![];
     for (uncond, cfg) in [(None, 1.0), (Some(&t), 3.0)] {
         // (a negative prompt that is the prompt changes nothing)
@@ -804,6 +806,231 @@ fn video_model_pinned_in_chunks_and_streamed_alike() {
     m.free(&e).unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+/// A prompt with two pictures and the frames held for them: pinned, the same bits in chunks and streamed; and the held
+/// frames are in the rows the video sees.
+#[test]
+fn held_frames_pinned_and_streamed_alike() {
+    let Some(e) = engine() else { return };
+    let path = temp("dit-video-held");
+    small_dit_for(&path, true);
+    let mut r = Rng::new(23);
+    // two labels of 2 tokens, two pictures of 6 rows (4 and their opening and closing tokens), and 3 of prompt
+    let text = Tensor::from_f32(&e.dev, [19, TE_D], &r.vec_f32(19 * TE_D)).unwrap();
+    let s = VideoShape::of(192, 128, 22);
+    let x = Tensor::from_f32(&e.dev, [s.values()], &r.vec_f32(s.values())).unwrap();
+    let mut held = |frame: usize| video::Held {
+        frame,
+        latent: Tensor::from_f32(&e.dev, [24, 1, s.h, s.w], &r.vec_f32(24 * s.h * s.w)).unwrap(),
+    };
+    let (first, last) = (held(0), held(21));
+    let cond = |held: Vec<video::Held>| video::Cond::with_frames(text.clone(), &[(3, 4), (11, 4)], held);
+    let both = cond(vec![first.clone(), last.clone()]);
+    assert_eq!(both.pictures, [(2, 6), (10, 6)]);
+    assert_eq!(both.misfit(&s), None);
+    assert!(both.misfit(&VideoShape::of(192, 160, 22)).is_some());
+    assert!(both.misfit(&VideoShape::of(192, 128, 5)).is_some());
+    let call = |m: &Sampler, c: &video::Cond, split: (usize, usize)| {
+        let p = m.video_prompt(&e, c, &s, 7).unwrap();
+        let run = m.video_run_in(&e, &p, s, split).unwrap();
+        run.velocity(&e, &x, 0.7).unwrap().to_f32().unwrap()
+    };
+    let m = Sampler::load(&e, &path).unwrap();
+    let want = call(&m, &both, (8192, 1));
+    pin("velocity with held frames", &want, HELD, 2e-3);
+    for split in [(16, 1), (100, 2)] {
+        assert!(
+            bits(&call(&m, &both, split)) == bits(&want),
+            "split {split:?}: another result"
+        );
+    }
+    let first_only = call(&m, &cond(vec![first.clone()]), (8192, 1));
+    let swapped = call(
+        &m,
+        &cond(vec![
+            video::Held {
+                frame: 21,
+                ..first.clone()
+            },
+            video::Held {
+                frame: 0,
+                ..last.clone()
+            },
+        ]),
+        (8192, 1),
+    );
+    assert!(bits(&first_only) != bits(&want) && bits(&swapped) != bits(&want));
+    m.free(&e).unwrap();
+    let m = Sampler::load_as(&e, &path, Residency::Park, Residency::Park).unwrap();
+    assert!(
+        bits(&call(&m, &both, (8192, 1))) == bits(&want),
+        "streamed, the velocity differs"
+    );
+    m.free(&e).unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A LoRA beside the video model's int8 products: what merging it into the weights comes to where it is large beside
+/// their rounding, taken back by the same LoRA at the opposite strength, and the same streamed and resident.
+#[test]
+fn a_video_lora_runs_beside_the_int8_products() {
+    let Some(e) = engine() else { return };
+    let (path, lora) = (temp("dit-video-lora"), temp("lora-video.safetensors"));
+    small_dit_for(&path, true);
+    let mut g = Gen::new(53);
+    let (d, nq, ao, f) = (DIT_D, 768, 256, 512);
+    for b in ["blocks.0", "blocks.1", "token_refiner.blocks.1"] {
+        for (l, n, k) in [
+            ("attn.qkv_proj", nq, d),
+            ("attn.out_proj", d, ao),
+            ("mlp.fc1", 2 * f, d),
+            ("mlp.fc2", d, f),
+        ] {
+            let p = format!("diffusion_model.{b}.{l}");
+            g.bf16(&format!("{p}.lora_A.weight"), &[4, k], 1.0 / (k as f32).sqrt(), 0.0);
+            g.bf16(&format!("{p}.lora_B.weight"), &[n, 4], 0.05, 0.0);
+            g.f32(&format!("{p}.alpha"), &[1], 0.0, 2.0);
+        }
+    }
+    write_st(&lora, &g.t);
+    let mut r = Rng::new(29);
+    let text = Tensor::from_f32(&e.dev, [5, TE_D], &r.vec_f32(5 * TE_D)).unwrap();
+    let s = VideoShape::of(192, 128, 22);
+    let x = Tensor::from_f32(&e.dev, [s.values()], &r.vec_f32(s.values())).unwrap();
+    let call = |m: &Sampler| {
+        let p = m.video_prompt(&e, &video::Cond::text(text.clone()), &s, 7).unwrap();
+        let run = m.video_run(&e, &p, s).unwrap();
+        run.velocity(&e, &x, 0.7).unwrap().to_f32().unwrap()
+    };
+    let far = |a: &[f32], b: &[f32]| {
+        let d: f64 = a.iter().zip(b).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        (d / b.iter().map(|b| (*b as f64).powi(2)).sum::<f64>()).sqrt()
+    };
+    let m = Sampler::load_as(&e, &path, Residency::Park, Residency::Park).unwrap();
+    let plain = call(&m);
+    let with = m.with_lora(&e, &lora, 1.0).unwrap();
+    let on = call(&with);
+    let change = far(&on, &plain);
+    assert!(change > 0.02, "the LoRA changes the velocity by {change}");
+    pin("velocity with a LoRA", &on, LORA, 2e-3);
+    let off = call(&with.with_lora(&e, &lora, -1.0).unwrap());
+    let left = far(&off, &plain);
+    assert!(left < 0.05 * change, "taken back, {left} of {change} is left");
+    assert!(bits(&call(&m)) == bits(&plain), "the model it was put on has changed");
+    with.make_resident(&e).unwrap();
+    assert!(bits(&call(&with)) == bits(&on), "resident, the velocity differs");
+    with.evict(&e).unwrap();
+    drop(with);
+    m.free(&e).unwrap();
+    for p in [path, lora] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+const HELD: &[f64] = &[
+    18496.0,
+    -0.017214214279107704,
+    0.5770870477668993,
+    0.7894438698486614,
+    -0.28304100036621094,
+    -0.04695174843072891,
+    0.278281033039093,
+    0.03410664200782776,
+    0.2872372567653656,
+    -1.286436676979065,
+    0.3748463988304138,
+    -1.811482548713684,
+];
+const LORA: &[f64] = &[
+    18496.0,
+    0.002345357689683029,
+    0.5668471080577222,
+    0.7865635643603504,
+    0.2674105167388916,
+    0.9210394620895386,
+    -0.6921669840812683,
+    1.1455373764038086,
+    -0.6459305286407471,
+    0.7204674482345581,
+    0.8067653179168701,
+    0.3394445776939392,
+];
+
+/// The video VAE's encoder on one frame of three tiles, two of them overlapping: pinned.
+#[test]
+fn frame_encoder_pinned() {
+    let Some(e) = engine() else { return };
+    let path = temp("vae-video-encoder");
+    let mut g = Gen::new(59);
+    let conv = |g: &mut Gen, n: &str, o: usize, i: usize, k: usize| {
+        g.f16(
+            &format!("{n}.weight"),
+            &[o, i, k, k, k],
+            1.0 / ((i * k * k) as f32).sqrt(),
+            0.0,
+        );
+        g.f16(&format!("{n}.bias"), &[o], 0.05, 0.0);
+    };
+    let norm = |g: &mut Gen, n: &str, ch: usize| {
+        g.f16(&format!("{n}.weight"), &[ch], 0.1, 1.0);
+        g.f16(&format!("{n}.bias"), &[ch], 0.05, 0.0);
+    };
+    g.f16("latents_mean", &[24], 0.1, 0.0);
+    g.f16("latents_std", &[24], 0.1, 1.0);
+    conv(&mut g, "encoder.conv_in", 32, 3, 3);
+    let mut ch = 32;
+    for l in 0..5 {
+        let p = format!("encoder.down.{l}");
+        let to = if l == 1 { 64 } else { ch };
+        for b in 0..2 {
+            let q = format!("{p}.block.{b}");
+            norm(&mut g, &format!("{q}.norm1"), ch);
+            conv(&mut g, &format!("{q}.conv1"), to, ch, 3);
+            norm(&mut g, &format!("{q}.norm2"), to);
+            conv(&mut g, &format!("{q}.conv2"), to, to, 3);
+            if to != ch {
+                conv(&mut g, &format!("{q}.nin_shortcut"), to, ch, 1);
+            }
+            ch = to;
+        }
+        if l < 4 {
+            conv(&mut g, &format!("{p}.downsample.conv"), ch, ch, 3);
+        }
+    }
+    norm(&mut g, "encoder.norm_out", ch);
+    conv(&mut g, "encoder.conv_out", 48, ch, 3);
+    conv(&mut g, "quant_conv", 48, 48, 1);
+    write_st(&path, &g.t);
+    let enc = FrameEncoder::load(&e, &path).unwrap();
+    // (smooth, as pictures are)
+    let (w, h) = (416, 256);
+    let rgb: Vec<f32> = (0..w * h * 3)
+        .map(|i| {
+            let (c, x, y) = ((i % 3) as f32, (i / 3 % w) as f32, (i / 3 / w) as f32);
+            0.5 + 0.4 * (x * 0.03 + c).sin() * (y * 0.05 - c).cos()
+        })
+        .collect();
+    let lat = enc.encode(&e, &rgb, w, h).unwrap();
+    assert_eq!(lat.shape.0, [24, 1, 16, 26]);
+    pin("a frame's latent", &lat.to_f32().unwrap(), FRAME, 2e-3);
+    assert!(enc.encode(&e, &rgb, w - 1, h).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+const FRAME: &[f64] = &[
+    9984.0,
+    0.001545761272401099,
+    0.15538898206911947,
+    0.19683222720506038,
+    -0.4251475930213928,
+    -0.044158145785331726,
+    -0.09820105135440826,
+    -0.17704053223133087,
+    -0.1973118782043457,
+    0.18848194181919098,
+    -0.15536752343177795,
+    0.4469139873981476,
+];
 
 /// The video VAE's decoder on two runs of frames and tiles three deep (480 pixels): pinned, and streamed alike.
 #[test]

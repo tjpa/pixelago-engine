@@ -153,8 +153,9 @@ An input has a `name` and a `kind`, with that kind's own fields:
 The rest of an input's fields are hints for showing it, all optional: `label`, `help`, `default`, `decimals` (a value
 of 250 with 2 decimals is shown as 2.50, and still sent as 250), `step`, `slider`, `multiline`, `choices`, `folder`
 (the value names a file `list_files` gives for this folder), `image` (it names an image in the input folder),
-`unused_when` (the value has no effect while the named input is wired) and `only_when` (`[input, [choice numbers]]`:
-it has an effect only with one of those choices).
+`unused_when` (the value has no effect while the named input is wired), and `only_when` (`[input, [choice numbers]]`:
+it has an effect only with one of those choices). `needed_with` is more than a hint: an optional wire with it has to be
+connected once any input it names is, or the graph has a `missing_input` problem there.
 
 ## Running graphs
 

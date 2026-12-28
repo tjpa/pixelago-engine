@@ -14,6 +14,8 @@ use std::path::Path;
 
 use crate::Engine;
 use crate::error::{Result, ensure};
+use crate::models::qwen3::te::{Pictures, embed, picture_rows};
+use crate::models::qwen3::vision::{Seen, Vision};
 use crate::ops::{self, AttnOpts, Fx, OutLayout, Precision, bits, fx};
 use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
@@ -214,6 +216,28 @@ impl TextEncoder {
         }
     }
 
+    /// `encode` for ids holding an image token for each picture in `seen` (its vision tower's rows, which take the
+    /// token's place): the hidden states, and each picture's span (its first row and its rows).
+    pub fn encode_pictures(&self, e: &Engine, ids: &[u32], seen: &[Seen]) -> Result<(Tensor, Vec<(usize, usize)>)> {
+        match self {
+            TextEncoder::Fused(f) => {
+                let (pics, spans, _) = picture_rows(e, &f.ck, "model.", f.dims.d, ids, seen)?;
+                Ok((f.run(e, &pics.x, Some(&pics))?, spans))
+            }
+            TextEncoder::Shared { te, .. } => {
+                te.encode_pictures(e, ids, seen, crate::models::qwen3::te::Use::MiniMax, None)
+            }
+        }
+    }
+
+    /// The file's vision tower, on the GPU until it is dropped.
+    pub fn vision(&self, e: &Engine) -> Result<Vision> {
+        match self {
+            TextEncoder::Fused(f) => Vision::load(e, &f.ck.path),
+            TextEncoder::Shared { te, .. } => te.vision_apart(e),
+        }
+    }
+
     /// Puts a parked model's weights on the GPU until `evict` (a no-op if they are there).
     pub fn make_resident(&self, e: &Engine) -> Result<()> {
         match self {
@@ -299,39 +323,24 @@ impl Fused {
 
     /// The hidden state after layer 50 for a prompt's token ids, [T, 5120].
     pub fn encode(&self, e: &Engine, ids: &[u32]) -> Result<Tensor> {
+        ensure!(!ids.is_empty(), "text encoder: no tokens");
+        self.run(e, &embed(e, &self.ck, "model.", ids, self.dims.d)?, None)
+    }
+
+    /// The layers over the embedded rows `x` (updated in place), at their places, or with pictures at `pics`' angles,
+    /// their deepstack rows added after the first layers.
+    fn run(&self, e: &Engine, x: &Tensor, pics: Option<&Pictures>) -> Result<Tensor> {
         let Dims {
             d, heads, kv_heads, ff, ..
         } = self.dims;
         let (qd, kd) = (self.dims.qd(), self.dims.kd());
-        let t = ids.len();
-        ensure!(t > 0, "text encoder: no tokens");
+        let t = x.shape.dims2("embedded rows")?[0];
         let _pass = self
             .res
             .stream(&e.weights, self.weights.iter().flatten().cloned().collect())?;
         let stream = _pass.is_some();
         let dev = &e.dev;
-        // the prompt's embedding rows (bf16), widened to F32
-        let emb = self.ck.get("model.embed_tokens.weight")?;
-        // (read from the file a row at a time, as bf16)
-        ensure!(
-            emb.dtype == crate::safetensors::FileDType::BF16 && emb.shape.len() == 2 && emb.shape[1] == d,
-            "embed_tokens is {:?} {:?}",
-            emb.dtype,
-            emb.shape
-        );
-        let mut rows = vec![0u8; t * d * 2];
-        {
-            use crate::fileio::ReadAt;
-            let f = std::fs::File::open(&self.ck.path)?;
-            for (i, id) in ids.iter().enumerate() {
-                ensure!((*id as usize) < emb.shape[0], "token id {id} past the vocabulary");
-                f.read_exact_at(
-                    &mut rows[i * d * 2..(i + 1) * d * 2],
-                    emb.offset + *id as u64 * (d as u64 * 2),
-                )?;
-            }
-        }
-        let x = ops::cast(e, &Tensor::from_bytes(dev, DType::BF16, [t, d], &rows)?, DType::F32)?;
+        let (ang, own) = pics.map_or((&self.invf, 0), |p| (&p.ang, 1));
 
         let pl = self.dims.layer_size();
         let tt = t as u32;
@@ -361,7 +370,7 @@ impl Fused {
             fx(
                 e,
                 Fx::Nq,
-                [Some(&x), Some(p), Some(z), Some(&q8), Some(&xs), None],
+                [Some(x), Some(p), Some(z), Some(&q8), Some(&xs), None],
                 tt,
                 &[d as u32, 0, eb, lo("inn"), 0, 0, 0, 1],
             )?;
@@ -371,21 +380,21 @@ impl Fused {
             fx(
                 e,
                 Fx::Tq,
-                [Some(&cq), Some(p), Some(&xs), Some(&self.invf), Some(&qh), None],
+                [Some(&cq), Some(p), Some(&xs), Some(ang), Some(&qh), None],
                 tt,
-                &[qd as u32, heads as u32, tt, eb, 1, lo("sq"), lo("qn")],
+                &[qd as u32, heads as u32, tt, eb, 1, lo("sq"), lo("qn"), own],
             )?;
             fx(
                 e,
                 Fx::Tq,
-                [Some(&ck), Some(p), Some(&xs), Some(&self.invf), Some(&kh), None],
+                [Some(&ck), Some(p), Some(&xs), Some(ang), Some(&kh), None],
                 tt,
-                &[kd as u32, kv_heads as u32, tt, eb, 1, lo("sk"), lo("kn")],
+                &[kd as u32, kv_heads as u32, tt, eb, 1, lo("sk"), lo("kn"), own],
             )?;
             fx(
                 e,
                 Fx::Tq,
-                [Some(&cv), Some(p), Some(&xs), Some(&self.invf), Some(&vh), None],
+                [Some(&cv), Some(p), Some(&xs), Some(ang), Some(&vh), None],
                 tt,
                 &[kd as u32, kv_heads as u32, tt, eb, 0, lo("sv"), 0],
             )?;
@@ -402,7 +411,7 @@ impl Fused {
             fx(
                 e,
                 Fx::Rnq,
-                [Some(&x), Some(&co), Some(p), Some(&xs), Some(z), Some(&q8)],
+                [Some(x), Some(&co), Some(p), Some(&xs), Some(z), Some(&q8)],
                 tt,
                 &[d as u32, 0, eb, lo("so"), 0, lo("pon"), 0, 0, 0, 1],
             )?;
@@ -419,17 +428,23 @@ impl Fused {
             fx(
                 e,
                 Fx::Res,
-                [Some(&x), Some(&cd), Some(p), Some(&xs), Some(z), Some(&ps)],
+                [Some(x), Some(&cd), Some(p), Some(&xs), Some(z), Some(&ps)],
                 tt,
                 &[d as u32, 0, lo("sd"), 0, 0, 1, 1],
             )?;
+            for (start, ds) in pics.iter().flat_map(|p| &p.spans) {
+                if let Some(rows) = ds.get(l) {
+                    let v = x.slice0(*start, rows.shape.dims2("deepstack rows")?[0])?;
+                    ops::copy_cols(e, &ops::add(e, &v, rows)?, &v, 0)?;
+                }
+            }
             if stream {
                 for wt in w {
                     e.weights.drop_gpu(wt)?;
                 }
             }
         }
-        Ok(x)
+        Ok(x.clone())
     }
 
     /// Puts a parked model's weights on the GPU until `evict` (a no-op if they are there).

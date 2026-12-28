@@ -600,6 +600,18 @@ pub fn read_nodes(
                 });
             }
         }
+        // an optional wire another one needs
+        let wired = |name: &str| matches!(n.inputs.get(name), Some(Input::Wire(_)));
+        for inp in t.inputs.iter().filter(|i| !wired(&i.name)) {
+            if let Some(by) = inp.ui.needed_with.iter().find(|by| wired(by)) {
+                problems.push(Problem {
+                    node: Some(n.id),
+                    input: Some(inp.name.clone()),
+                    message: format!("needs a wire while {by} has one"),
+                    code: Some(code::MISSING_INPUT.into()),
+                });
+            }
+        }
         nodes.push(Node {
             id: n.id,
             ty: ty as u32,
@@ -2243,6 +2255,30 @@ mod video_tests {
         let (kinds, ps) = run("V", Some("Sound"));
         assert_eq!(kinds[..8], want);
         assert_eq!((kinds[8].as_str(), ps), ("LoadVAE·Sound", vec![]));
+    }
+
+    #[test]
+    fn a_wire_another_one_needs_is_told() {
+        let mut cat = cat();
+        let ty = cat.iter_mut().find(|t| t.name == "EncodeVideo·V").unwrap();
+        ty.inputs.iter_mut().find(|i| i.name == "vae").unwrap().ui.needed_with = vec!["latent".into()];
+        let problems = |inputs: &[(&str, u32)]| {
+            let g = Graph::new(vec![GraphNode {
+                id: 5,
+                kind: "EncodeVideo·V".into(),
+                inputs: inputs
+                    .iter()
+                    .map(|(k, id)| (k.to_string(), Input::Wire([*id, 0])))
+                    .collect(),
+            }]);
+            check_request(&cat, &g).1
+        };
+        assert_eq!(problems(&[("text_encoder", 2)]), vec![]);
+        assert_eq!(problems(&[("latent", 4), ("vae", 3)]), vec![]);
+        let ps = problems(&[("latent", 4)]);
+        assert_eq!(ps.len(), 1);
+        assert_eq!((ps[0].node, ps[0].input.as_deref()), (Some(5), Some("vae")));
+        assert_eq!(ps[0].code.as_deref(), Some(code::MISSING_INPUT));
     }
 
     #[test]
