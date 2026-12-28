@@ -240,8 +240,13 @@ the rest of the 5090's memory:
 | 11.3 GB | 15 s (362 frames) | 8 | 98 s |
 
 Each run was three steps (one at 15 s of video). The time is the whole node's over its steps, so it includes loading;
-over 20 steps the first row is 11 s. The 11.3 GB run also had its system memory held to about 12.5 GB. A real 12 GB
-card has not run it yet.
+over 20 steps the first row is 11 s. The 11.3 GB run also had its system memory held to about 12.5 GB.
+
+**A real 12 GB card.** The template (5 s of video, 20 steps) on an RTX 4070 with 16 GB of system memory and a SATA SSD,
+from a cold start: 1,073 s, with 52 s for the text, 986 s for sampling (49 s a step) and 32 s for decoding with sound.
+It used at most 11.9 GB of the GPU and left 1.7 GB of system memory free. Most of the model is read from the disk again
+at each step, as the system memory does not hold it. A call there is 2.2 to 4.1 % from the recording for the picture
+and 1.3 to 4.3 % for the sound, on a small video whose own noise is 1.8 to 3.4 %.
 
 ## Not settled
 
