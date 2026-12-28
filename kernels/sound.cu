@@ -155,6 +155,14 @@ extern "C" __global__ void s_double(const float* x, float* o, u32 h, u32 w, u64 
   o[i] = x[(c * h + y / 2) * w + col / 2];
 }
 
+// every other row from the first and every other bin from the second of x [ch, h, w]. o [ch, (h + 1) / 2, w / 2].
+// item = value of o
+extern "C" __global__ void s_halve(const float* x, float* o, u32 h, u32 w, u64 n) {
+  ITEM(i, n);
+  u64 bins = w / 2, rows = (h + 1) / 2, y = i / bins % rows, c = i / bins / rows;
+  o[i] = x[(c * h + 2 * y) * w + 2 * (i % bins) + 1];
+}
+
 // a spectrogram as a signal: o[t][ear * bins + b] = x[ear][t][b]. item = value
 extern "C" __global__ void s_signal(const float* x, float* o, u32 len, u32 bins, u64 n) {
   ITEM(i, n);

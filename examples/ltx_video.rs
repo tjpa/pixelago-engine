@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sound_cfg: 1.0,
     };
     let pass = |v: &Shape, from: (&Tensor, &Tensor), sigmas: &[f32], seed: u64| {
-        let start = Start::new(&e, v, from, &[])?;
+        let start = Start::new(&e, v, from, &[], &[])?;
         let x = noise(&e, v, seed)?;
         let s0 = sigmas[0] as f64;
         lincomb(&e, &x, &[(s0, &x), (1.0 - s0, &start.latents)])?;

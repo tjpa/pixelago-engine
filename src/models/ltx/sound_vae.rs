@@ -14,7 +14,7 @@ use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
 
 pub const RATE: u32 = 48_000;
-const BINS: usize = 64;
+pub(super) const BINS: usize = 64;
 /// each stage's (rate, taps)
 const LOW: [(usize, usize); 6] = [(5, 11), (2, 4), (2, 4), (2, 4), (2, 4), (2, 4)];
 const HIGH: [(usize, usize); 5] = [(6, 12), (5, 11), (2, 4), (2, 4), (2, 4)];
@@ -28,13 +28,13 @@ const NAMES: Names = Names {
 };
 
 /// A convolution over [channels, time, bins], of 3 x 3 (time looked at only backwards) or 1 x 1.
-struct Conv {
+pub(super) struct Conv {
     w: Vec<f32>,
     b: Vec<f32>,
     shape: [usize; 4],
 }
 
-struct Block {
+pub(super) struct Block {
     one: Conv,
     two: Conv,
     /// where the channels change
@@ -43,6 +43,8 @@ struct Block {
 
 /// The decoder, its weights in host memory: they are small, and go to the GPU for a decode only.
 pub struct SoundVae {
+    /// its file, which has the encoder too
+    pub path: std::path::PathBuf,
     mean: Vec<f32>,
     std: Vec<f32>,
     first: Conv,
@@ -60,7 +62,7 @@ pub struct SoundVae {
 pub type See<'a> = &'a mut dyn FnMut(&str, &Tensor) -> Result<()>;
 
 impl Conv {
-    fn load(ck: &Checkpoint, name: &str, o: usize, i: usize, k: usize) -> Result<Conv> {
+    pub(super) fn load(ck: &Checkpoint, name: &str, o: usize, i: usize, k: usize) -> Result<Conv> {
         let (w, b) = (format!("{name}.conv.weight"), format!("{name}.conv.bias"));
         let (shape, want) = (&ck.get(&w)?.shape, [o, i, k, k]);
         ensure!(shape == &want, "{w} is {shape:?}, expected {want:?}");
@@ -78,7 +80,7 @@ impl Conv {
     }
 
     /// The convolution of x, plus `add`. (With a row of zeros before x, one padded alike all round reads two rows back.)
-    fn run(&self, e: &Engine, x: &Tensor, add: Option<&Tensor>) -> Result<Tensor> {
+    pub(super) fn run(&self, e: &Engine, x: &Tensor, add: Option<&Tensor>) -> Result<Tensor> {
         let [ch, h, w] = x.shape.dims3("a spectrogram")?;
         let o = Tensor::alloc(&e.dev, DType::F32, [ch, h + 1, w])?;
         let (xp, op, hu, wu, n) = (x.ptr(), o.ptr(), h as u32, w as u32, o.numel() as u64);
@@ -107,7 +109,7 @@ fn first_rows(e: &Engine, x: &Tensor, add: Option<&Tensor>) -> Result<Tensor> {
     Ok(o)
 }
 
-fn norm(e: &Engine, x: &Tensor) -> Result<Tensor> {
+pub(super) fn norm(e: &Engine, x: &Tensor) -> Result<Tensor> {
     let [ch, h, w] = x.shape.dims3("a spectrogram")?;
     let o = Tensor::alloc(&e.dev, DType::F32, [ch, h, w])?;
     let (xp, op, cu, n) = (x.ptr(), o.ptr(), ch as u32, (h * w) as u64);
@@ -115,8 +117,18 @@ fn norm(e: &Engine, x: &Tensor) -> Result<Tensor> {
     Ok(o)
 }
 
+/// Each row of x ([rows, k]) through the matrix `w` ([m, k]): [rows, m].
+pub(super) fn product(e: &Engine, w: &[f32], x: &Tensor, k: usize) -> Result<Tensor> {
+    let (m, rows) = (w.len() / k, x.shape.0[0]);
+    let w = Tensor::from_f32(&e.dev, [m, k], w)?;
+    let y = Tensor::alloc(&e.dev, DType::F32, [rows, m])?;
+    let (a, b, c) = ((&w, k, 0, 0), (x, k, 0, 0), (&y, m, 0, 0));
+    gemm_f32_strided(e, true, false, m, rows, k, a, b, c, 1, false)?;
+    Ok(y)
+}
+
 impl Block {
-    fn load(ck: &Checkpoint, name: &str, i: usize, o: usize) -> Result<Block> {
+    pub(super) fn load(ck: &Checkpoint, name: &str, i: usize, o: usize) -> Result<Block> {
         Ok(Block {
             one: Conv::load(ck, &format!("{name}.conv1"), o, i, 3)?,
             two: Conv::load(ck, &format!("{name}.conv2"), o, o, 3)?,
@@ -127,7 +139,7 @@ impl Block {
         })
     }
 
-    fn run(&self, e: &Engine, x: &Tensor) -> Result<Tensor> {
+    pub(super) fn run(&self, e: &Engine, x: &Tensor) -> Result<Tensor> {
         let h = self.one.run(e, &norm(e, x)?, None)?;
         let h = norm(e, &h)?;
         match &self.skip {
@@ -174,6 +186,7 @@ impl SoundVae {
         }
         let up = |level: usize, ch| Conv::load(ck, &format!("{pre}.up.{level}.upsample.conv"), ch, ch, 3);
         Ok(SoundVae {
+            path: ck.path.clone(),
             mean: channels(ck, "audio_vae.per_channel_statistics.mean-of-means", 128)?,
             std: channels(ck, "audio_vae.per_channel_statistics.std-of-means", 128)?,
             first: Conv::load(ck, &format!("{pre}.conv_in"), 512, 8, 3)?,
@@ -272,14 +285,6 @@ impl SoundVae {
     fn spectrogram_of(&self, e: &Engine, x: &Tensor) -> Result<Tensor> {
         // a row for each frame of each ear, the ears' side by side
         let (rows, half) = (x.shape.0[0] / HOP * 2, FRAME / 2 + 1);
-        let product = |w: &[f32], x: &Tensor, k: usize| -> Result<Tensor> {
-            let m = w.len() / k;
-            let w = Tensor::from_f32(&e.dev, [m, k], w)?;
-            let y = Tensor::alloc(&e.dev, DType::F32, [rows, m])?;
-            let (a, b, c) = ((&w, k, 0, 0), (x, k, 0, 0), (&y, m, 0, 0));
-            gemm_f32_strided(e, true, false, m, rows, k, a, b, c, 1, false)?;
-            Ok(y)
-        };
         let frames = Tensor::alloc(&e.dev, DType::F32, [rows, FRAME])?;
         let (xp, fp, taps, hop, n) = (x.ptr(), frames.ptr(), FRAME as u32, HOP as u32, frames.numel() as u64);
         go(
@@ -288,7 +293,7 @@ impl SoundVae {
             frames.numel(),
             &mut [arg(&xp), arg(&fp), arg(&taps), arg(&hop), arg(&n)],
         )?;
-        let y = product(&self.basis, &frames, FRAME)?;
+        let y = product(e, &self.basis, &frames, FRAME)?;
         let size = Tensor::alloc(&e.dev, DType::F32, [rows, half])?;
         let (yp, sp, bins, n) = (y.ptr(), size.ptr(), half as u32, size.numel() as u64);
         go(
@@ -297,7 +302,7 @@ impl SoundVae {
             size.numel(),
             &mut [arg(&yp), arg(&sp), arg(&bins), arg(&n)],
         )?;
-        let o = product(&self.mel, &size, half)?;
+        let o = product(e, &self.mel, &size, half)?;
         let (op, n) = (o.ptr(), o.numel() as u64);
         go(e, "a_log", o.numel(), &mut [arg(&op), arg(&n)])?;
         o.reshape([rows / 2, 2 * BINS])

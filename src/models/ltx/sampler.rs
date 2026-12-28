@@ -5,6 +5,7 @@
 //! A frame held at strength s keeps s of its picture: it is sampled at 1 - s of the video's sigma. The video's first
 //! latent frame is one picture, so one held there takes its place; any other follows the video's own frames as a guide.
 use std::cell::RefCell;
+use std::ops::Range;
 
 use crate::Engine;
 use crate::error::{Error, Result, ensure};
@@ -15,7 +16,7 @@ use crate::sampling::schedule::ModelSampling;
 use crate::sampling::solvers::{self, Pred, Sampler, lincomb};
 use crate::tensor::{DType, Tensor};
 
-use super::dit::{CH, Dit, FRAMES, LTX, PIXELS, Prompt, SOUND_BINS, SOUND_CH, Video};
+use super::dit::{Anew, CH, Dit, FRAMES, LTX, PIXELS, Prompt, SOUND_BINS, SOUND_CH, SOUND_RATE, Video};
 use super::te::Features;
 
 /// The distilled model's schedule.
@@ -83,11 +84,39 @@ pub struct Held {
     pub strength: f32,
 }
 
-/// What a video is made from: the prompt's features, and the frames it holds.
+/// A sound the video has, kept as it is: at which of the sound's latent frames it begins, and its latent ([8, n, 16]).
+#[derive(Clone)]
+pub struct HeldSound {
+    pub at: usize,
+    pub latent: Tensor,
+}
+
+impl HeldSound {
+    fn end(&self) -> usize {
+        self.at + self.latent.shape.0[1]
+    }
+
+    fn span(&self) -> Range<usize> {
+        self.at..self.end()
+    }
+
+    /// The seconds from which it is heard.
+    pub fn from(&self) -> f32 {
+        self.at as f32 / SOUND_RATE as f32
+    }
+}
+
+/// Whether two sounds can both be held: one ends before the other begins, or just as it does.
+fn apart(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.end <= b.start || b.end <= a.start
+}
+
+/// What a video is made from: the prompt's features, and the frames and the sounds it holds.
 #[derive(Clone)]
 pub struct Cond {
     pub text: Features,
     pub held: Vec<Held>,
+    pub heard: Vec<HeldSound>,
 }
 
 impl Cond {
@@ -97,12 +126,29 @@ impl Cond {
         let stays = |k: &Held| k.frame != new.frame && k.latent.shape == new.latent.shape;
         let (mut held, gone): (Vec<_>, Vec<_>) = self.held.iter().cloned().partition(stays);
         held.push(new);
-        let text = self.text.clone();
-        (Cond { text, held }, gone.iter().map(|k| k.frame).collect())
+        (Cond { held, ..self.clone() }, gone.iter().map(|k| k.frame).collect())
     }
 
-    /// Why the frames held do not fit the video `v`, when they do not.
+    /// This with the sound `new` held too, and those that gave way to it: the ones heard at the same time.
+    pub fn hold_sound(&self, new: HeldSound) -> (Cond, Vec<HeldSound>) {
+        let stays = |k: &HeldSound| apart(&k.span(), &new.span());
+        let (mut heard, gone): (Vec<_>, Vec<_>) = self.heard.iter().cloned().partition(stays);
+        heard.push(new);
+        (Cond { heard, ..self.clone() }, gone)
+    }
+
+    /// Why what is held does not fit the video `v`, when it does not.
     pub fn misfit(&self, v: &Video) -> Option<String> {
+        if let Some(k) = self.heard.iter().find(|k| k.end() > v.sound) {
+            let seconds = |n: usize| n as f32 / SOUND_RATE as f32;
+            return Some(format!(
+                "the conditioning holds a sound from {:.1} to {:.1} seconds, and the latent's video is {:.1} seconds \
+                 long. Put a Frame guide between them, with this latent and the sound, to hold as much of it as fits",
+                k.from(),
+                seconds(k.end()),
+                seconds(v.sound)
+            ));
+        }
         let last = (v.frames - 1) * FRAMES;
         let off = (self.held.iter()).find(|k| k.latent.shape.0 != [CH, 1, v.h, v.w] || k.frame > last)?;
         let [_, _, h, w] = off.latent.shape.dims4("a held frame").ok()?;
@@ -138,12 +184,19 @@ pub struct Start {
     pub v: Video,
     pub latents: Tensor,
     /// how much of each latent frame is made anew (None: all of every one)
-    anew: Option<Vec<f32>>,
+    anew: Option<Anew>,
 }
 
 impl Start {
-    /// `video` [128, frames, h, w] and `sound` [8, frames, 16] of a video `v`, holding `held`.
-    pub fn new(e: &Engine, v: &Video, (video, sound): (&Tensor, &Tensor), held: &[Held]) -> Result<Start> {
+    /// `video` [128, frames, h, w] and `sound` [8, frames, 16] of a video `v`, holding `held`
+    /// and `heard`.
+    pub fn new(
+        e: &Engine,
+        v: &Video,
+        (video, sound): (&Tensor, &Tensor),
+        held: &[Held],
+        heard: &[HeldSound],
+    ) -> Result<Start> {
         ensure!(
             v.guides.is_empty() && video.shape.0 == [CH, v.frames, v.h, v.w] && sound.numel() == v.sound_values(),
             "latents of {:?} and {:?} for a video of {v:?}",
@@ -174,7 +227,25 @@ impl Start {
             anew[at] = (1.0 - k.strength).clamp(0.0, 1.0);
         }
         lincomb(e, &latents.slice0(nv, ns)?, &[(1.0, &sound.reshape([ns])?)])?;
-        let anew = (!held.is_empty()).then_some(anew);
+        let mut sound_anew = vec![1.0; v.sound];
+        let all = latents.slice0(nv, ns)?.reshape([SOUND_CH, v.sound * SOUND_BINS])?;
+        for k in heard {
+            let n = k.latent.shape.0.get(1).copied().unwrap_or(0);
+            ensure!(
+                k.latent.shape.0 == [SOUND_CH, n, SOUND_BINS] && k.at + n <= v.sound,
+                "a held sound of {:?} at {} of {}",
+                k.latent.shape,
+                k.at,
+                v.sound
+            );
+            let rows = k.latent.reshape([SOUND_CH, n * SOUND_BINS])?;
+            ops::copy_cols(e, &rows, &all, k.at * SOUND_BINS)?;
+            sound_anew[k.at..k.at + n].fill(0.0);
+        }
+        let anew = (!held.is_empty() || !heard.is_empty()).then_some(Anew {
+            video: anew,
+            sound: sound_anew,
+        });
         Ok(Start { v, latents, anew })
     }
 
@@ -202,30 +273,36 @@ impl Start {
     /// that takes x to them.
     fn hold(&self, e: &Engine, x: &Tensor, v: Option<&Tensor>, by: impl Fn(f32) -> [f32; 2]) -> Result<Tensor> {
         let anew = self.anew.as_ref().expect("called with frames held");
-        let by: Vec<f32> = anew.iter().flat_map(|m| by(*m)).collect();
-        let by = Tensor::from_f32(&e.dev, [by.len()], &by)?;
         let (nv, ns) = (self.v.video_values(), self.v.sound_values());
         let o = Tensor::alloc(&e.dev, DType::F32, [nv + ns])?;
-        lincomb(e, &o.slice0(nv, ns)?, &[(1.0, &v.unwrap_or(x).slice0(nv, ns)?)])?;
-        let (xp, vp, cp, op, bp) = (x.ptr(), v.map_or(0, |v| v.ptr()), self.latents.ptr(), o.ptr(), by.ptr());
-        let (cells, frames, n) = ((self.v.h * self.v.w) as i32, anew.len() as i32, nv as i64);
-        launch(
-            &e.dev,
-            &e.dev.function(&LTX, "ltx_hold")?,
-            (blocks_for(nv), 1, 1),
-            256,
-            0,
-            &mut [
-                arg(&xp),
-                arg(&vp),
-                arg(&cp),
-                arg(&op),
-                arg(&bp),
-                arg(&cells),
-                arg(&frames),
-                arg(&n),
-            ],
-        )?;
+        for (at, n, cells, anew) in [
+            (0, nv, self.v.h * self.v.w, &anew.video),
+            (nv, ns, SOUND_BINS, &anew.sound),
+        ] {
+            let by: Vec<f32> = anew.iter().flat_map(|m| by(*m)).collect();
+            let by = Tensor::from_f32(&e.dev, [by.len()], &by)?;
+            let part = |t: &Tensor| Ok::<_, Error>(t.slice0(at, n)?.ptr());
+            let (xp, vp, cp) = (part(x)?, v.map(part).transpose()?.unwrap_or(0), part(&self.latents)?);
+            let (op, bp) = (part(&o)?, by.ptr());
+            let (cells, frames, items) = (cells as i32, anew.len() as i32, n as i64);
+            launch(
+                &e.dev,
+                &e.dev.function(&LTX, "ltx_hold")?,
+                (blocks_for(n), 1, 1),
+                256,
+                0,
+                &mut [
+                    arg(&xp),
+                    arg(&vp),
+                    arg(&cp),
+                    arg(&op),
+                    arg(&bp),
+                    arg(&cells),
+                    arg(&frames),
+                    arg(&items),
+                ],
+            )?;
+        }
         Ok(o)
     }
 }
@@ -257,7 +334,7 @@ pub fn sample(
     let cond = dit.run(e, g.cond, v)?;
     let uncond = g.uncond.map(|u| dit.run(e, u, v)).transpose()?;
     let call = |run: &super::dit::Run, x: &Tensor, s: f32| loop {
-        match run.velocity(e, x, s, start.anew.as_deref()) {
+        match run.velocity(e, x, s, start.anew.as_ref()) {
             Err(Error::OutOfMemory(_)) if run.split_more(e) => {}
             r => return r,
         }
@@ -333,6 +410,20 @@ mod tests {
         assert_eq!(frames_for(501, 24), 129);
         assert_eq!(frames_for(1, 24), 9);
         assert_eq!(frames_for(500, 25), 129);
+    }
+
+    /// Sounds that follow each other are both held; one that overlaps another, or lies within it, is not.
+    #[test]
+    fn sounds_that_overlap_are_not_held_together() {
+        for (a, b, both) in [
+            (0..25, 25..50, true),
+            (0..25, 30..50, true),
+            (0..26, 25..50, false),
+            (0..50, 10..20, false),
+            (5..6, 5..6, false),
+        ] {
+            assert_eq!((apart(&a, &b), apart(&b, &a)), (both, both), "{a:?} and {b:?}");
+        }
     }
 
     /// The published sigmas at their own number of steps, and their curve at others.

@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use pixelago_engine::Engine;
-use pixelago_engine::models::ltx::dit::{Dit, Prompt, Video};
+use pixelago_engine::models::ltx::dit::{Anew, Dit, Prompt, Video};
 use pixelago_engine::models::ltx::te::Features;
 use pixelago_engine::ops::AttnMode;
 use pixelago_engine::tensor::Tensor;
@@ -87,7 +87,13 @@ fn main() {
         m["fps"].as_f64().unwrap() as f32,
     );
     v.guides = list("guides").unwrap_or_default().iter().map(|g| *g as usize).collect();
-    let mask: Option<Vec<f32>> = list("frame_mask").map(|m| m.iter().map(|v| *v as f32).collect());
+    // (how much of each latent frame is made anew: the video's, the sound's)
+    let part = |k: &str| list(k).map(|m| m.iter().map(|v| *v as f32).collect::<Vec<f32>>());
+    let (frames, sound) = (part("frame_mask"), part("sound_mask"));
+    let mask = (frames.is_some() || sound.is_some()).then(|| Anew {
+        video: frames.unwrap_or_else(|| vec![1.0; v.frames + v.guides.len()]),
+        sound: sound.unwrap_or_else(|| vec![1.0; v.sound]),
+    });
     let run = match a[3..].iter().find_map(|v| v.parse::<usize>().ok()) {
         Some(parts) => dit.run_in(&e, &p, &v, (1000, parts)),
         None => dit.run(&e, &p, &v),
@@ -122,7 +128,7 @@ fn main() {
         for _ in 0..3 {
             e.dev.synchronize().unwrap();
             let t0 = Instant::now();
-            run.velocity(&e, &x, sigma, mask.as_deref()).unwrap();
+            run.velocity(&e, &x, sigma, mask.as_ref()).unwrap();
             print!("(queued {:.1}) ", t0.elapsed().as_secs_f64() * 1e3);
             e.dev.synchronize().unwrap();
             print!("{:.1} ms  ", t0.elapsed().as_secs_f64() * 1e3);
@@ -131,7 +137,7 @@ fn main() {
         let mut got = vec![];
         let at: &[usize] = if i == 0 { &blocks } else { &[] };
         let o = run
-            .velocity_traced(&e, &x, sigma, mask.as_deref(), Some((at, &mut got)))
+            .velocity_traced(&e, &x, sigma, mask.as_ref(), Some((at, &mut got)))
             .unwrap()
             .to_f32()
             .unwrap();

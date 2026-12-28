@@ -979,6 +979,19 @@ fn guide_nodes(names: [&'static str; 2], p: &Ports, upscaler: u32) -> Vec<Kind> 
     ]
 }
 
+/// Makes the image of a Frame guide optional, and adds what holds a sound: the sound, and the audio VAE of `port`.
+fn or_a_sound(guide: &mut Kind, port: u32) {
+    let optional = |port| Spec::Wire { port, required: false };
+    for (name, spec) in &mut guide.inputs {
+        if *name == "image" {
+            *spec = optional(PORT_IMAGE);
+        }
+    }
+    guide
+        .inputs
+        .extend([("audio", optional(PORT_AUDIO)), ("audio_vae", optional(port))]);
+}
+
 /// The catalog, in the order the core sees it (a node's type is its position here) and frontends list it: by
 /// palette category, in the order a workflow uses them (`palette_rank`), a generic node's resolved types after it.
 pub fn catalog() -> Vec<Kind> {
@@ -1236,6 +1249,7 @@ pub fn catalog() -> Vec<Kind> {
     let mut guides = guide_nodes(names, &LTX_PORTS, PORT_LTX_LATENT_UPSCALER);
     // (in hundredths, as Encode video prompt's)
     guides[0].inputs.push(("strength", Spec::Num { lo: 0, hi: 100 }));
+    or_a_sound(&mut guides[0], PORT_LTX_AUDIO_VAE);
     own.extend(guides);
     v.extend(own);
     v.push(latent_upscaler_loader(
@@ -1290,18 +1304,15 @@ pub fn catalog() -> Vec<Kind> {
     // (its Frame guide: the other of the two nodes has a kind of its own, above)
     let names = [r("FrameGuide", MINIMAX_VIDEO), ""];
     let mut guide = guide_nodes(names, &H3V_PORTS, PORT_H3_LATENT_UPSCALER).swap_remove(0);
-    // (it can hold a clip or a sound too, so the image is one of three)
-    let optional = |port| Spec::Wire { port, required: false };
-    for (name, spec) in &mut guide.inputs {
-        if *name == "image" {
-            *spec = optional(PORT_IMAGE);
-        }
-    }
-    guide.inputs.extend([
-        ("video", optional(PORT_VIDEO)),
-        ("audio", optional(PORT_AUDIO)),
-        ("audio_vae", optional(PORT_H3_AUDIO_VAE)),
-    ]);
+    // (it can hold a clip too)
+    guide.inputs.push((
+        "video",
+        Spec::Wire {
+            port: PORT_VIDEO,
+            required: false,
+        },
+    ));
+    or_a_sound(&mut guide, PORT_H3_AUDIO_VAE);
     v.push(guide);
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
@@ -1785,6 +1796,9 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeVideo·LTX-2.5" => {
             "A video's prompt as conditioning (LTX-2.5). Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both; the text encoder does not see them, so describe them too."
         }
+        "FrameGuide·LTX-2.5" => {
+            "Holds an image at a frame of the video, or a sound from a frame on (LTX-2.5): the video is made to go with the sound, such as a voice that someone in it speaks with. The text encoder does not see or hear them, so describe them in the prompt too. Put it before a second pass to hold an image at the new size: what was held there before, or at another size, gives way to it. A sound stays held."
+        }
         "FrameGuide·MiniMax-H3 Video" => {
             "Holds an image, a clip or a sound in the video from a frame on (MiniMax-H3). A clip's last second held at frame 0 carries it on. The text encoder does not see or hear them, so describe them in the prompt too. Put it before a second pass to hold an image or a clip at the new size: what was held there before, or at another size, gives way to it."
         }
@@ -2102,9 +2116,15 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.step = Some(5);
             u.help = Some("How closely the image is kept: 1.00 keeps it as it is.".into());
         }
-        ("FrameGuide", "frame") if family == Some(crate::formats::MINIMAX_VIDEO) => {
+        ("FrameGuide", "frame") if family.is_some() => {
             u.default = num(0);
-            u.help = Some("Where the image is, or where the clip and the sound begin. 0 is the first frame. Negative numbers count from the end: -1 is the last.".into());
+            let begins = match family {
+                Some(crate::formats::MINIMAX_VIDEO) => "the clip and the sound begin",
+                _ => "the sound begins",
+            };
+            u.help = Some(format!(
+                "Where the image is, or where {begins}. 0 is the first frame. Negative numbers count from the end: -1 is the last."
+            ));
         }
         ("FrameGuide", "frame") => {
             u.default = num(0);
@@ -2116,11 +2136,17 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         }
         ("FrameGuide", "audio") => {
             u.label = Some("sound".into());
-            u.help = Some("Optional: a sound that begins at the frame, for as long as the video lasts at most. It is held instead of the clip's own.".into());
+            u.help = Some("Optional: a sound that begins at the frame, for as long as the video lasts at most.".into());
+            if family == Some(crate::formats::MINIMAX_VIDEO) {
+                u.help = Some("Optional: a sound that begins at the frame, for as long as the video lasts at most. It is held instead of the clip's own.".into());
+            }
         }
         ("FrameGuide", "audio_vae") => {
             u.label = Some("audio VAE".into());
-            u.help = Some("Needed with a sound, and for a clip's own sound to be held.".into());
+            u.help = Some("Needed with a sound.".into());
+            if family == Some(crate::formats::MINIMAX_VIDEO) {
+                u.help = Some("Needed with a sound, and for a clip's own sound to be held.".into());
+            }
             u.needed_with = vec!["audio".into()];
         }
         ("FrameGuide", "image") => u.help = Some("The image, cut to the video's shape.".into()),

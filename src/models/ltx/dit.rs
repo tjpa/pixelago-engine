@@ -909,6 +909,27 @@ impl Video {
     }
 }
 
+/// How much of each latent frame is made anew, 1 all of it: the video's (its guides' among them) and the sound's. The rest
+/// is given, and the model is told so by the frame's own sigma.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anew {
+    pub video: Vec<f32>,
+    pub sound: Vec<f32>,
+}
+
+impl Anew {
+    /// Each frame's sigma, the frames of one's rows (`rows` a frame), and the highest; a single one when they are alike.
+    fn sigmas(anew: &[f32], sigma: f32, rows: usize) -> (Vec<f32>, i32, f32) {
+        let same = anew.iter().all(|k| *k == anew[0]);
+        let sigmas: Vec<f32> = anew[..if same { 1 } else { anew.len() }]
+            .iter()
+            .map(|k| k * sigma)
+            .collect();
+        let top = sigmas.iter().copied().fold(0.0, f32::max);
+        (sigmas, if same { i32::MAX } else { rows as i32 }, top)
+    }
+}
+
 /// A prompt as the blocks see it: the video's rows [n, 4096] and the sound's [n, 2048].
 #[derive(Clone)]
 pub struct Prompt {
@@ -1315,10 +1336,10 @@ impl Run<'_> {
         true
     }
 
-    /// The velocity of the carried latents `x` ([values]) at `sigma`; `mask`: how much of it each of the video's latent
-    /// frames has (its guides' among them), all of it without.
-    pub fn velocity(&self, e: &Engine, x: &Tensor, sigma: f32, mask: Option<&[f32]>) -> Result<Tensor> {
-        self.velocity_traced(e, x, sigma, mask, None)
+    /// The velocity of the carried latents `x` ([values]) at `sigma`, of which each latent frame has as much as
+    /// is made `anew` (all of it without).
+    pub fn velocity(&self, e: &Engine, x: &Tensor, sigma: f32, anew: Option<&Anew>) -> Result<Tensor> {
+        self.velocity_traced(e, x, sigma, anew, None)
     }
 
     #[doc(hidden)]
@@ -1327,7 +1348,7 @@ impl Run<'_> {
         e: &Engine,
         x: &Tensor,
         sigma: f32,
-        mask: Option<&[f32]>,
+        anew: Option<&Anew>,
         mut trace: Trace,
     ) -> Result<Tensor> {
         let (m, v) = (self.m, &self.v);
@@ -1337,23 +1358,18 @@ impl Run<'_> {
             x.shape,
             v.values()
         );
-        let one = vec![1.0];
-        let mask = mask.unwrap_or(&one);
-        ensure!(
-            mask.len() == 1 || mask.len() == v.all_frames(),
-            "{} frame masks for {} latent frames",
-            mask.len(),
-            v.all_frames()
-        );
-        // (frames that all share a sigma are one group)
-        let same = mask.iter().all(|k| *k == mask[0]);
-        let sigmas: Vec<f32> = if same {
-            vec![mask[0] * sigma]
-        } else {
-            mask.iter().map(|k| k * sigma).collect()
-        };
-        let per = if same { i32::MAX } else { (v.h * v.w) as i32 };
-        let top = sigmas.iter().copied().fold(0.0, f32::max);
+        if let Some(a) = anew {
+            ensure!(
+                a.video.len() == v.all_frames() && a.sound.len() == v.sound,
+                "{} and {} parts made anew for {} and {} latent frames",
+                a.video.len(),
+                a.sound.len(),
+                v.all_frames(),
+                v.sound
+            );
+        }
+        let (sigmas, per, top) = Anew::sigmas(anew.map_or(&[1.0], |a| &a.video), sigma, v.h * v.w);
+        let (heard, heard_per, heard_top) = Anew::sigmas(anew.map_or(&[1.0], |a| &a.sound), sigma, 1);
 
         let ws = (m.stream_linears().chain(m.blocks.iter().flat_map(Block::linears))).flat_map(Lin::weights);
         let _pass = m.res.stream(&e.weights, ws.collect())?;
@@ -1372,7 +1388,7 @@ impl Run<'_> {
                 ada(end, per),
             ])
         };
-        let [ada, prompt, cross, gate, end] = given(&m.video, &sigmas, per, top, sigma)?;
+        let [ada, prompt, cross, gate, end] = given(&m.video, &sigmas, per, top, heard_top)?;
         let gv = Given {
             ada,
             prompt,
@@ -1383,7 +1399,7 @@ impl Run<'_> {
             rope: &self.video,
             cross_rope: &self.video_cross,
         };
-        let [ada, prompt, cross, gate, end] = given(&m.sound, &[sigma], i32::MAX, sigma, top)?;
+        let [ada, prompt, cross, gate, end] = given(&m.sound, &heard, heard_per, heard_top, top)?;
         let ga = Given {
             ada,
             prompt,

@@ -65,7 +65,7 @@ Inputs marked ? are optional.
 | --- | --- | --- |
 | `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
 | `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`?, `strength` (LTX only) | `conditioning` |
-| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only), `video`?, `audio`?, `audio_vae`? (H3 only, and its `image` is optional) | `conditioning` |
+| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only), `video`? (H3 only), `audio`?, `audio_vae`? (`image` is optional too) | `conditioning` |
 | `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (H3 does not need it), `width`, `height` (H3 only) | `latent` |
 | `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
 | `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
@@ -83,7 +83,8 @@ Inputs marked ? are optional.
     with its own position.
 - **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
   running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
-  node says which. The image is cut to the video's shape. H3's also holds a clip or a sound that begins at the frame.
+  node says which. The image is cut to the video's shape. It also holds a sound that
+  begins at the frame, and H3's a clip.
 - **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
   has `width` and `height` as well.
 - **Get video frame** makes a still, or the first frame of a video that carries on from this one.
@@ -354,7 +355,7 @@ there.
     of H3's design, so both models use `src/models/sound.rs`.
   - It must run in full f32. Its sound is 3e-6 off a run in f64; a run with tensor-core f32 convolutions is 4e-3 off.
   - 5 s of sound takes 0.13 s and 0.4 GB, 20 s takes 0.4 s and 1.4 GB, the weights' upload included.
-  - Only the decoder is built. Encoding a sound for LTX is for later (stage 6).
+  - Its encoder came later (see "Stage 6, as built").
 - **The latent upscaler** is built (`src/models/ltx/latent_upscaler.rs`,
   `examples/ltx_upscale_check.rs`). Its products read fp16 and sum in f32. The latent is 7.8e-4 off a run in f64; a run
   of the model in bf16, its file's type, is 9e-2 off. 960×544×121 takes 0.17 s, and 0.7 GB beside its 1 GB of weights.
@@ -520,6 +521,25 @@ This carries a video on: its last second, taken with Load video, held at frame 0
 held frames come out at 30 to 34 dB of the clip's, and the picture changes no more at the seam than between other
 frames. The model says a held sound again, close to it but not the same (its spectrum over time correlates 0.61 with the
 clip's, in the recording too), so join the two videos after the held part.
+
+**Sounds held in LTX's video.** Its Frame guide takes a sound too, with an image or without one, from any frame on. It is
+held for as long as the video lasts at most, and the model makes the rest of the sound and a picture that goes with it.
+The held part of the latent stays as it is and tells the model it is finished, as a held frame does. A held sound stays
+when the video's size changes, so one Frame guide serves both passes.
+
+The encoder (`src/models/ltx/sound_encoder.rs`) makes a spectrogram at 16 kHz and halves it twice, to 25 latent frames a
+second. Later sound never changes earlier latents. A sound that starts late is encoded with silence before it.
+
+Against recordings, the model's at 512 × 320 and 49 frames with the whole sound held:
+
+| | Result |
+| --- | --- |
+| The sound's latent | 2.6e-5 off a run in f64 |
+| A call of the diffusion model, against f32 | 2.2–4.5e-2 for the picture, 5.4–5.6e-3 for the sound |
+| Encoding 5 s / 20 s / 60 s | 0.02 / 0.04 / 0.10 s, and 0.2 / 0.6 / 1.2 GB |
+
+Tried with a voice at 1280 × 704 and 121 frames in two passes: held at frame 0, and at frame 48, where the speaker keeps
+quiet until the voice starts. The sound that comes out correlates 0.97 with the one held, over the spectrum and time.
 
 ## Not settled
 
