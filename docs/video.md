@@ -186,7 +186,7 @@ H.264 video and AAC sound in an MP4 play everywhere, which is what a saved video
 | | Browser | Native app |
 | --- | --- | --- |
 | On the node and in Outputs | the first frame, with its length | the same |
-| Playing it | a `<video>` element over the page, with sound | first: opens the system's player. Later, inside the app: needs a video decoder and sound output (decision 2) |
+| Playing it | a `<video>` element over the page, with sound | in the image viewer too, with sound, or in the system's player if preferred (see "Stage 6, as built") |
 
 ## Order of work
 
@@ -200,8 +200,8 @@ Each stage ends in something that runs.
    today; the vision tower's code exists for the other Qwen3-VL sizes). Then the turbo LoRAs.
 4. **The frontend:** the `video` message, posters, playing in the browser, templates.
 5. **LTX-2.5:** Gemma 4 12B, the diffusion model, both VAEs, the latent upscaler, the second pass.
-6. **Later:** H3's references with Load audio and Load video, and its latent upscaler, and LTX's duration model (built);
-   playing inside the native app.
+6. **Later:** H3's references with Load audio and Load video, and its latent upscaler, LTX's duration model,
+   and playing inside the native app (built).
 
 ### Checks
 
@@ -305,8 +305,8 @@ there.
   browser's controls and its sound. It opens from the node, Outputs, Inputs and Queue, and the arrow keys go between
   recent videos and images. Space stops and starts it; Esc closes it, whichever of the two has the keys. The file is
   got whole first (`get_file`): 7 MB for 5 s at 1344 x 768. What a browser cannot play is said, with Download beside.
-- **The native app** gets the file into its cache folder and opens it in the desktop's video player. The copies are
-  deleted a day later, when the next video is played.
+- **The native app** gets the file into its cache folder and opens it in the desktop's video player (since stage 6 it
+  plays it itself). The copies are deleted a day later, when the next video is played.
 - **A video dropped on the window** opens the workflow that made it, as an image does.
 - A filename prefix may name a folder that is not there yet: it is made. Before, the run failed at its last node, for
   images too.
@@ -560,6 +560,23 @@ From the recorded rows it is 6e-9 off a run in f64, with the same number of fram
 
 A last frame's place depends on the length. So hold it with a Frame guide after this node, not with Encode video prompt.
 
+**Playing in the native app** (the app's `src/clip.rs`). A video plays in the image viewer, over and over, with a button
+to stop it, its time, a bar to move through it, and its volume (kept). One thread decodes the pictures, up to six
+ahead; another decodes the sound. The sound device's clock says which picture to show. With no sound, or no device, the
+computer's clock does. After a move the clock waits for the first picture. The app reads MP4 files with the engine's
+own reader (`protocol/src/mp4.rs`).
+
+It plays H.264 at 8 bits with AAC sound, which is what Save video makes. HDR, H.265 and other formats open in the
+system's player, and the status line says why. **Preferences > Interface > Videos** sends every video there.
+
+| | Result |
+| --- | --- |
+| Pictures, 10 videos | the same bytes as a common decoder's |
+| Decoding 1280 × 704 | 73–86 pictures a second on one thread, 270–307 on four |
+| Decoding a hard 1080p clip | 14 on one thread, 54 on four |
+| Sound against picture, as recorded from the screen and the device | 10 to 54 ms ahead |
+| Going back to the start | 50 ms |
+
 ## Not settled
 
 - **LTX and still images.** A first frame moves well without it (a dog trotting out of the picture, one try). Its
@@ -572,6 +589,6 @@ A last frame's place depends on the length. So hold it with a Frame guide after 
    the ear masks, on 24 s of synthetic sound at 256 kb/s: better than a common encoder on instruments, level on noise,
    worse on sharp clicks. It passed a listening test. It needs Rust 1.95, so the engine pins its compiler. `fdk-aac`
    and `ferrite-aac` are out: the FDK licence is generally held to be incompatible with the GPL.
-2. **Sound in the native app.** `cpal` would be a new dependency. Proposed: leave it, and open the system's player,
-   until the rest works.
+2. **Playing in the native app.** `cpal` for sound, `oxideav-h264` for the pictures and `symphonia` for AAC, all chosen
+   once the rest worked. The system's player stays as a preference, and for what these don't play.
 3. **LTX-2.5's download,** 39.7 GB for the int8 set the published workflows use. Done.

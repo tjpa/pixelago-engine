@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::Engine;
 use crate::error::{Error, Result};
 
-use super::{Audio, Frames, Video, demux, mp4, nvdec};
+use super::{Audio, Frames, Video, demux, nvdec};
 
 /// What was read.
 pub struct Loaded {
@@ -108,7 +108,7 @@ pub fn load(
 
     let mut audio = None;
     let mut no_sound = None;
-    if sound && mp4::sound_span(&mut f).is_some() {
+    if sound && super::sound_span(&mut f).is_some() {
         match crate::sound::read(path) {
             Ok(a) => audio = cut(a, start, frames.len() as f64 * plan.fps.1 as f64 / plan.fps.0 as f64),
             Err(Error::Shape(why)) => no_sound = Some(why),

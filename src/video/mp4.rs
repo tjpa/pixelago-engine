@@ -5,6 +5,7 @@
 //! of about half a second, as players read them together. Every video frame lasts the same whole number of ticks, and
 //! the sound's edit list skips the encoder's priming, so both start at 0 and stay together to the end.
 
+use super::demux::{boxes, child, index, index_at};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::error::{Error, Result};
@@ -471,37 +472,6 @@ fn metadata(o: &mut Out, text: &str, poster: &[u8]) {
     });
 }
 
-/// The most of a file's index this reads: hours of video come to a few megabytes.
-const INDEX_MOST: u64 = 256 << 20;
-
-/// A file's index (its `moov` box).
-pub(super) fn index(f: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
-    index_at(f).map(|i| i.0)
-}
-
-/// A file's index, and where in the file it is.
-fn index_at(f: &mut (impl Read + Seek)) -> Option<(Vec<u8>, u64)> {
-    let mut at = 0;
-    loop {
-        f.seek(SeekFrom::Start(at)).ok()?;
-        let mut h = [0u8; 16];
-        f.read_exact(&mut h).ok()?;
-        let size = match u32::from_be_bytes(h[..4].try_into().ok()?) {
-            1 => u64::from_be_bytes(h[8..].try_into().ok()?),
-            n => n as u64,
-        };
-        if &h[4..8] == b"moov" {
-            // (as much as the file has: a size it does not have takes no memory)
-            let n = size.checked_sub(8).filter(|n| *n <= INDEX_MOST)?;
-            let mut b = Vec::new();
-            f.seek(SeekFrom::Start(at + 8)).ok()?;
-            f.take(n).read_to_end(&mut b).ok()?;
-            return (b.len() as u64 == n).then_some((b, at + 8));
-        }
-        at = at.checked_add(size.max(8))?;
-    }
-}
-
 /// What an index's metadata has under `key`.
 fn value<'a>(moov: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let meta = child(moov, b"meta")?.get(4..)?;
@@ -561,55 +531,9 @@ pub fn other_tracks(f: &mut (impl Read + Seek)) -> Vec<u64> {
     out
 }
 
-/// Where a file's sound begins in what its first sound track decodes to, and how long it lasts, in seconds: what its edit
-/// list leaves out is the encoder's own beginning and end. (The whole track, where it has no list.)
-pub fn sound_span(f: &mut (impl Read + Seek)) -> Option<(f64, Option<f64>)> {
-    let moov = index(f)?;
-    let track = boxes(&moov).filter(|(n, _)| n == b"trak").find_map(|(_, t)| {
-        let handler = child(child(t, b"mdia")?, b"hdlr")?.get(8..12)?;
-        (handler == b"soun").then_some(t)
-    })?;
-    // (each of these boxes: its version, then two dates of 4 or 8 bytes, then its ticks a second)
-    let clock = |b: &[u8]| {
-        let at = if *b.first()? == 1 { 20 } else { 12 };
-        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as f64).filter(|c| *c > 0.0)
-    };
-    let (movie, media) = (
-        clock(child(&moov, b"mvhd")?)?,
-        clock(child(child(track, b"mdia")?, b"mdhd")?)?,
-    );
-    let list = child(child(track, b"edts")?, b"elst")?;
-    let size = if *list.first()? == 1 { 8 } else { 4 };
-    list.get(8..)?.chunks_exact(2 * size + 4).find_map(|edit| {
-        let (lasts, start) = if size == 8 {
-            let v = |at: usize| u64::from_be_bytes(std::array::from_fn(|i| edit[at + i]));
-            (v(0) as f64, v(8) as i64)
-        } else {
-            let v = |at: usize| u32::from_be_bytes(std::array::from_fn(|i| edit[at + i]));
-            (v(0) as f64, v(4) as i32 as i64)
-        };
-        // (a start of -1: nothing plays for that long)
-        (start >= 0).then(|| (start as f64 / media, (lasts > 0.0).then_some(lasts / movie)))
-    })
-}
-
-/// The boxes laid one after another in `b`: each one's name and contents.
-pub(super) fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-    std::iter::from_fn(move || {
-        let size = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
-        let name = b.get(4..8)?.try_into().ok()?;
-        let inside = b.get(8..size)?;
-        b = &b[size..];
-        Some((name, inside))
-    })
-}
-
-pub(super) fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
-    boxes(b).find(|(n, _)| n == name).map(|(_, b)| b)
-}
-
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::demux;
     use super::*;
 
     /// A whole small file with `poster` inside.
@@ -678,6 +602,22 @@ pub(super) mod tests {
             .fold(0.0, f32::max);
         assert!(worst < 0.02, "{worst}");
         assert!(b.channels[1].iter().all(|v| v.abs() < 0.02));
+        // (its packets one by one, for a player)
+        let mut f = std::io::Cursor::new(&out);
+        let t = demux::sound_track(&mut f).unwrap().unwrap();
+        // (AAC-LC: object type 2, rate 5 (32 kHz), 2 channels)
+        assert_eq!(t.setup[..2], [0b0001_0010, 0b1001_0000]);
+        assert_eq!(t.time(3), 3.0 * 1024.0 / 32_000.0);
+        assert_eq!(
+            (t.at(0.0), t.at(t.time(3)), t.at(t.time(3) - 1e-6), t.at(1e6)),
+            (0, 3, 2, t.len() - 1)
+        );
+        assert!(!t.read(&mut f, t.len() - 1).unwrap().unwrap().is_empty());
+        assert!(
+            demux::sound_track(&mut std::io::Cursor::new(file(b"")))
+                .unwrap()
+                .is_none()
+        );
         assert!(crate::sound::check(out).is_ok());
     }
 
@@ -772,5 +712,37 @@ pub(super) mod tests {
         let b = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 0, 3, 0];
         assert_eq!(nals(&b), [&[0x67, 1][..], &[0x68, 2], &[0x65, 0, 3]]);
         assert!(nals(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn a_saved_video_reads_as_it_was_written() {
+        let file = file(b"");
+        let mut f = std::io::Cursor::new(&file);
+        let t = demux::track(&mut f).unwrap();
+        assert_eq!((t.codec, t.turn, t.len()), (demux::Codec::H264, 0, 5));
+        assert_eq!(
+            t.colour,
+            Some(demux::Colour {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full: false
+            })
+        );
+        let p = t.plan(0.0, None).unwrap();
+        assert_eq!((p.fps, p.show.len(), p.decode), ((24, 1), 5, (0, 5)));
+        for k in 0..5 {
+            let (b, _) = t.read(&mut f, k).unwrap().unwrap();
+            assert_eq!(b[..4], [0, 0, 0, 1]);
+            // (a picture and nothing else: the parameter sets are the header's)
+            assert_eq!(b[4], if k == 0 { 0x65 } else { 0x41 });
+        }
+        assert_eq!(t.setup[..5], [0, 0, 0, 1, 0x67]);
+        for junk in [&b""[..], b"not a video at all", &file[..200], &[0; 64]] {
+            assert!(demux::track(&mut std::io::Cursor::new(junk)).is_err());
+        }
+        // (cut short in its frames: the ones there are)
+        let cut = &file[..file.len() - 3];
+        assert!(t.read(&mut std::io::Cursor::new(cut), 4).unwrap().is_none());
     }
 }

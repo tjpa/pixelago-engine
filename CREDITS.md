@@ -156,6 +156,8 @@ it matches the model's weights.
 - Sound is encoded by the `oxideav-aac` crate (Karpelès Lab, MIT).
 - MP3, FLAC, Ogg Vorbis and AAC files are read by the `symphonia` crates (Philip Deljanov and contributors, MPL-2.0;
   github.com/pdeljanov/Symphonia).
+- The app plays videos with the `oxideav-h264` crate (Karpelès Lab, MIT), and their sound with `symphonia`'s AAC decoder
+  and `cpal` (the RustAudio developers, Apache-2.0).
 
 ## Compatibility with ComfyUI
 

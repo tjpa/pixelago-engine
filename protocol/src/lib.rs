@@ -63,6 +63,7 @@ use std::collections::{BTreeMap, HashMap};
 
 pub mod graph_core;
 pub mod models;
+pub mod mp4;
 
 use serde::{Deserialize, Serialize};
 

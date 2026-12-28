@@ -1,13 +1,12 @@
-//! The picture track of an MP4 or MOV file (ISO/IEC 14496-12 and -15): where each frame's data are, when each is
-//! shown, how the picture is turned, and which frames make a video of one steady rate between two times.
+//! The picture and sound tracks of an MP4 or MOV file (ISO/IEC 14496-12, -14 and -15), for the engine and for the app
+//! that plays it: where each frame's data are, when each is shown, how the picture is turned, and which frames make a
+//! video of one steady rate between two times.
 //!
 //! A phone's video is not steady (its frames come as the light allows), and nothing here plays one that is not: such a
 //! video is told at its usual rate, a frame shown again where the next is late and left out where two fall together,
 //! so it lasts as long and stays with its sound.
 
 use std::io::{Read, Seek, SeekFrom};
-
-use super::mp4::{boxes, child, index};
 
 /// What the frames are compressed as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +315,192 @@ fn samples(stbl: &[u8]) -> Option<Vec<Sample>> {
     Some(out)
 }
 
+/// The most of a file's index this reads: hours of video come to a few megabytes.
+const INDEX_MOST: u64 = 256 << 20;
+
+/// A file's index (its `moov` box).
+pub fn index(f: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+    index_at(f).map(|i| i.0)
+}
+
+/// A file's index, and where in the file it is.
+pub fn index_at(f: &mut (impl Read + Seek)) -> Option<(Vec<u8>, u64)> {
+    let mut at = 0;
+    loop {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h).ok()?;
+        let size = match u32::from_be_bytes(h[..4].try_into().ok()?) {
+            1 => u64::from_be_bytes(h[8..].try_into().ok()?),
+            n => n as u64,
+        };
+        if &h[4..8] == b"moov" {
+            // (as much as the file has: a size it does not have takes no memory)
+            let n = size.checked_sub(8).filter(|n| *n <= INDEX_MOST)?;
+            let mut b = Vec::new();
+            f.seek(SeekFrom::Start(at + 8)).ok()?;
+            f.take(n).read_to_end(&mut b).ok()?;
+            return (b.len() as u64 == n).then_some((b, at + 8));
+        }
+        at = at.checked_add(size.max(8))?;
+    }
+}
+
+/// A file's first sound track, where its sound is AAC: each sample a packet of it.
+#[derive(Debug)]
+pub struct SoundTrack {
+    /// what the decoder is told first (an AudioSpecificConfig, ISO/IEC 14496-3)
+    pub setup: Vec<u8>,
+    clock: u32,
+    samples: Vec<Sample>,
+    /// where the sound begins in what the track decodes to, and how long it lasts, in seconds (`sound_span`)
+    pub span: (f64, Option<f64>),
+}
+
+/// None: the file has no sound track. An error says what its sound is.
+pub fn sound_track(f: &mut (impl Read + Seek)) -> Result<Option<SoundTrack>, String> {
+    let moov = index(f).ok_or("it is not an MP4 or MOV file, or it was cut short")?;
+    let track = boxes(&moov).filter(|(n, _)| n == b"trak").find_map(|(_, t)| {
+        let media = child(t, b"mdia")?;
+        (child(media, b"hdlr")?.get(8..12)? == b"soun").then_some(media)
+    });
+    let Some(media) = track else { return Ok(None) };
+    let read = || {
+        let stbl = child(child(media, b"minf")?, b"stbl")?;
+        let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
+        let head = child(media, b"mdhd")?;
+        let clock = u32_at(head, if *head.first()? == 1 { 20 } else { 12 }).filter(|c| *c > 0)?;
+        Some((kind, aac(&kind, entry), clock, samples(stbl)?))
+    };
+    let (kind, setup, clock, samples) = read().ok_or("its index is damaged")?;
+    let Some(setup) = setup else {
+        let kind = String::from_utf8_lossy(&kind).trim().to_string();
+        return Err(format!("its sound is not AAC (it is {kind:?})"));
+    };
+    Ok(Some(SoundTrack {
+        setup,
+        clock,
+        samples,
+        span: sound_span(f).unwrap_or((0.0, None)),
+    }))
+}
+
+/// The AudioSpecificConfig in a sound track's description, if its sound is AAC.
+fn aac(kind: &[u8; 4], entry: &[u8]) -> Option<Vec<u8>> {
+    if kind != b"mp4a" {
+        return None;
+    }
+    // (its own fields, more of them in QuickTime's later versions, which may put its boxes in one of their own)
+    let own = match u16_at(entry, 8)? {
+        1 => 44,
+        2 => 64,
+        _ => 28,
+    };
+    let inside = entry.get(own..)?;
+    let esds = child(inside, b"esds").or_else(|| child(child(inside, b"wave")?, b"esds"))?;
+    // descriptors, one within the other: a tag, a length in groups of 7 bits, and what it holds
+    fn open(b: &[u8], tag: u8) -> Option<&[u8]> {
+        let b = b.strip_prefix(&[tag])?;
+        let n = b.iter().take(4).take_while(|v| **v & 0x80 != 0).count() + 1;
+        let long = b.get(..n)?.iter().fold(0usize, |l, v| l << 7 | (*v & 0x7f) as usize);
+        b.get(n..)?.get(..long)
+    }
+    let stream = open(esds.get(4..)?, 3)?;
+    let flags = *stream.get(2)?;
+    let mut at = 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + *stream.get(at)? as usize;
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let decoder = open(stream.get(at..)?, 4)?;
+    // (0x40: AAC; its bit rates and more follow)
+    (*decoder.first()? == 0x40).then(|| open(decoder.get(13..)?, 5).map(<[u8]>::to_vec))?
+}
+
+impl SoundTrack {
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// When packet `k` begins, in seconds of the track.
+    pub fn time(&self, k: usize) -> f64 {
+        self.samples[k].time as f64 / self.clock as f64
+    }
+
+    /// The packet that sounds at a time of the track (the last where the track is over by then).
+    pub fn at(&self, seconds: f64) -> usize {
+        let n = self
+            .samples
+            .partition_point(|s| s.time as f64 <= seconds * self.clock as f64);
+        n.saturating_sub(1)
+    }
+
+    /// Packet `k`. None where the file ends before it.
+    pub fn read(&self, f: &mut (impl Read + Seek), k: usize) -> std::io::Result<Option<Vec<u8>>> {
+        let s = self.samples[k];
+        f.seek(SeekFrom::Start(s.at))?;
+        let mut b = Vec::new();
+        f.take(s.size as u64).read_to_end(&mut b)?;
+        Ok((b.len() == s.size as usize).then_some(b))
+    }
+}
+
+/// Where a file's sound begins in what its first sound track decodes to, and how long it lasts, in seconds: what its edit
+/// list leaves out is the encoder's own beginning and end. (The whole track, where it has no list.)
+pub fn sound_span(f: &mut (impl Read + Seek)) -> Option<(f64, Option<f64>)> {
+    let moov = index(f)?;
+    let track = boxes(&moov).filter(|(n, _)| n == b"trak").find_map(|(_, t)| {
+        let handler = child(child(t, b"mdia")?, b"hdlr")?.get(8..12)?;
+        (handler == b"soun").then_some(t)
+    })?;
+    // (each of these boxes: its version, then two dates of 4 or 8 bytes, then its ticks a second)
+    let clock = |b: &[u8]| {
+        let at = if *b.first()? == 1 { 20 } else { 12 };
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as f64).filter(|c| *c > 0.0)
+    };
+    let (movie, media) = (
+        clock(child(&moov, b"mvhd")?)?,
+        clock(child(child(track, b"mdia")?, b"mdhd")?)?,
+    );
+    let list = child(child(track, b"edts")?, b"elst")?;
+    let size = if *list.first()? == 1 { 8 } else { 4 };
+    list.get(8..)?.chunks_exact(2 * size + 4).find_map(|edit| {
+        let (lasts, start) = if size == 8 {
+            let v = |at: usize| u64::from_be_bytes(std::array::from_fn(|i| edit[at + i]));
+            (v(0) as f64, v(8) as i64)
+        } else {
+            let v = |at: usize| u32::from_be_bytes(std::array::from_fn(|i| edit[at + i]));
+            (v(0) as f64, v(4) as i32 as i64)
+        };
+        // (a start of -1: nothing plays for that long)
+        (start >= 0).then(|| (start as f64 / media, (lasts > 0.0).then_some(lasts / movie)))
+    })
+}
+
+/// The boxes laid one after another in `b`: each one's name and contents.
+pub fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        let name = b.get(4..8)?.try_into().ok()?;
+        let inside = b.get(8..size)?;
+        b = &b[size..];
+        Some((name, inside))
+    })
+}
+
+pub fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes(b).find(|(n, _)| n == name).map(|(_, b)| b)
+}
+
 /// The rates videos are made at.
 const RATES: [(u32, u32); 12] = [
     (24000, 1001),
@@ -351,6 +536,29 @@ fn reduced(a: u32, b: u32) -> (u32, u32) {
 }
 
 impl Track {
+    /// How many samples it has: a frame each.
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// The sample to decode from for the frame shown at `time`: the last key frame shown no later, and before it in the
+    /// file.
+    fn key_before(&self, time: i64) -> usize {
+        (0..=self.samples.iter().position(|s| s.time == time).unwrap_or(0))
+            .rev()
+            .find(|k| self.samples[*k].key && self.samples[*k].time <= time)
+            .unwrap_or(0)
+    }
+
+    /// The samples to decode for the frames `plan` shows from its `i`th on.
+    pub fn decode_from(&self, plan: &Plan, i: usize) -> usize {
+        plan.show.get(i).map_or(plan.decode.1, |t| self.key_before(*t))
+    }
+
     /// The frames shown from `start` seconds on, for `length` seconds (none: to the end).
     pub fn plan(&self, start: f64, length: Option<f64>) -> Result<Plan, String> {
         let clock = self.clock as f64;
@@ -410,11 +618,7 @@ impl Track {
         let (first, last) = (times[0], times[n - 1]);
         let whole = self.samples.len();
         let decode = (
-            // the last key frame shown no later than the first frame wanted, and before it in the file
-            (0..=self.samples.iter().position(|s| s.time == first).unwrap_or(0))
-                .rev()
-                .find(|k| self.samples[*k].key && self.samples[*k].time <= first)
-                .unwrap_or(0),
+            self.key_before(first),
             (self.samples.iter().rposition(|s| s.time <= last)).map_or(whole, |k| k + 1),
         );
         Ok(Plan { fps, show, decode })
@@ -471,38 +675,6 @@ mod tests {
             turn: 0,
             colour: None,
         }
-    }
-
-    #[test]
-    fn a_saved_video_reads_as_it_was_written() {
-        let file = super::super::mp4::tests::file(b"");
-        let mut f = std::io::Cursor::new(&file);
-        let t = track(&mut f).unwrap();
-        assert_eq!((t.codec, t.turn, t.samples.len()), (Codec::H264, 0, 5));
-        assert_eq!(
-            t.colour,
-            Some(Colour {
-                primaries: 1,
-                transfer: 1,
-                matrix: 1,
-                full: false
-            })
-        );
-        let p = t.plan(0.0, None).unwrap();
-        assert_eq!((p.fps, p.show.len(), p.decode), ((24, 1), 5, (0, 5)));
-        for k in 0..5 {
-            let (b, _) = t.read(&mut f, k).unwrap().unwrap();
-            assert_eq!(b[..4], START);
-            // (a picture and nothing else: the parameter sets are the header's)
-            assert_eq!(b[4], if k == 0 { 0x65 } else { 0x41 });
-        }
-        assert_eq!(t.setup[..5], [0, 0, 0, 1, 0x67]);
-        for junk in [&b""[..], b"not a video at all", &file[..200], &[0; 64]] {
-            assert!(track(&mut std::io::Cursor::new(junk)).is_err());
-        }
-        // (cut short in its frames: the ones there are)
-        let cut = &file[..file.len() - 3];
-        assert!(t.read(&mut std::io::Cursor::new(cut), 4).unwrap().is_none());
     }
 
     #[test]
