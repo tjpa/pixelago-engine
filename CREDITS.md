@@ -122,6 +122,9 @@ it matches the model's weights.
 - The Wan 2.1 VAE (`src/models/wan/`, Krea 2's latents and, in its RGBA form at /16, Qwen-Image 2.1's): Team Wan,
   Alibaba, "Wan: Open and Advanced Large-Scale Video Generative Models", 2025 (github.com/Wan-Video/Wan2.1,
   Apache-2.0).
+- LTX-2.5 (`src/models/ltx/`): Lightricks (github.com/Lightricks/LTX-2, code Apache-2.0; weights LTX-2.x Community
+  License Agreement). Its text encoder is a Gemma 4 12B (Google; `kernels/gemma4.cu`), whose layers follow the
+  published configuration and ComfyUI's implementation of them.
 
 ## The language models
 

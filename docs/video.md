@@ -309,12 +309,17 @@ there.
 - A filename prefix may name a folder that is not there yet: it is made. Before, the run failed at its last node, for
   images too.
 
+### Stage 5, so far
+
+- **The files** are read: the video VAE to run is the default one (a convolutional encoder, and a decoder with one
+  denoising step and attention over local windows), which the published workflows use, not `conv`.
+- **The text encoder** is built (`src/models/ltx/te.rs`), not yet on a node. It is a Gemma 4 12B read at every layer.
+  Its file carries its tokenizer, so the engine builds none in. Against the same weights multiplied exactly in f32 it is
+  1e-5 off after a layer and 4e-4 off in the features (`examples/ltx_te_check.rs`), for prompts of 23 and 1,369 tokens.
+- The padding the model was trained with is not run: it is masked, and RoPE only knows distances.
+
 ## Not settled
 
-- **LTX-2.5's files.** They are gated and have not been read here; the LTX column is from its published workflow and
-  the public code for the 2.x models. The repository has two video VAEs. The default one probably has the newer decoder
-  (one denoising step, with attention over local windows) and `conv` the older convolutional one. If the headers bear
-  that out, start with `conv`.
 - **LTX and still images.** Its published workflow compresses the first frame as video at a low quality before encoding
   it. NVENC would need a decoder beside it to do the same. Measure what leaving it out does, and whether JPEG does as
   well.
@@ -327,4 +332,4 @@ there.
    and `ferrite-aac` are out: the FDK licence is generally held to be incompatible with the GPL.
 2. **Sound in the native app.** `cpal` would be a new dependency. Proposed: leave it, and open the system's player,
    until the rest works.
-3. **LTX-2.5's download,** about 39 GB for the smallest int8 set. Not needed until stage 5.
+3. **LTX-2.5's download,** 39.7 GB for the int8 set the published workflows use. Done.

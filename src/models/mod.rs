@@ -5,6 +5,7 @@ pub mod ideogram;
 pub mod krea2;
 pub mod linear;
 pub mod lora;
+pub mod ltx;
 pub mod minimax;
 pub mod moss;
 pub mod qi21;
@@ -51,6 +52,7 @@ models!(
     minimax::vae::Vae,
     minimax::video_vae::VideoVae,
     minimax::audio_vae::AudioVae,
+    ltx::te::TextEncoder,
     moss::te::TextEncoder,
     moss::dit::Dit,
     flux2::dit::Dit,
