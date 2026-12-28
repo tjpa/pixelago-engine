@@ -65,7 +65,7 @@ Inputs marked ? are optional.
 | --- | --- | --- |
 | `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
 | `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`?, `strength` (LTX only) | `conditioning` |
-| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only) | `conditioning` |
+| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only), `video`?, `audio`?, `audio_vae`? (H3 only, and its `image` is optional) | `conditioning` |
 | `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (H3 does not need it), `width`, `height` (H3 only) | `latent` |
 | `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
 | `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
@@ -83,7 +83,7 @@ Inputs marked ? are optional.
     with its own position.
 - **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
   running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
-  node says which. The image is cut to the video's shape.
+  node says which. The image is cut to the video's shape. H3's also holds a clip or a sound that begins at the frame.
 - **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
   has `width` and `height` as well.
 - **Get video frame** makes a still, or the first frame of a video that carries on from this one.
@@ -500,6 +500,26 @@ reference pictures and a guide at frame 10 of 22:
 
 A second pass at 1664 × 960 after the latent upscaler takes two Frame guides to hold a first frame and a middle one at
 the new size, 0.8 s each; the text encoder does not run again.
+
+**Clips and sounds held in H3's video.** The same node takes a clip instead of the image, a sound, or both. As much of the
+clip's start is held as fits between its frame and the video's end, down to a length the model makes (17 k + 5 frames at
+24 a second), and its own sound with it when the audio VAE is wired in; a sound wired in is held instead of that one, for
+as long as the video lasts at most. What a clip or a sound overlaps with gives way to it. A sound is encoded with a little
+of what follows, then cut, so the cut leaves no silence at its end. A held sound stays when the video's size changes.
+
+Against a recording at 512 × 320 and 56 frames, with a clip of 22 frames and its sound at frame 0, a voice at frame 30 and an
+image at the last frame:
+
+| | Result |
+| --- | --- |
+| The clip's latent | 0.7 % |
+| The sounds' latents | 0.001 % |
+| A call of the diffusion model | 1.3–4.2 % for the picture (its own noise 0.9–3.2 %), 1.1–3.6 % for the sound (1.1–1.5 %) |
+
+This carries a video on: its last second, taken with Load video, held at frame 0 of the next. Tried once, at 832 × 480: the
+held frames come out at 30 to 34 dB of the clip's, and the picture changes no more at the seam than between other
+frames. The model says a held sound again, close to it but not the same (its spectrum over time correlates 0.61 with the
+clip's, in the recording too), so join the two videos after the held part.
 
 ## Not settled
 

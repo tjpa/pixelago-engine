@@ -13,7 +13,7 @@ use pixelago_engine::models::minimax::audio_vae::AudioVae;
 use pixelago_engine::models::minimax::frame_encoder::FrameEncoder;
 use pixelago_engine::models::minimax::sampler::Sampler;
 use pixelago_engine::models::minimax::video::{
-    Cond, Held, Label, Ref, SHIFT, VideoShape, noise, prompt_ids, seen_frames, split,
+    Cond, Held, HeldSound, Label, Ref, SHIFT, VideoShape, noise, prompt_ids, seen_frames, split,
 };
 use pixelago_engine::models::minimax::video_vae::VideoVae;
 use pixelago_engine::sampling::schedule::{ModelSampling, schedule};
@@ -92,17 +92,26 @@ fn main() {
             latent: up(&read(dir, &format!("key{i}")), &[24, 1, size(i).1 / 16, size(i).0 / 16]),
         })
         .collect();
-    // (and those a Frame guide holds, wherever they are)
+    // (and what a Frame guide holds, wherever it is: a picture, a clip, a sound, or the last two together)
     let guides: Vec<usize> = (m.get("guide_frames").and_then(|s| s.as_array()).into_iter().flatten())
         .map(|f| f.as_u64().unwrap() as usize)
         .collect();
-    let mut guided: Vec<Held> = (guides.iter().enumerate())
-        .map(|(i, frame)| Held {
-            frame: *frame,
-            latent: up(
-                &read(dir, &format!("gkey{i}")),
-                &[24, 1, num("height") / 16, num("width") / 16],
-            ),
+    let there = |name: &str| dir.join(format!("{name}.f32")).exists();
+    let (gw, gh) = (num("width"), num("height"));
+    let mut guided: Vec<(usize, Held)> = (guides.iter().enumerate())
+        .filter(|(i, _)| there(&format!("gkey{i}")))
+        .map(|(i, frame)| {
+            let z = read(dir, &format!("gkey{i}"));
+            let latent = up(&z, &[24, z.len() * 256 / 24 / gw / gh, gh / 16, gw / 16]);
+            (i, Held { frame: *frame, latent })
+        })
+        .collect();
+    let mut heard: Vec<(usize, HeldSound)> = (guides.iter().enumerate())
+        .filter(|(i, _)| there(&format!("gakey{i}")))
+        .map(|(i, frame)| {
+            let z = read(dir, &format!("gakey{i}"));
+            let latent = up(&z, &[32, 2, z.len() / 64]);
+            (i, HeldSound { frame: *frame, latent })
         })
         .collect();
     let mut text =
@@ -123,15 +132,48 @@ fn main() {
                 k.latent = own;
             }
         }
-        for (i, k) in guided.iter_mut().enumerate() {
-            let own = (enc.encode(&e, &read(dir, &format!("gpic{i}")), num("width"), num("height"))).unwrap();
+        for (i, k) in &mut guided {
+            let px = read(dir, &format!("gpic{i}"));
+            let n = px.len() / (3 * gw * gh);
+            let own = match n {
+                1 => enc.encode(&e, &px, gw, gh).unwrap(),
+                _ => {
+                    let clips = FrameEncoder::load(&e, &a[3], true).unwrap();
+                    let mut frame = |f: usize| Ok(px[f * 3 * gw * gh..][..3 * gw * gh].to_vec());
+                    (clips.encode_clip(&e, n, &mut frame, (gw, gh), &mut |_, _| Ok(()))).unwrap()
+                }
+            };
             println!(
-                "the latent held at frame {}: {:.3e}",
+                "the latent of {n} held at frame {}: {:.3e}",
                 k.frame,
                 error(&own.to_f32().unwrap(), &read(dir, &format!("gkey{i}")))
             );
             if a[5..].iter().any(|p| p == "own") {
                 k.latent = own;
+            }
+        }
+        for (i, k) in &mut heard {
+            let wav = read(dir, &format!("gwav{i}"));
+            let n = m["tensors"][format!("gwav{i}")][1].as_u64().unwrap() as usize;
+            let sound = pixelago_engine::video::Audio {
+                rate: m["guide_rates"][*i].as_u64().unwrap() as u32,
+                channels: wav.chunks(n).map(<[f32]>::to_vec).collect(),
+            };
+            let [l, r] = sound.ears(32_000);
+            // (the recording leaves out what is not a whole latent frame, half of it at each end)
+            let (off, whole) = (l.len() % 800 / 2, l.len() / 800 * 800);
+            let all = AudioEncoder::load(&a[4]).unwrap();
+            let all = all.encode(&e, [&l[off..][..whole], &r[off..][..whole]]).unwrap();
+            let own = HeldSound::cut(&e, k.frame, &all, k.latent.shape.0[2]).unwrap();
+            println!(
+                "the sound held at frame {} ({} latent frames of {}): {:.3e}",
+                k.frame,
+                k.latent.shape.0[2],
+                all.shape.0[2],
+                error(&own.latent.to_f32().unwrap(), &read(dir, &format!("gakey{i}")))
+            );
+            if a[5..].iter().any(|p| p == "own") {
+                *k = own;
             }
         }
         peak("encoding frames");
@@ -395,11 +437,13 @@ fn main() {
         if std::env::var("H3_NO_SOUNDS").is_err() {
             refs.extend(sounds.into_iter().map(Ref::Sound));
         }
-        held.extend(guided);
+        held.extend(guided.into_iter().map(|(_, k)| k));
+        let heard = heard.into_iter().map(|(_, k)| k).collect();
         let cond = Cond {
             text: up(&text, &[text.len() / 5120, 5120]),
             pictures: spans,
             held,
+            heard,
             refs,
         };
         let refined = sm.refine(&e, &cond.text).unwrap();

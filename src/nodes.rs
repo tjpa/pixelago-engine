@@ -1289,11 +1289,20 @@ pub fn catalog() -> Vec<Kind> {
     ));
     // (its Frame guide: the other of the two nodes has a kind of its own, above)
     let names = [r("FrameGuide", MINIMAX_VIDEO), ""];
-    v.extend(
-        guide_nodes(names, &H3V_PORTS, PORT_H3_LATENT_UPSCALER)
-            .into_iter()
-            .take(1),
-    );
+    let mut guide = guide_nodes(names, &H3V_PORTS, PORT_H3_LATENT_UPSCALER).swap_remove(0);
+    // (it can hold a clip or a sound too, so the image is one of three)
+    let optional = |port| Spec::Wire { port, required: false };
+    for (name, spec) in &mut guide.inputs {
+        if *name == "image" {
+            *spec = optional(PORT_IMAGE);
+        }
+    }
+    guide.inputs.extend([
+        ("video", optional(PORT_VIDEO)),
+        ("audio", optional(PORT_AUDIO)),
+        ("audio_vae", optional(PORT_H3_AUDIO_VAE)),
+    ]);
+    v.push(guide);
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1777,7 +1786,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "A video's prompt as conditioning (LTX-2.5). Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both; the text encoder does not see them, so describe them too."
         }
         "FrameGuide·MiniMax-H3 Video" => {
-            "Holds an image at a frame of the video (MiniMax-H3). The text encoder does not see it, so describe it in the prompt too. Put it before a second pass to hold a frame at the new size: a frame held there before, or at another size, gives way to it."
+            "Holds an image, a clip or a sound in the video from a frame on (MiniMax-H3). A clip's last second held at frame 0 carries it on. The text encoder does not see or hear them, so describe them in the prompt too. Put it before a second pass to hold an image or a clip at the new size: what was held there before, or at another size, gives way to it."
         }
         "UpscaleVideoLatent·MiniMax-H3 Video" => {
             "A latent video at another width and height (MiniMax-H3): sides a multiple of 32, best with the shape the video has. Decode it as it is, or give it a second pass of Sample at a low denoise. Its sound goes through unchanged."
@@ -2093,9 +2102,26 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.step = Some(5);
             u.help = Some("How closely the image is kept: 1.00 keeps it as it is.".into());
         }
+        ("FrameGuide", "frame") if family == Some(crate::formats::MINIMAX_VIDEO) => {
+            u.default = num(0);
+            u.help = Some("Where the image is, or where the clip and the sound begin. 0 is the first frame. Negative numbers count from the end: -1 is the last.".into());
+        }
         ("FrameGuide", "frame") => {
             u.default = num(0);
             u.help = Some("0 is the first frame. Negative numbers count from the end: -1 is the last.".into());
+        }
+        ("FrameGuide", "video") => {
+            u.label = Some("clip".into());
+            u.help = Some("Optional, instead of an image: a clip, cut to the video's shape. As much of its start is held as fits, down to 5, 22, 39... frames (17 more each time) at 24 a second. Load video can take a part from its middle or end. Its own sound goes with it when the audio VAE is wired in.".into());
+        }
+        ("FrameGuide", "audio") => {
+            u.label = Some("sound".into());
+            u.help = Some("Optional: a sound that begins at the frame, for as long as the video lasts at most. It is held instead of the clip's own.".into());
+        }
+        ("FrameGuide", "audio_vae") => {
+            u.label = Some("audio VAE".into());
+            u.help = Some("Needed with a sound, and for a clip's own sound to be held.".into());
+            u.needed_with = vec!["audio".into()];
         }
         ("FrameGuide", "image") => u.help = Some("The image, cut to the video's shape.".into()),
         ("FrameGuide", "latent") => {

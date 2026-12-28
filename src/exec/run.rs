@@ -2821,50 +2821,132 @@ impl Node<'_> {
         let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?)?;
         let strength = a.num("strength")? as f32 / 100.0;
         let (cond, gone) = cond.hold(held_frame(e, &enc, lat, image, a.num("frame")?, strength)?);
-        self.say_what_gave_way(&gone);
+        if let Some(text) = gave_way(["the image", "the images"], &gone) {
+            (self.ev)(Event::Text { node: self.id, text });
+        }
         Ok(vec![Value::LtxConditioning(Arc::new(cond))])
     }
 
+    /// An image, a clip or a sound held from a frame of the video on, beside what the conditioning holds already.
     fn frame_guide_minimax(&mut self) -> Result<Vec<Value>> {
-        use crate::models::minimax::{frame_encoder::FrameEncoder, video};
+        use crate::models::minimax::{audio_encoder::AudioEncoder, audio_vae, frame_encoder::FrameEncoder, video};
         let (a, e) = (&self.a, self.e);
-        let (
-            Some(Value::VideoConditioning(cond)),
-            Some(Value::VideoLatent(lat)),
-            Some(Value::VideoVae(vae)),
-            Some(image),
-        ) = (
-            a.wire("conditioning")?,
-            a.wire("latent")?,
-            a.wire("vae")?,
-            a.wire("image")?,
-        )
+        let (Some(Value::VideoConditioning(cond)), Some(Value::VideoLatent(lat)), Some(Value::VideoVae(vae))) =
+            (a.wire("conditioning")?, a.wire("latent")?, a.wire("vae")?)
         else {
             return Err(bad("Frame guide: missing inputs".into()));
         };
+        let audio_vae = match a.wire("audio_vae")? {
+            Some(Value::AudioVae(vae)) => Some(vae),
+            _ => None,
+        };
+        let (image, sound) = (a.wire("image")?, a.wire("audio")?);
+        let clip = match a.wire("video")? {
+            Some(Value::Video(v)) => Some(v),
+            _ => None,
+        };
+        if image.is_some() && clip.is_some() {
+            return Err(bad(
+                "Frame guide: it holds an image or a clip, not both. Use one Frame guide for each.".into(),
+            ));
+        }
+        if image.is_none() && clip.is_none() && sound.is_none() {
+            return Err(bad("Frame guide: wire in an image, a clip or a sound to hold".into()));
+        }
         let s = video::VideoShape::of_latent(&lat.video, &lat.audio)?;
         let (w, h) = (s.w * 16, s.h * 16);
-        let (frame, px) = frame_to_hold(image, a.num("frame")?, lat.frames, (w, h))?;
-        let latent = FrameEncoder::load(e, &vae.path, false)?.encode(e, &px, w, h)?;
-        let (cond, gone) = cond.hold(video::Held { frame, latent });
-        self.say_what_gave_way(&gone);
-        Ok(vec![Value::VideoConditioning(Arc::new(cond))])
-    }
-
-    /// Tells which frames a Frame guide's image took the place of, if any.
-    fn say_what_gave_way(&mut self, gone: &[usize]) {
-        let text = match gone {
-            [] => return,
-            [one] => format!("In place of the image held before at frame {one}"),
-            [most @ .., last] => {
-                let most: Vec<String> = most.iter().map(|f| f.to_string()).collect();
-                format!(
-                    "In place of the images held before at frames {} and {last}",
-                    most.join(", ")
-                )
-            }
+        let at = frame_of(a.num("frame")?, lat.frames)?;
+        let mut cond = (**cond).clone();
+        let (mut said, mut silent) = (vec![], false);
+        // (the sound to hold and the latent frames of it there is room for)
+        let mut to_hear = match sound {
+            Some(Value::Audio(s0)) => Some((s0.clone(), (3 * s.audio).saturating_sub(5 * at) / 3)),
+            _ => None,
         };
-        (self.ev)(Event::Text { node: self.id, text });
+        if to_hear.is_some() && audio_vae.is_none() {
+            return Err(bad("Frame guide: a sound needs the audio VAE".into()));
+        }
+        let mut gone = vec![];
+        if let Some(image) = image {
+            let px = cut_to(image, (w, h))?;
+            let latent = FrameEncoder::load(e, &vae.path, false)?.encode(e, &px, w, h)?;
+            (cond, gone) = cond.hold(video::Held { frame: at, latent });
+        }
+        if let Some(v) = clip {
+            let room = lat.frames - at;
+            let Some(taken) = video::clip_frames(v.frames.len(), v.fps(), room) else {
+                return Err(bad(if room < 5 {
+                    format!("Frame guide: a clip is at least 5 frames, and {room} are left from frame {at} on")
+                } else {
+                    format!(
+                        "Frame guide: the clip is too short. It has to last 5 frames at {} a second.",
+                        video::FPS
+                    )
+                }));
+            };
+            let n = taken.len();
+            match (&v.audio, audio_vae) {
+                (Some(own), Some(_)) if to_hear.is_none() => {
+                    to_hear = Some((own.clone(), video::sound_within(n)));
+                }
+                (Some(_), None) => silent = true,
+                _ => {}
+            }
+            said.push(format!(
+                "{:.1} of the clip's {:.1} seconds held, frames {at} to {}",
+                n as f64 / video::FPS as f64,
+                v.frames.len() as f64 / v.fps(),
+                at + n - 1
+            ));
+            let (pw, ph) = v.frames.size();
+            let mut frame = |i: usize| {
+                let rgb = v.frames.get(taken[i])?;
+                Ok(crate::resize::to_canvas(&rgb, pw as usize, ph as usize, w, h, true))
+            };
+            let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+            let enc = FrameEncoder::load(e, &vae.path, true)?;
+            let latent = enc.encode_clip(e, n, &mut frame, (w, h), &mut |k, of| step(ev, id, stop, k, of, None))?;
+            (cond, gone) = cond.hold(video::Held { frame: at, latent });
+        }
+        said.extend(gave_way(["what was"; 2], &gone));
+        // (a track may be empty)
+        let to_hear = to_hear.filter(|(s, _)| s.channels.first().is_some_and(|c| !c.is_empty()));
+        if let (Some((sound, room)), Some(vae)) = (to_hear, audio_vae) {
+            if room == 0 {
+                return Err(bad(format!("Frame guide: no sound is left from frame {at} on")));
+            }
+            // (some more than there is room for, so that what is cut off ends nothing that is heard)
+            let most = (room + SOUND_PAST) * sound.rate as usize / video::AUDIO_RATE;
+            let sound = crate::video::Audio {
+                rate: sound.rate,
+                channels: (sound.channels.iter())
+                    .map(|c| c[..c.len().min(most)].to_vec())
+                    .collect(),
+            };
+            let [left, right] = sound.ears(audio_vae::RATE);
+            let latent = AudioEncoder::load(&vae.path)?.encode(e, [&left, &right])?;
+            let held = video::HeldSound::cut(e, at, &latent, room)?;
+            said.push(format!(
+                "{:.1} seconds of sound held",
+                held.latent.shape.0[2] as f64 / video::AUDIO_RATE as f64
+            ));
+            let gone;
+            (cond, gone) = cond.hold_sound(held);
+            said.extend(gave_way(["the sound", "the sounds"], &gone));
+        }
+        if clip.is_some() || sound.is_some() || !said.is_empty() {
+            (self.ev)(Event::Text {
+                node: self.id,
+                text: said.join("\n"),
+            });
+        }
+        if silent {
+            (self.ev)(Event::Notice {
+                node: self.id,
+                text: "The clip's sound is left out. Wire in the audio VAE to hold it.".into(),
+            });
+        }
+        Ok(vec![Value::VideoConditioning(Arc::new(cond))])
     }
 
     fn sample_ltx(&mut self) -> Result<Vec<Value>> {
@@ -3667,7 +3749,7 @@ fn held_frame(
 ) -> Result<ltx::sampler::Held> {
     let v = ltx_video(lat)?;
     let (w, h) = (v.w * ltx::dit::PIXELS, v.h * ltx::dit::PIXELS);
-    let (frame, px) = frame_to_hold(image, frame, lat.frames, (w, h))?;
+    let (frame, px) = (frame_of(frame, lat.frames)?, cut_to(image, (w, h))?);
     Ok(ltx::sampler::Held {
         frame,
         latent: enc.encode(e, &px, w, h)?,
@@ -3675,12 +3757,11 @@ fn held_frame(
     })
 }
 
-/// The frame that `frame` names (a negative one counted from the end) of a video of `frames`, and `image` cut to the
-/// video's `w` x `h` for it.
-fn frame_to_hold(image: &Value, frame: i64, frames: usize, (w, h): (usize, usize)) -> Result<(usize, Vec<f32>)> {
-    let Value::Image { rgb, w: pw, h: ph, .. } = image else {
-        return Err(bad("a frame to hold must be an image".into()));
-    };
+/// The latent frames of a held sound that are encoded past those there is room for: more than its encoder sees ahead.
+const SOUND_PAST: usize = 16;
+
+/// The frame that `frame` names (a negative one counted from the end) of a video of `frames`.
+fn frame_of(frame: i64, frames: usize) -> Result<usize> {
     let of = frames as i64;
     let at = if frame < 0 { of + frame } else { frame };
     if !(0..of).contains(&at) {
@@ -3689,6 +3770,28 @@ fn frame_to_hold(image: &Value, frame: i64, frames: usize, (w, h): (usize, usize
             of - 1
         )));
     }
-    let px = crate::resize::to_canvas(rgb, *pw as usize, *ph as usize, w, h, true);
-    Ok((at as usize, px))
+    Ok(at as usize)
+}
+
+/// The picture `image` cut to the shape of `w` x `h`, at that size.
+fn cut_to(image: &Value, (w, h): (usize, usize)) -> Result<Vec<f32>> {
+    let Value::Image { rgb, w: pw, h: ph, .. } = image else {
+        return Err(bad("a frame to hold must be an image".into()));
+    };
+    Ok(crate::resize::to_canvas(rgb, *pw as usize, *ph as usize, w, h, true))
+}
+
+/// What a Frame guide says of what it held before (named as one and as several) at the frames `gone`, which gave way.
+fn gave_way([one, several]: [&str; 2], gone: &[usize]) -> Option<String> {
+    match gone {
+        [] => None,
+        [at] => Some(format!("In place of {one} held before at frame {at}")),
+        [most @ .., last] => {
+            let most: Vec<String> = most.iter().map(|f| f.to_string()).collect();
+            Some(format!(
+                "In place of {several} held before at frames {} and {last}",
+                most.join(", ")
+            ))
+        }
+    }
 }

@@ -121,6 +121,7 @@ pub struct Cond {
     pub text: Tensor,
     pub pictures: Vec<(usize, usize)>,
     pub held: Vec<Held>,
+    pub heard: Vec<HeldSound>,
     pub refs: Vec<Ref>,
 }
 
@@ -139,6 +140,7 @@ impl Cond {
             text,
             pictures: vec![],
             held: vec![],
+            heard: vec![],
             refs: vec![],
         }
     }
@@ -150,6 +152,7 @@ impl Cond {
             text,
             pictures: spans.iter().map(|&(at, n)| (at - 1, n + 2)).collect(),
             held,
+            heard: vec![],
             refs: vec![],
         }
     }
@@ -162,24 +165,45 @@ impl Cond {
         }
     }
 
-    /// This with `new` held too, and the frames that gave way to it: one already at its place, and those of another
-    /// size.
+    /// This with `new` held too, and the first frames of what gave way to it: what is held at any of its frames, and
+    /// what is of another size.
     pub fn hold(&self, new: Held) -> (Cond, Vec<usize>) {
-        let stays = |k: &Held| k.frame != new.frame && k.latent.shape == new.latent.shape;
+        let stays = |k: &Held| {
+            let apart = k.frame + k.frames() <= new.frame || new.frame + new.frames() <= k.frame;
+            apart && k.latent.shape.0[2..] == new.latent.shape.0[2..]
+        };
         let (mut held, gone): (Vec<_>, Vec<_>) = self.held.iter().cloned().partition(stays);
         held.push(new);
         (Cond { held, ..self.clone() }, gone.iter().map(|k| k.frame).collect())
     }
 
-    /// Why this prompt's held frames do not fit a video of `shape`, when they do not.
+    /// This with the sound `new` held too, and the frames at which the sounds began that gave way to it: those heard
+    /// at the same time.
+    pub fn hold_sound(&self, new: HeldSound) -> (Cond, Vec<usize>) {
+        let stays = |k: &HeldSound| k.thirds().end <= new.thirds().start || new.thirds().end <= k.thirds().start;
+        let (mut heard, gone): (Vec<_>, Vec<_>) = self.heard.iter().cloned().partition(stays);
+        heard.push(new);
+        (Cond { heard, ..self.clone() }, gone.iter().map(|k| k.frame).collect())
+    }
+
+    /// Why what this prompt holds does not fit a video of `shape`, when it does not.
     pub fn misfit(&self, shape: &VideoShape) -> Option<String> {
+        if let Some(k) = self.heard.iter().find(|k| k.thirds().end > 3 * shape.audio) {
+            return Some(format!(
+                "the conditioning holds a sound from {:.1} to {:.1} seconds, and the latent's video is {:.1} seconds long. \
+                 Put a Frame guide between them, with this latent and the sound, to hold as much of it as fits",
+                k.frame as f64 / FPS as f64,
+                k.thirds().end as f64 / (3 * AUDIO_RATE) as f64,
+                shape.video_frames() as f64 / FPS as f64
+            ));
+        }
         let off = (self.held.iter())
-            .find(|k| k.latent.shape.0 != [24, 1, shape.h, shape.w] || k.frame >= shape.video_frames())?;
+            .find(|k| k.latent.shape.0[2..] != [shape.h, shape.w] || k.frame + k.frames() > shape.video_frames())?;
         let [_, _, h, w] = off.latent.shape.dims4("a held frame").ok()?;
         Some(format!(
             "the conditioning holds frame {} of a video of {} x {}, and the latent is {} x {} with {} frames. Put a Frame \
              guide between them, with this latent, to hold the frame at its size",
-            off.frame,
+            off.frame + off.frames() - 1,
             w * 16,
             h * 16,
             shape.w * 16,
@@ -253,11 +277,57 @@ pub fn prompt_ids(tok: &tokenizers::Tokenizer, prompt: &str, refs: &[Label]) -> 
     Ok(all)
 }
 
-/// A picture held in the video: the video frame it is, and its latent ([24, 1, h, w] at the video's size).
+/// A picture or a clip held in the video: the video frame it is or begins at, and its latent ([24, frames, h, w] at the
+/// video's size, one frame of it a picture).
 #[derive(Clone)]
 pub struct Held {
     pub frame: usize,
     pub latent: Tensor,
+}
+
+impl Held {
+    /// The video frames it holds.
+    fn frames(&self) -> usize {
+        (0..self.latent.shape.0[1]).map(frames_of).sum()
+    }
+}
+
+/// A sound held in the video: the video frame it begins at, and its latent ([32, 2, frames]).
+#[derive(Clone)]
+pub struct HeldSound {
+    pub frame: usize,
+    pub latent: Tensor,
+}
+
+impl HeldSound {
+    /// The first `frames` latent frames of `latent` (all, when it has no more), from the video's `frame` on.
+    pub fn cut(e: &Engine, frame: usize, latent: &Tensor, frames: usize) -> Result<HeldSound> {
+        let [c, ears, of] = latent.shape.dims3("a sound's latent")?;
+        if of <= frames {
+            return Ok(HeldSound {
+                frame,
+                latent: latent.clone(),
+            });
+        }
+        let kept: Vec<f32> = (latent.to_f32()?.chunks(of))
+            .flat_map(|ear| ear[..frames].to_vec())
+            .collect();
+        Ok(HeldSound {
+            frame,
+            latent: Tensor::from_f32(&e.dev, [c, ears, frames], &kept)?,
+        })
+    }
+
+    /// When it is heard, in thirds of a latent frame (a video frame is five).
+    fn thirds(&self) -> std::ops::Range<usize> {
+        let start = 5 * self.frame;
+        start..start + 3 * self.latent.shape.0[2]
+    }
+}
+
+/// The latent frames of a sound that end within `frames` video frames.
+pub fn sound_within(frames: usize) -> usize {
+    5 * frames / 3
 }
 
 /// How large a reference picture is taken.
@@ -323,7 +393,10 @@ pub fn unknown_reference(prompt: &str, kind: &str, count: usize) -> Option<usize
 pub struct Prompt {
     text: Tensor,
     pictures: Vec<(usize, usize)>,
-    held: Vec<(usize, Tensor)>,
+    /// the pictures and clips held: the video frame each begins at, its latent frames and its rows
+    held: Vec<(usize, usize, Tensor)>,
+    /// the sounds held: the video frame each begins at and its latent frames (its rows are the first of `sounds`)
+    heard: Vec<(usize, usize)>,
     /// the references' rows, the pictures' and clips' and then the sounds', and what they are in order
     seen: Vec<Tensor>,
     sounds: Vec<Tensor>,
@@ -339,9 +412,14 @@ struct Place {
     sound: usize,
 }
 
+/// The video frames that latent frame `f` of a video or a clip holds.
+fn frames_of(f: usize) -> usize {
+    if f.is_multiple_of(5) { 1 } else { 4 }
+}
+
 /// How long latent frame `f` of a video or a clip lasts, in units of the positions' time (a sound's latent frame).
 fn span(f: usize) -> f64 {
-    5.0 / 3.0 * if f.is_multiple_of(5) { 1.0 } else { 4.0 }
+    5.0 / 3.0 * frames_of(f) as f64
 }
 
 impl Place {
@@ -362,6 +440,7 @@ impl Prompt {
             text,
             pictures: vec![],
             held: vec![],
+            heard: vec![],
             seen: vec![],
             sounds: vec![],
             refs: vec![],
@@ -370,7 +449,7 @@ impl Prompt {
 
     /// The picture rows that are given, not made: the held frames', then the references'.
     fn given(&self) -> impl Iterator<Item = &Tensor> {
-        (self.held.iter().map(|k| &k.1)).chain(&self.seen)
+        (self.held.iter().map(|k| &k.2)).chain(&self.seen)
     }
 
     /// Its rows: the text's, the pictures' given and the sounds'.
@@ -390,9 +469,16 @@ const HELD: f32 = 1e-3;
 /// picture a unit of time, a sound one for each of its latent frames, and a clip and its sound beginning together and
 /// taking the longer's; then, all from there on, the sound's (a latent frame a unit of time, an ear at each edge of the
 /// picture) and the video's (5/3 a video frame, a latent frame holding 1, 4, 4, 4 and 4 of them in turn). The rows are
-/// in the calls' order: the text, the held frames, each where its video frame is, the pictures and clips referred to,
-/// the sounds referred to, the sound and the video.
-fn positions(text: usize, held: impl Iterator<Item = usize>, refs: &[Place], s: &VideoShape) -> Vec<f32> {
+/// in the calls' order: the text, the pictures and clips held (`held`: the video frame each begins at, and its latent
+/// frames), the pictures and clips referred to, the sounds held (`heard`, likewise), those referred to, the sound and
+/// the video.
+fn positions(
+    text: usize,
+    held: &[(usize, usize)],
+    heard: &[(usize, usize)],
+    refs: &[Place],
+    s: &VideoShape,
+) -> Vec<f32> {
     let mut pos = Vec::with_capacity(3 * (text + 2 * s.audio + s.video_rows()));
     for r in 0..text {
         pos.extend([r as f32, 0.0, 0.0]);
@@ -428,13 +514,17 @@ fn positions(text: usize, held: impl Iterator<Item = usize>, refs: &[Place], s: 
         })
         .collect();
     let own = [s.h, s.w];
-    for frame in held {
-        plane(&mut pos, start + 5.0 / 3.0 * frame as f64, own);
+    let shown = |frame: usize| start + 5.0 / 3.0 * frame as f64;
+    for (frame, frames) in held {
+        clip(&mut pos, shown(*frame), *frames, own);
     }
     for (t, r) in &at {
         if let Some(size) = r.size {
             clip(&mut pos, *t, r.frames.unwrap_or(1), size);
         }
+    }
+    for (frame, frames) in heard {
+        ears(&mut pos, shown(*frame), *frames, own);
     }
     for (t, r) in &at {
         ears(&mut pos, *t, r.sound, r.size.unwrap_or(own));
@@ -516,14 +606,15 @@ impl Sampler {
         };
         let mut held = Vec::with_capacity(cond.held.len());
         for k in &cond.held {
+            let frames = k.latent.shape.dims4("a held frame")?[1];
             ensure!(
-                k.latent.shape.0 == [24, 1, shape.h, shape.w],
+                frames > 0 && k.latent.shape.0 == [24, frames, shape.h, shape.w],
                 "a held frame is {:?} in a video of {} x {} latents",
                 k.latent.shape,
                 shape.h,
                 shape.w
             );
-            held.push((k.frame, given(&k.latent, [1, shape.h, shape.w])?));
+            held.push((k.frame, frames, given(&k.latent, [frames, shape.h, shape.w])?));
         }
         let (mut seen, mut sounds, mut refs) = (vec![], vec![], vec![]);
         let mut look = |z: &Tensor, clip: bool| -> Result<Place> {
@@ -544,14 +635,14 @@ impl Sampler {
         // (a sound is given as it is, with no noise)
         let mut hear = |z: &Tensor| -> Result<usize> {
             let [c, ears, frames] = z.shape.dims3("a reference sound")?;
-            ensure!(
-                c == 32 && ears == 2 && frames > 0,
-                "a reference sound's latent is {:?}",
-                z.shape
-            );
+            ensure!(c == 32 && ears == 2 && frames > 0, "a sound's latent is {:?}", z.shape);
             sounds.push(audio_rows(e, z, frames, 1.0)?);
             Ok(frames)
         };
+        let mut heard = Vec::with_capacity(cond.heard.len());
+        for k in &cond.heard {
+            heard.push((k.frame, hear(&k.latent)?));
+        }
         for r in &cond.refs {
             refs.push(match r {
                 Ref::Picture(z) => look(z, false)?,
@@ -569,6 +660,7 @@ impl Sampler {
             text: self.refine(e, &cond.text)?,
             pictures: cond.pictures.clone(),
             held,
+            heard,
             seen,
             sounds,
             refs,
@@ -676,7 +768,13 @@ impl Sampler {
         parts.extend([part(c, a, 0, 1, 12 * d), part(c + a, v, 0, 0, 0)]);
         let rows = Rows {
             parts,
-            pos: positions(t, prompt.held.iter().map(|h| h.0), &prompt.refs, &shape),
+            pos: positions(
+                t,
+                &prompt.held.iter().map(|h| (h.0, h.1)).collect::<Vec<_>>(),
+                &prompt.heard,
+                &prompt.refs,
+                &shape,
+            ),
             chunk,
             heads: self.dims.heads.div_ceil(parts_of_heads),
         };
@@ -1001,7 +1099,7 @@ mod tests {
             ..Place::default()
         };
         let refs = [picture([2, 4]), picture([4, 2]), sound(2), sound(1)];
-        let pos = positions(5, [1].into_iter(), &refs, &s);
+        let pos = positions(5, &[(1, 1)], &[], &refs, &s);
         let time: Vec<f32> = pos.chunks(3).map(|p| p[0]).collect();
         let held = 10.0 + 5.0 / 3.0;
         let mut want = vec![0.0, 1.0, 2.0, 3.0, 4.0];
@@ -1030,7 +1128,7 @@ mod tests {
         };
         // (two latent frames: 1 and 4 video frames, 25/3 in all)
         for (sound, after) in [(3, 5.0 + 25.0 / 3.0), (9, 14.0)] {
-            let pos = positions(5, [].into_iter(), &[clip(sound)], &s);
+            let pos = positions(5, &[], &[], &[clip(sound)], &s);
             let row = |k: usize| &pos[3 * k..3 * k + 3];
             let second = (5.0f64 + 5.0 / 3.0) as f32;
             assert_eq!((row(5)[0], row(7)[0], row(8)[0]), (5.0, 5.0, second));
@@ -1040,6 +1138,34 @@ mod tests {
             assert_eq!(row(ears + sound), [5.0, 0.0, row(7)[2]]);
             assert_eq!(row(ears + 2 * sound)[0], after as f32);
         }
+    }
+
+    /// A clip held and a sound held begin at their video frame, after the references, on the video's own grid.
+    #[test]
+    fn what_is_held_begins_at_its_frame() {
+        let s = VideoShape {
+            frames: 7,
+            h: 4,
+            w: 4,
+            audio: 37,
+        };
+        let picture = Place {
+            size: Some([2, 2]),
+            ..Place::default()
+        };
+        let pos = positions(5, &[(3, 2)], &[(3, 2)], &[picture], &s);
+        let row = |k: usize| &pos[3 * k..3 * k + 3];
+        // (the text, the clip's two latent frames of 4 rows, the picture, the sound's ears)
+        let video = 5 + 8 + 1 + 4 + 74;
+        assert_eq!(
+            (row(5)[0], row(9)[0], row(13)[0]),
+            (11.0, (11.0f64 + 5.0 / 3.0) as f32, 5.0)
+        );
+        assert_eq!([row(5)[1], row(5)[2]], [row(video)[1], row(video)[2]]);
+        assert_eq!((row(14)[0], row(15)[0], row(16)[0]), (11.0, 12.0, 11.0));
+        assert_eq!([row(14)[2], row(16)[2]], [row(18)[2], row(18 + 37)[2]]);
+        assert_eq!(row(18)[0], 6.0);
+        assert_eq!(pos.len(), 3 * (video + s.video_rows()));
     }
 
     #[test]

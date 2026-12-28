@@ -853,7 +853,41 @@ fn held_frames_pinned_and_streamed_alike() {
         let run = m.video_run_in(&e, &p, s, split).unwrap();
         run.velocity(&e, &x, 0.7).unwrap().to_f32().unwrap()
     };
+    // (a clip of 5 frames gives way to what is held at any of them, and a sound to one heard at the same time)
+    let mut r = Rng::new(31);
+    let clip = video::Held {
+        frame: 3,
+        latent: Tensor::from_f32(&e.dev, [24, 2, s.h, s.w], &r.vec_f32(48 * s.h * s.w)).unwrap(),
+    };
+    let (moving, gone) = both.hold(clip);
+    assert_eq!((frames(&moving), gone), (vec![0, 21, 3], vec![]));
+    for (frame, gives) in [(2, vec![]), (3, vec![3]), (7, vec![3]), (8, vec![])] {
+        let (_, gone) = moving.hold(video::Held { frame, ..first.clone() });
+        assert_eq!(gone, gives, "at frame {frame}");
+    }
+    assert!(moving.misfit(&s).is_none());
+    let sound = Tensor::from_f32(&e.dev, [32, 2, 12], &r.vec_f32(768)).unwrap();
+    let cut = video::HeldSound::cut(&e, 3, &sound, 5).unwrap();
+    let (all, some) = (sound.to_f32().unwrap(), cut.latent.to_f32().unwrap());
+    assert_eq!(cut.latent.shape.0, [32, 2, 5]);
+    assert!(all.chunks(12).zip(some.chunks(5)).all(|(a, b)| a[..5] == *b));
+    let (loud, gone) = moving.hold_sound(cut.clone());
+    assert_eq!((loud.heard.len(), gone), (1, vec![]));
+    // (from latent frame 5 to 10; a sound at frame 6 begins at the 10th)
+    for (frame, gives) in [(5, vec![3]), (6, vec![])] {
+        let (_, gone) = loud.hold_sound(video::HeldSound { frame, ..cut.clone() });
+        assert_eq!(gone, gives, "at frame {frame}");
+    }
+    let (late, _) = both.hold_sound(video::HeldSound {
+        frame: 20,
+        latent: sound.clone(),
+    });
+    assert!(late.misfit(&s).unwrap().contains("sound"));
     let m = Sampler::load(&e, &path).unwrap();
+    let want = call(&m, &loud, (8192, 1));
+    pin("velocity with a held clip and sound", &want, HELD_CLIP, 2e-3);
+    assert!(bits(&call(&m, &loud, (100, 2))) == bits(&want));
+    assert!(bits(&call(&m, &moving, (8192, 1))) != bits(&want));
     let want = call(&m, &both, (8192, 1));
     pin("velocity with held frames", &want, HELD, 2e-3);
     for split in [(16, 1), (100, 2)] {
@@ -945,6 +979,20 @@ fn a_video_lora_runs_beside_the_int8_products() {
     }
 }
 
+const HELD_CLIP: &[f64] = &[
+    18496.0,
+    -0.015986375706312634,
+    0.5772787947986645,
+    0.7897908842081438,
+    -0.2714530825614929,
+    -0.04117388278245926,
+    0.2895573377609253,
+    0.022531650960445404,
+    0.3003152906894684,
+    -1.3121079206466675,
+    0.38511285185813904,
+    -1.8365569114685059,
+];
 const HELD: &[f64] = &[
     18496.0,
     -0.017214214279107704,
