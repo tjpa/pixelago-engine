@@ -136,8 +136,6 @@ struct Job {
     offset: u64,
     bytes: u64,
     convert: Convert,
-    /// a fetch that first reads the weight from `path` into its new host copy (`fetch`)
-    fill: bool,
 }
 
 struct Ent {
@@ -166,6 +164,9 @@ struct Ent {
     src: Option<Src>,
     /// its host copy is ordinary (pageable) memory, not pinned: `pageable_alloc`
     pageable: bool,
+    /// its host copy is new and does not hold the weight yet: the next fetch to run reads it from `origin` first. (A
+    /// fetch cancelled, or that found the GPU full, leaves this set, so the one after it fills the copy.)
+    empty: bool,
     /// where a parked weight's bytes are in a model file (none for a tensor parked from the GPU): what a fetch reads
     /// when it has no host copy, and what lets `fetch_resident` let its host copy go
     origin: Option<Src>,
@@ -435,6 +436,7 @@ impl WeightStore {
             holds: 0,
             src: None,
             pageable,
+            empty: false,
             origin: src.clone(),
         });
         // (a weight kept on disk has nothing to read until it is fetched)
@@ -450,7 +452,6 @@ impl WeightStore {
                     offset,
                     bytes,
                     convert,
-                    fill: false,
                 },
             )
         };
@@ -554,24 +555,19 @@ impl WeightStore {
         if let Some((h, pageable)) = made {
             e.host = h;
             e.pageable = pageable;
+            e.empty = true;
+            e.src = None;
         }
-        // (from its file when it has no host copy; into its new host copy first when it has just been given one)
+        // (from its file when it has no host copy; an empty one is filled by the worker: `Ent::empty`)
         let job = match e.src.clone() {
-            Some(src) => {
-                let fill = made.is_some();
-                if fill {
-                    e.src = None;
-                }
-                Job {
-                    kind: Kind::Fetch,
-                    id: w.id,
-                    path: src.path,
-                    offset: src.offset,
-                    bytes: src.bytes,
-                    convert: src.convert,
-                    fill,
-                }
-            }
+            Some(src) => Job {
+                kind: Kind::Fetch,
+                id: w.id,
+                path: src.path,
+                offset: src.offset,
+                bytes: src.bytes,
+                convert: src.convert,
+            },
             None => Job {
                 kind: Kind::Fetch,
                 id: w.id,
@@ -579,7 +575,6 @@ impl WeightStore {
                 offset: 0,
                 bytes: 0,
                 convert: Convert::None,
-                fill: false,
             },
         };
         let seq = push(&mut st, job);
@@ -633,6 +628,7 @@ impl WeightStore {
         let b = e.bytes;
         e.host = HostPtr(std::ptr::null_mut());
         e.pageable = false;
+        e.empty = false;
         e.src = e.origin.clone();
         st.host_used -= b;
         Ok(())
@@ -772,6 +768,10 @@ impl WeightStore {
         let (ptr, bytes) = {
             let mut st = self.sh.st.lock().unwrap();
             let e = live(&mut st, w.id, "copy_back")?;
+            // (its fetch, done by now, failed: nothing on the GPU to copy)
+            if e.failed.is_some() {
+                return Ok(());
+            }
             (e.ptr, e.bytes)
         };
         let Some((host, pageable)) = self.host_copy(bytes, &path) else {
@@ -936,6 +936,7 @@ impl WeightStore {
             holds: 0,
             src: None,
             pageable,
+            empty: false,
             origin: None,
         });
         Ok(OwnedWeight {
@@ -1639,10 +1640,16 @@ fn run_fetch(sh: &Shared, io: &mut Io, job: &Job) -> Result<()> {
 
 fn run_fetch_timed(sh: &Shared, io: &mut Io, job: &Job, t0: std::time::Instant) -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
-    let (bytes, host, ready, pageable) = {
+    let (bytes, host, ready, pageable, fill) = {
         let st = sh.st.lock().unwrap();
         let e = &st.tab[job.id];
-        (e.bytes, e.host, e.ready, e.pageable)
+        (
+            e.bytes,
+            e.host,
+            e.ready,
+            e.pageable,
+            e.origin.clone().filter(|_| e.empty),
+        )
     };
     let dropped = {
         let mut st = sh.st.lock().unwrap();
@@ -1686,22 +1693,30 @@ fn run_fetch_timed(sh: &Shared, io: &mut Io, job: &Job, t0: std::time::Instant) 
     // (set before the copies, so a drop after a failed read still frees the buffer)
     sh.st.lock().unwrap().tab[job.id].ptr = d;
     // a new host copy: read from the file first (then copied to the GPU from it, as later fetches copy)
-    if job.fill
-        && let Err(err) = read_to_host(io, job, host)
-    {
-        // the new host copy does not hold the weight: let go, so the next fetch reads the file again (nothing else
-        // reads the copy yet: the GPU copies from it are queued after it is filled)
+    if let Some(src) = fill {
+        let read = Job {
+            kind: Kind::Fetch,
+            id: job.id,
+            path: src.path.clone(),
+            offset: src.offset,
+            bytes: src.bytes,
+            convert: src.convert,
+        };
+        let r = read_to_host(io, &read, host);
         let mut st = sh.st.lock().unwrap();
         let e = &mut st.tab[job.id];
-        if let Some(origin) = e.origin.clone() {
+        e.empty = false;
+        if let Err(err) = r {
+            // let go, so the next fetch reads the file again (nothing else reads the copy yet: the GPU copies from it
+            // are queued after it is filled)
             host_free(e.host, e.bytes, e.pageable);
             let b = e.bytes;
             e.host = HostPtr(std::ptr::null_mut());
             e.pageable = false;
-            e.src = Some(origin);
+            e.src = Some(src);
             st.host_used -= b;
+            return Err(err);
         }
-        return Err(err);
     }
     if host.0.is_null() {
         // kept on disk: read from its file as a load reads
@@ -1827,6 +1842,7 @@ impl WeightStore {
                 own: true,
             }),
             pageable: false,
+            empty: false,
             origin: None,
         });
         Ok(OwnedWeight {
