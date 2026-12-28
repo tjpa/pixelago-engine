@@ -163,6 +163,31 @@ pub fn scale_to_megapixels(rgb: &[u8], w: usize, h: usize, mp: f64) -> (Vec<u8>,
     (lanczos_rgb(rgb, w, h, ow, oh), ow, oh)
 }
 
+/// A picture (`rgb`, h x w x 3) at a video's size as h x w x 3 floats in 0..1: stretched to it, or with `cut` the
+/// middle of it in the video's shape.
+pub fn to_canvas(rgb: &[u8], w: usize, h: usize, cw: usize, ch: usize, cut: bool) -> Vec<f32> {
+    let (mut x0, mut y0) = (0, 0);
+    if cut {
+        let (have, want) = (w as f64 / h as f64, cw as f64 / ch as f64);
+        if have > want {
+            x0 = ((w as f64 - w as f64 * (want / have)) / 2.0).round_ties_even() as usize;
+        } else if have < want {
+            y0 = ((h as f64 - h as f64 * (have / want)) / 2.0).round_ties_even() as usize;
+        }
+    }
+    let (iw, ih) = (w - 2 * x0, h - 2 * y0);
+    let inner: Vec<u8> = (y0..y0 + ih)
+        .flat_map(|y| &rgb[(y * w + x0) * 3..(y * w + x0 + iw) * 3])
+        .copied()
+        .collect();
+    let px = if (iw, ih) == (cw, ch) {
+        inner
+    } else {
+        lanczos_rgb(&inner, iw, ih, cw, ch)
+    };
+    px.iter().map(|v| *v as f32 / 255.0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

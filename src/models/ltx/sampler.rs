@@ -1,22 +1,73 @@
-//! Sampling with LTX-2.5: the carried vector (the video's latent, then the sound's), its noise, and the two passes'
-//! schedules. The second pass starts from the first's latents, the video's upscaled, with noise mixed in again.
+//! Sampling with LTX-2.5: the carried vector (the video's latent, then the sound's), its noise, the frames held in it,
+//! and the passes' schedules. A second pass starts from the first's latents, the video's upscaled, with noise mixed in
+//! again.
+//!
+//! A frame held at strength s keeps s of its picture: it is sampled at 1 - s of the video's sigma. The video's first
+//! latent frame is one picture, so one held there takes its place; any other follows the video's own frames as a guide.
+use std::cell::RefCell;
+
 use crate::Engine;
-use crate::error::{Result, ensure};
+use crate::error::{Error, Result, ensure};
+use crate::launch::{arg, blocks_for, launch};
+use crate::models::moss::sampler::Preview;
+use crate::ops;
 use crate::sampling::schedule::ModelSampling;
 use crate::sampling::solvers::{self, Pred, Sampler, lincomb};
 use crate::tensor::{DType, Tensor};
 
-use super::dit::{CH, Dit, Prompt, Video};
+use super::dit::{CH, Dit, FRAMES, LTX, PIXELS, Prompt, SOUND_BINS, SOUND_CH, Video};
+use super::te::Features;
 
 /// The distilled model's schedule.
 pub const DISTILLED: [f32; 9] = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0];
 /// Its second pass's.
 pub const REFINE: [f32; 4] = [0.85, 0.725, 0.4219, 0.0];
-/// (its sigmas are the times themselves)
-const SAMPLING: ModelSampling = ModelSampling::DiscreteFlow {
-    shift: 1.0,
-    multiplier: 1000.0,
-};
+/// What the standard schedulers and samplers go by.
+pub const SAMPLING: ModelSampling = ModelSampling::Flux { shift: 2.37 };
+
+/// `sigmas` for `steps` steps: as they are at their own number, otherwise read evenly off them.
+fn read_off(sigmas: &[f32], steps: usize) -> Vec<f32> {
+    let last = sigmas.len() - 1;
+    if steps == last || steps == 0 {
+        return sigmas.to_vec();
+    }
+    (0..=steps)
+        .map(|i| {
+            let at = i as f64 * last as f64 / steps as f64;
+            let (k, f) = (at.floor() as usize, at.fract());
+            (sigmas[k] as f64 * (1.0 - f) + sigmas[(k + 1).min(last)] as f64 * f) as f32
+        })
+        .collect()
+}
+
+pub fn distilled(steps: usize) -> Vec<f32> {
+    read_off(&DISTILLED, steps)
+}
+
+pub fn refine(steps: usize) -> Vec<f32> {
+    read_off(&REFINE, steps)
+}
+
+/// The schedule of the model that is not distilled, for a latent of `cells`: evenly spaced, shifted more the larger the
+/// latent (e^0.95 at 1024 cells, e^2.05 at 4096), then stretched so the last sigma before 0 is 0.1.
+pub fn sigmas(steps: usize, cells: usize) -> Vec<f32> {
+    let steps = steps.max(1);
+    let shift = 0.95 + (2.05 - 0.95) / (4096.0 - 1024.0) * (cells as f64 - 1024.0);
+    let e = shift.exp();
+    let at = |i: usize| {
+        let s = 1.0 - i as f64 / steps as f64;
+        1.0 - e / (e + 1.0 / s - 1.0)
+    };
+    let stretch = if steps > 1 { 0.9 / at(steps - 1) } else { 1.0 };
+    let mut v: Vec<f32> = (0..steps).map(|i| (1.0 - at(i) * stretch) as f32).collect();
+    v.push(0.0);
+    v
+}
+
+/// The number of frames for `seconds` (in hundredths) at `fps`: 8 k + 1, no shorter than asked for.
+pub fn frames_for(hundredths: usize, fps: usize) -> usize {
+    (hundredths * fps).div_ceil(100 * FRAMES).max(1) * FRAMES + 1
+}
 
 /// The noise of a seed: the video's values, then the sound's, drawn on from one generator.
 pub fn noise(e: &Engine, v: &Video, seed: u64) -> Result<Tensor> {
@@ -24,52 +75,216 @@ pub fn noise(e: &Engine, v: &Video, seed: u64) -> Result<Tensor> {
     Tensor::from_f32(&e.dev, [n.len()], &n)
 }
 
-/// The two latents of a carried vector: the video's [128, frames, h, w] and the sound's [8, frames, 16].
-pub fn split(e: &Engine, x: &Tensor, v: &Video) -> Result<(Tensor, Tensor)> {
-    let (nv, ns) = (v.video_values(), v.sound_values());
-    ensure!(x.numel() == nv + ns, "{} values for a video of {v:?}", x.numel());
-    let copy = |start: usize, n: usize, shape: [usize; 4]| -> Result<Tensor> {
-        let o = Tensor::alloc(&e.dev, DType::F32, [n])?;
-        lincomb(e, &o, &[(1.0, &x.slice0(start, n)?)])?;
-        o.reshape(shape)
-    };
-    let sound = copy(nv, ns, [1, 8, v.sound, 16])?.reshape([8, v.sound, 16])?;
-    Ok((copy(0, nv, [CH, nv / CH / (v.h * v.w), v.h, v.w])?, sound))
+/// A picture the video shows: at which of its frames, its latent ([128, 1, h, w]), and how much of it is kept.
+#[derive(Clone)]
+pub struct Held {
+    pub frame: usize,
+    pub latent: Tensor,
+    pub strength: f32,
 }
 
-/// Two latents as a carried vector (`split`'s inverse), with `noise` mixed in up to `sigma`.
-pub fn noised(e: &Engine, v: &Video, (video, sound): (&Tensor, &Tensor), noise: &Tensor, sigma: f32) -> Result<Tensor> {
-    let (nv, ns) = (v.video_values(), v.sound_values());
-    ensure!(
-        video.numel() == nv && sound.numel() == ns && noise.numel() == nv + ns,
-        "latents of {:?} and {:?} for a video of {v:?}",
-        video.shape,
-        sound.shape
-    );
-    let x = Tensor::alloc(&e.dev, DType::F32, [nv + ns])?;
-    let (keep, add) = (1.0 - sigma as f64, sigma as f64);
-    for (from, n, lat) in [(0, nv, video), (nv, ns, sound)] {
-        let terms = [(keep, &lat.reshape([n])?), (add, &noise.slice0(from, n)?)];
-        lincomb(e, &x.slice0(from, n)?, &terms)?;
+/// What a video is made from: the prompt's features, and the frames it holds.
+#[derive(Clone)]
+pub struct Cond {
+    pub text: Features,
+    pub held: Vec<Held>,
+}
+
+impl Cond {
+    /// This with `new` held too, and the frames that gave way to it: one already at its place, and those of another
+    /// size.
+    pub fn hold(&self, new: Held) -> (Cond, Vec<usize>) {
+        let stays = |k: &Held| k.frame != new.frame && k.latent.shape == new.latent.shape;
+        let (mut held, gone): (Vec<_>, Vec<_>) = self.held.iter().cloned().partition(stays);
+        held.push(new);
+        let text = self.text.clone();
+        (Cond { text, held }, gone.iter().map(|k| k.frame).collect())
     }
-    Ok(x)
+
+    /// Why the frames held do not fit the video `v`, when they do not.
+    pub fn misfit(&self, v: &Video) -> Option<String> {
+        let last = (v.frames - 1) * FRAMES;
+        let off = (self.held.iter()).find(|k| k.latent.shape.0 != [CH, 1, v.h, v.w] || k.frame > last)?;
+        let [_, _, h, w] = off.latent.shape.dims4("a held frame").ok()?;
+        Some(format!(
+            "the conditioning holds frame {} of a video of {} x {}, and the latent is {} x {} with {} frames. Put a Frame \
+             guide between them, with this latent, to hold the frame at its size",
+            off.frame,
+            w * PIXELS,
+            h * PIXELS,
+            v.w * PIXELS,
+            v.h * PIXELS,
+            last + 1
+        ))
+    }
 }
 
-/// Samples `x` in place over `sigmas`, at CFG 1. `each(step, steps)` is called after every step, and an error from it
-/// ends sampling. A stochastic sampler's noise is drawn from `seed`, a stream a step.
+/// `src` ([128, n, h, w]) as `dst`'s frames from `at` on.
+fn put(e: &Engine, dst: &Tensor, src: &Tensor, at: usize) -> Result<()> {
+    let [_, all, h, w] = dst.shape.dims4("video latent")?;
+    let [_, n, ..] = src.shape.dims4("video latent")?;
+    let cells = h * w;
+    ops::copy_cols(
+        e,
+        &src.reshape([CH, n * cells])?,
+        &dst.reshape([CH, all * cells])?,
+        at * cells,
+    )
+}
+
+/// Where a sampling starts: the latents with the frames held in their places, as a carried vector.
+pub struct Start {
+    /// the video, with its guides
+    pub v: Video,
+    pub latents: Tensor,
+    /// how much of each latent frame is made anew (None: all of every one)
+    anew: Option<Vec<f32>>,
+}
+
+impl Start {
+    /// `video` [128, frames, h, w] and `sound` [8, frames, 16] of a video `v`, holding `held`.
+    pub fn new(e: &Engine, v: &Video, (video, sound): (&Tensor, &Tensor), held: &[Held]) -> Result<Start> {
+        ensure!(
+            v.guides.is_empty() && video.shape.0 == [CH, v.frames, v.h, v.w] && sound.numel() == v.sound_values(),
+            "latents of {:?} and {:?} for a video of {v:?}",
+            video.shape,
+            sound.shape
+        );
+        let (first, guides): (Vec<&Held>, Vec<&Held>) = held.iter().partition(|k| k.frame == 0);
+        let mut v = v.clone();
+        v.guides = guides.iter().map(|k| k.frame).collect();
+        let (nv, ns) = (v.video_values(), v.sound_values());
+        let latents = Tensor::alloc(&e.dev, DType::F32, [nv + ns])?;
+        let all = latents
+            .slice0(0, nv)?
+            .reshape([CH, v.frames + guides.len(), v.h, v.w])?;
+        put(e, &all, video, 0)?;
+        let mut anew = vec![1.0; v.frames + guides.len()];
+        for (at, k) in first
+            .iter()
+            .map(|k| (0, k))
+            .chain(guides.iter().enumerate().map(|(i, k)| (v.frames + i, k)))
+        {
+            ensure!(
+                k.latent.shape.0 == [CH, 1, v.h, v.w],
+                "a held frame of {:?}",
+                k.latent.shape
+            );
+            put(e, &all, &k.latent, at)?;
+            anew[at] = (1.0 - k.strength).clamp(0.0, 1.0);
+        }
+        lincomb(e, &latents.slice0(nv, ns)?, &[(1.0, &sound.reshape([ns])?)])?;
+        let anew = (!held.is_empty()).then_some(anew);
+        Ok(Start { v, latents, anew })
+    }
+
+    /// The two latents of a carried vector: the video's [128, frames, h, w], without its guides, and the sound's
+    /// [8, frames, 16].
+    pub fn split(&self, e: &Engine, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let v = &self.v;
+        let (nv, ns) = (v.video_values(), v.sound_values());
+        ensure!(x.numel() == nv + ns, "{} values for a video of {v:?}", x.numel());
+        let sound = Tensor::alloc(&e.dev, DType::F32, [ns])?;
+        lincomb(e, &sound, &[(1.0, &x.slice0(nv, ns)?)])?;
+        let video = Tensor::alloc(&e.dev, DType::F32, [CH, v.frames, v.h, v.w])?;
+        let (from, to) = (x.reshape([nv + ns])?, video.reshape([video.numel()])?);
+        let (all, own) = (nv / CH, to.numel() / CH);
+        // (without guides a channel follows the last)
+        let runs = if all == own { 1 } else { CH };
+        for c in 0..runs {
+            let n = own * CH / runs;
+            lincomb(e, &to.slice0(c * own, n)?, &[(1.0, &from.slice0(c * all, n)?)])?;
+        }
+        Ok((video, sound.reshape([SOUND_CH, v.sound, SOUND_BINS])?))
+    }
+
+    /// x toward the model with the frames held mixed in (`v` None), or the model's velocity `v` there as the velocity
+    /// that takes x to them.
+    fn hold(&self, e: &Engine, x: &Tensor, v: Option<&Tensor>, by: impl Fn(f32) -> [f32; 2]) -> Result<Tensor> {
+        let anew = self.anew.as_ref().expect("called with frames held");
+        let by: Vec<f32> = anew.iter().flat_map(|m| by(*m)).collect();
+        let by = Tensor::from_f32(&e.dev, [by.len()], &by)?;
+        let (nv, ns) = (self.v.video_values(), self.v.sound_values());
+        let o = Tensor::alloc(&e.dev, DType::F32, [nv + ns])?;
+        lincomb(e, &o.slice0(nv, ns)?, &[(1.0, &v.unwrap_or(x).slice0(nv, ns)?)])?;
+        let (xp, vp, cp, op, bp) = (x.ptr(), v.map_or(0, |v| v.ptr()), self.latents.ptr(), o.ptr(), by.ptr());
+        let (cells, frames, n) = ((self.v.h * self.v.w) as i32, anew.len() as i32, nv as i64);
+        launch(
+            &e.dev,
+            &e.dev.function(&LTX, "ltx_hold")?,
+            (blocks_for(nv), 1, 1),
+            256,
+            0,
+            &mut [
+                arg(&xp),
+                arg(&vp),
+                arg(&cp),
+                arg(&op),
+                arg(&bp),
+                arg(&cells),
+                arg(&frames),
+                arg(&n),
+            ],
+        )?;
+        Ok(o)
+    }
+}
+
+/// What sampling is guided by: the prompt, and with a scale other than 1 (the video's, the sound's) a negative prompt.
+pub struct Guidance<'a> {
+    pub cond: &'a Prompt,
+    pub uncond: Option<&'a Prompt>,
+    pub cfg: f32,
+    pub sound_cfg: f32,
+}
+
+/// Samples `x` (the start's latents and noise, mixed to the first sigma) in place over `sigmas`. `each(step, steps,
+/// preview)` is called after every step, and an error from it ends sampling. A stochastic sampler's noise is drawn from
+/// `seed`, a stream a step.
 #[allow(clippy::too_many_arguments)]
 pub fn sample(
     e: &Engine,
     dit: &Dit,
-    prompt: &Prompt,
-    v: &Video,
+    g: &Guidance,
+    start: &Start,
     kind: Sampler,
     x: &Tensor,
     sigmas: &[f32],
     seed: u64,
-    each: &mut dyn FnMut(usize, usize) -> Result<()>,
+    each: &mut dyn FnMut(usize, usize, Option<Preview>) -> Result<()>,
 ) -> Result<()> {
-    let run = dit.run(e, prompt, v)?;
+    let v = &start.v;
+    let cond = dit.run(e, g.cond, v)?;
+    let uncond = g.uncond.map(|u| dit.run(e, u, v)).transpose()?;
+    let call = |run: &super::dit::Run, x: &Tensor, s: f32| loop {
+        match run.velocity(e, x, s, start.anew.as_deref()) {
+            Err(Error::OutOfMemory(_)) if run.split_more(e) => {}
+            r => return r,
+        }
+    };
+    let last: RefCell<Option<Preview>> = RefCell::new(None);
+    let mut model = |x: &Tensor, s: f32| -> Result<Pred> {
+        let held = start.anew.is_some();
+        let given = held.then(|| start.hold(e, x, None, |m| [0.0, m])).transpose()?;
+        let given = given.as_ref().unwrap_or(x);
+        let mut vc = call(&cond, given, s)?;
+        if let Some(u) = &uncond {
+            let vu = call(u, given, s)?;
+            let guided = Tensor::alloc(&e.dev, DType::F32, x.shape.clone())?;
+            let (nv, ns) = (v.video_values(), v.sound_values());
+            for (at, n, k) in [(0, nv, g.cfg as f64), (nv, ns, g.sound_cfg as f64)] {
+                let terms = [(k, &vc.slice0(at, n)?), (1.0 - k, &vu.slice0(at, n)?)];
+                lincomb(e, &guided.slice0(at, n)?, &terms)?;
+            }
+            vc = guided;
+        }
+        if held {
+            // (a frame made anew by m: its end is m of what the model points to at sigma m s, and 1 - m of the picture)
+            vc = start.hold(e, x, Some(&vc), |m| [m * m, (1.0 - m * m) / s])?;
+        }
+        *last.borrow_mut() = Some(preview(e, v, x, &vc, s)?);
+        Ok(Pred { vc, vu: None, cfg: 1.0 })
+    };
     solvers::sample(
         e,
         kind,
@@ -77,14 +292,59 @@ pub fn sample(
         x,
         sigmas,
         None,
-        &mut |x, s| {
-            Ok(Pred {
-                vc: run.velocity(e, x, s, None)?,
-                vu: None,
-                cfg: 1.0,
-            })
-        },
+        &mut model,
         &mut |k| noise(e, v, seed ^ 0x9E37_79B9u64.wrapping_mul(k as u64 + 1)),
-        &mut |k, n, _| each(k, n),
+        &mut |k, n, _| each(k, n, last.borrow_mut().take()),
     )
+}
+
+/// What the video's middle latent frame looks like in the end x - s vel: a pixel a latent cell.
+fn preview(e: &Engine, v: &Video, x: &Tensor, vel: &Tensor, s: f32) -> Result<Preview> {
+    let nv = v.video_values();
+    let end = Tensor::alloc(&e.dev, DType::F32, [nv])?;
+    lincomb(e, &end, &[(1.0, &x.slice0(0, nv)?), (-s as f64, &vel.slice0(0, nv)?)])?;
+    let end = end.to_f32()?;
+    let (cells, all, f) = (v.h * v.w, v.frames + v.guides.len(), v.frames / 2);
+    let rgb = (0..cells)
+        .flat_map(|p| {
+            let mut c = super::preview::BIAS;
+            for (ch, by) in super::preview::FACTORS.iter().enumerate() {
+                let x0 = end[(ch * all + f) * cells + p];
+                c.iter_mut().zip(by).for_each(|(c, by)| *c += x0 * by);
+            }
+            c.map(crate::fma::to_byte)
+        })
+        .collect();
+    Ok(Preview {
+        w: v.w as u32,
+        h: v.h as u32,
+        rgb,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A length goes up to the next 8 k + 1 frames.
+    #[test]
+    fn lengths_go_up_to_the_models_own() {
+        assert_eq!(frames_for(500, 24), 121);
+        assert_eq!(frames_for(501, 24), 129);
+        assert_eq!(frames_for(1, 24), 9);
+        assert_eq!(frames_for(500, 25), 129);
+    }
+
+    /// The published sigmas at their own number of steps, and their curve at others.
+    #[test]
+    fn schedules_keep_their_shape() {
+        assert_eq!(distilled(8), DISTILLED);
+        assert_eq!(refine(3), REFINE);
+        let s = distilled(4);
+        assert_eq!(s, [1.0, 0.9875, 0.975, 0.725, 0.0]);
+        let s = sigmas(20, 4096);
+        assert_eq!((s.len(), s[0], s[20]), (21, 1.0, 0.0));
+        assert!((s[19] - 0.1).abs() < 1e-6 && s.windows(2).all(|w| w[0] > w[1]));
+        assert_eq!(sigmas(1, 4096), [1.0, 0.0]);
+    }
 }

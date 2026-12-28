@@ -199,3 +199,15 @@ extern "C" __global__ void ltx_sound(const float* x, float* o, long long t, int 
     if (back) o[l] = x[i]; else o[i] = x[l];
   }
 }
+
+// A video [ch, frames, cells] with frames held to `clean`, by each frame's two numbers `by`. Toward the model (v null):
+// clean + by1 (x - clean). Back from it: by0 v + by1 (x - clean).
+extern "C" __global__ void ltx_hold(const float* x, const float* v, const float* clean, float* o, const float* by,
+    int cells, int frames, long long n) {
+  for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+    const float* b = by + 2 * (i / cells % frames);
+    // (a frame made freely is left as it is, not rounded)
+    if (v) o[i] = b[1] == 0.f ? v[i] : b[0] * v[i] + b[1] * (x[i] - clean[i]);
+    else o[i] = b[1] == 1.f ? x[i] : clean[i] + b[1] * (x[i] - clean[i]);
+  }
+}

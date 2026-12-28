@@ -27,7 +27,7 @@ use crate::tensor::{DType, Shape, Tensor};
 use crate::weights::{Convert, Residency, Weight};
 
 /// The linear's own kernels (kernels/linear.cu), after the int8 helpers they use (kernels/fx_kernels.cu).
-static LINEAR: crate::device::KernelSource = crate::device::KernelSource {
+pub(super) static LINEAR: crate::device::KernelSource = crate::device::KernelSource {
     name: "linear",
     src: concat!(
         include_str!("../../kernels/fx_kernels.cu"),

@@ -1,10 +1,10 @@
-# Video (design, 2026-12-27; stages 1 to 4 built)
+# Video (design, 2026-12-27; stages 1 to 5 built)
 
 Built so far: the video wire, Get video frame, Save video and protocol 25 (`src/video/`), and MiniMax-H3's video model
 from a prompt (`src/models/minimax/video.rs`, `video_vae.rs`, `audio_vae.rs`): Empty video latent, Encode video prompt,
-Decode video, and types of the loaders, Attention, LoRA and Sample; then the first and last frame
-(`frame_encoder.rs`) and the turbo LoRAs; then playing in the frontend. [Stage 2](#stage-2-as-built),
-[stage 3](#stage-3-as-built) and [stage 4](#stage-4-as-built) have the measurements and what was learnt.
+Decode video, and types of the loaders, Attention, LoRA and Sample; then the first and last frame (`frame_encoder.rs`)
+and the turbo LoRAs; then playing in the frontend. [Stage 2](#stage-2-as-built), [stage 3](#stage-3-as-built), [stage
+4](#stage-4-as-built) and [stage 5](#stage-5-as-built) (LTX-2.5) have the measurements and what was learnt.
 
 Two video models with sound, MiniMax-H3 (video) and LTX-2.5, on one set of nodes. H3 comes first. The nodes are designed
 against both, so that adding LTX-2.5 adds a family and no node a workflow has to be rebuilt around.
@@ -64,8 +64,8 @@ Inputs marked ? are optional.
 | Node | Inputs | Outputs |
 | --- | --- | --- |
 | `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
-| `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`? | `conditioning` |
-| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only) | `conditioning` |
+| `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`?, `strength` (LTX only) | `conditioning` |
+| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only so far) | `conditioning` |
 | `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (LTX only) | `latent` |
 | `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
 | `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
@@ -83,7 +83,7 @@ Inputs marked ? are optional.
     with its own position.
 - **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
   running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
-  node says which.
+  node says which. H3 has none yet: its text encoder has to see the picture too.
 - **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
   has `width` and `height` as well.
 - **Get video frame** makes a still, or the first frame of a video that carries on from this one.
@@ -309,15 +309,15 @@ there.
 - A filename prefix may name a folder that is not there yet: it is made. Before, the run failed at its last node, for
   images too.
 
-### Stage 5, so far
+### Stage 5, as built
 
 - **The files** are read: the video VAE to run is the default one (a convolutional encoder, and a decoder with one
   denoising step and attention over local windows), which the published workflows use, not `conv`.
-- **The text encoder** is built (`src/models/ltx/te.rs`), not yet on a node. It is a Gemma 4 12B read at every layer.
+- **The text encoder** is built (`src/models/ltx/te.rs`). It is a Gemma 4 12B read at every layer.
   Its file carries its tokenizer, so the engine builds none in. Against the same weights multiplied exactly in f32 it is
   1e-5 off after a layer and 4e-4 off in the features (`examples/ltx_te_check.rs`), for prompts of 23 and 1,369 tokens.
 - The padding the model was trained with is not run: it is masked, and RoPE only knows distances.
-- **The diffusion model** is built (`src/models/ltx/dit.rs`), not yet on a node: 48 blocks that carry a video stream and a
+- **The diffusion model** is built (`src/models/ltx/dit.rs`): 48 blocks that carry a video stream and a
   sound stream, and the two connectors that ready a prompt for them.
   - Its two streams attend to each other from a snapshot taken before either is written, as the authors' code does.
     Writing the video first moves the sound by about 5 %.
@@ -326,9 +326,13 @@ there.
     it needs their 42 GB file.
   - A call takes 0.32 s for 121 frames at 640×352 and 1.46 s at 1280×704, on 24 GB. With its weights streamed from host
     memory, 1280×704 takes 1.51 s a call in 6.3 GiB. It has not been run on a smaller card.
-  - Held frames and guide pictures work. **Still to do:** a guide's strength below 1 must also weaken the attention
-    between the guide and the frames being made.
-- **The video VAE** is built, not yet on a node (`examples/ltx_vae_check.rs`).
+  - A frame held at strength s has a noise level of its own, 1 - s of the video's, and is sampled from there: at 1 it is
+    the picture's latent throughout. A guide's strength does the same and nothing else; its attention is not weakened,
+    as the authors' default leaves it.
+  - A LoRA runs beside the products, as H3's do. Merged into the int8 weights, one of rank 111 held 51.9 GB of host
+    memory; beside them, 15.9 GB, and its small changes are not rounded away. It was tried with a LoRA made for LTX-2.3,
+    whose layers have the same names; there was none for 2.5 to try.
+- **The video VAE** is built (`examples/ltx_vae_check.rs`).
   - The decoder (`src/models/ltx/video_decoder.rs`) is a transformer whose rows attend to a window of the video, 11
     frames long at most. Each block goes through the video 8 frames at a time, with a ring of the frames its windows
     reach, so nothing is tiled and there are no seams.
@@ -345,13 +349,13 @@ there.
 
   - The encoder (`src/models/ltx/frame_encoder.rs`) takes one picture, which is all the published workflows encode. Its
     3D convolutions then come to 2D ones. The latent is 8e-4 off the f32 run, and 512×320 takes 10 ms.
-- **The sound VAE** is built, not yet on a node (`src/models/ltx/sound_vae.rs`, `examples/ltx_sound_check.rs`).
+- **The sound VAE** is built (`src/models/ltx/sound_vae.rs`, `examples/ltx_sound_check.rs`).
   - A decoder makes a spectrogram, one vocoder sound at 16 kHz, and a second what 48 kHz holds above it. The vocoders are
     of H3's design, so both models use `src/models/sound.rs`.
   - It must run in full f32. Its sound is 3e-6 off a run in f64; a run with tensor-core f32 convolutions is 4e-3 off.
   - 5 s of sound takes 0.13 s and 0.4 GB, 20 s takes 0.4 s and 1.4 GB, the weights' upload included.
   - Only the decoder is built. Encoding a sound waits for Load audio (stage 6).
-- **The latent upscaler** is built, not yet on a node (`src/models/ltx/latent_upscaler.rs`,
+- **The latent upscaler** is built (`src/models/ltx/latent_upscaler.rs`,
   `examples/ltx_upscale_check.rs`). Its products read fp16 and sum in f32. The latent is 7.8e-4 off a run in f64; a run
   of the model in bf16, its file's type, is 9e-2 off. 960×544×121 takes 0.17 s, and 0.7 GB beside its 1 GB of weights.
 - **The second pass** works (`src/models/ltx/sampler.rs`, `examples/ltx_video.rs`: a prompt to an MP4). It mixes noise into
@@ -368,13 +372,24 @@ there.
     | Sound | 0.4 s | 0.4 s |
     | In all, with saving | 15.4 s | 27.2 s |
 
-- **Still to do:** the nodes, their ports and formats, and the downloads.
+- **The nodes** are the table's, with types for LTX-2.5. Through the engine, from files read before (1280×704, 121
+  frames, with sound):
+
+    | | Time |
+    | --- | --- |
+    | Two passes from a prompt | 21 s |
+    | Two passes from a first frame | 19 s |
+    | One full-size pass between a first and a last frame | 25 s |
+    | From a first frame, planned for a GPU with 11.5 GB free | 30 s |
+
+  The last one's frames are the same, byte for byte, as the second's. No smaller card has run it yet.
+- **Still to do:** the downloads and templates.
 
 ## Not settled
 
-- **LTX and still images.** Its published workflow compresses the first frame as video at a low quality before encoding
-  it. NVENC would need a decoder beside it to do the same. Measure what leaving it out does, and whether JPEG does as
-  well.
+- **LTX and still images.** A first frame moves well without it (a dog trotting out of the picture, one try). Its
+  published workflow compresses the first frame as video at a low quality before encoding it. NVENC would need a decoder
+  beside it to do the same. Measure what leaving it out does, and whether JPEG does as well.
 
 ## Decisions
 

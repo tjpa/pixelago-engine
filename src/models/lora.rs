@@ -9,6 +9,9 @@
 //! speed and memory, a picture as far from the bf16 merge's as that rounding takes it). The merged weights are a copy,
 //! parked in the weight store (fetched like the file's: a merged model streams or stays resident as the base does);
 //! the base model is unchanged and its unpatched weights are shared.
+//!
+//! Or not merged at all, but run beside the layer's product (`Beside`; the video models'): the layer keeps its weight,
+//! nothing of the LoRA is rounded away, and it takes the LoRA's own size in memory.
 
 use std::sync::Arc;
 
@@ -16,7 +19,7 @@ use crate::Engine;
 use crate::error::{Result, ensure};
 use crate::launch::{arg, blocks_for, launch};
 use crate::models::moss::lora::Patch;
-use crate::ops::{self, MatB, fp8};
+use crate::ops::{self, MatB, Precision, fp8};
 use crate::tensor::{DType, Shape, Tensor};
 use crate::weights::{OwnedWeight, Weight};
 
@@ -58,6 +61,82 @@ pub(crate) fn park(e: &Engine, t: &Tensor, owned: &mut Owned) -> Result<Weight> 
     let w = o.w.clone();
     owned.push(o);
     Ok(w)
+}
+
+/// A LoRA on one linear, run beside its product: `down` ([r, k]) takes the rows to its rank, `up` ([n, r]) to the
+/// product's columns, both bf16. A LoRA may change a weight by a hundredth of an int8 step or so, which merging into
+/// int8 would round away.
+#[derive(Clone)]
+pub(crate) struct Beside {
+    down: Weight,
+    up: Weight,
+}
+
+impl Beside {
+    /// Rows taken at once (the widest output, 28,672 F32 values a row: 117 MB).
+    const ROWS: usize = 1024;
+
+    /// `p` for a linear's F32 rows and product; or, with the row scales of an int8 convrot weight, for its rows
+    /// (rotated) and its sums (unscaled). Its weights are parked, their handles in `owned`.
+    pub fn new(e: &Engine, p: &Patch, scales: Option<&[f32]>, owned: &mut Owned) -> Result<Beside> {
+        let (mut down, mut up) = (p.a.clone(), p.b.clone());
+        if let Some(ws) = scales {
+            ensure!(ws.len() == p.n, "{} row scales for a LoRA of {} rows", ws.len(), p.n);
+            down.chunks_exact_mut(p.k).for_each(crate::models::moss::hadamard);
+            for (row, ws) in up.chunks_exact_mut(p.r).zip(ws) {
+                row.iter_mut().for_each(|v| *v /= ws);
+            }
+        }
+        let mut store = |v: &[f32], shape: [usize; 2]| -> Result<Weight> {
+            let t = ops::cast(e, &Tensor::from_f32(&e.dev, shape, v)?, DType::BF16)?;
+            park(e, &t, owned)
+        };
+        Ok(Beside {
+            down: store(&down, [p.r, p.k])?,
+            up: store(&up, [p.n, p.r])?,
+        })
+    }
+
+    pub fn weights(&self) -> [Weight; 2] {
+        [self.down.clone(), self.up.clone()]
+    }
+
+    /// Adds the LoRA's product of the rows `x` (int8 or F32) to `c`, the linear's (int8 sums or F32).
+    pub fn add(&self, e: &Engine, x: &Tensor, c: &Tensor) -> Result<()> {
+        let [n, k] = x.shape.dims2("a LoRA's rows")?;
+        let [_, m] = c.shape.dims2("a LoRA's product")?;
+        let run = |name: &str, items: usize, a: &Tensor, b: &Tensor| {
+            let (ap, bp, i) = (a.ptr(), b.ptr(), items as i64);
+            launch(
+                &e.dev,
+                &e.dev.function(&super::linear::LINEAR, name)?,
+                (blocks_for(items), 1, 1),
+                256,
+                0,
+                &mut [arg(&ap), arg(&bp), arg(&i)],
+            )
+        };
+        for a in (0..n).step_by(Self::ROWS) {
+            let rows = Self::ROWS.min(n - a);
+            let part = x.slice0(a, rows)?;
+            let wide = if x.dt == DType::I8 {
+                let t = Tensor::alloc(&e.dev, DType::BF16, [rows, k])?;
+                run("lora_wide", rows * k, &part, &t)?;
+                t
+            } else {
+                ops::cast(e, &part, DType::BF16)?
+            };
+            let low = ops::matmul(e, &wide, &self.down, Precision::F32)?;
+            let y = ops::matmul(e, &ops::cast(e, &low, DType::BF16)?, &self.up, Precision::F32)?;
+            let add = if c.dt == DType::I32 {
+                "lora_add_i32"
+            } else {
+                "lora_add_f32"
+            };
+            run(add, rows * m, &c.slice0(a, rows)?, &y)?;
+        }
+        Ok(())
+    }
 }
 
 fn check(p: &Patch, shape: &Shape) -> Result<()> {

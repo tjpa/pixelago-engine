@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::graph::{Answer, Arg, Key, ModelName, Plan, Request, Step};
 use crate::models::flux2::vae::Vae as Flux2Vae;
 use crate::models::minimax::{audio_vae::AudioVae, sampler::Sampler, te::TextEncoder, vae::Vae, video_vae::VideoVae};
-use crate::models::{Model, moss};
+use crate::models::{Model, ltx, moss};
 use crate::nodes::{Kind, catalog};
 use crate::tensor::Tensor;
 
@@ -88,6 +88,13 @@ pub enum Value {
     /// MiniMax-H3's video VAE, and its sound's
     VideoVae(Arc<VideoVae>),
     AudioVae(Arc<AudioVae>),
+    LtxTextEncoder(Arc<ltx::te::TextEncoder>),
+    LtxDiffusion(Arc<ltx::dit::Dit>),
+    /// LTX-2.5's prompt and the frames it holds
+    LtxConditioning(Arc<ltx::sampler::Cond>),
+    LtxVideoVae(Arc<ltx::video_decoder::VideoDecoder>),
+    LtxAudioVae(Arc<ltx::sound_vae::SoundVae>),
+    LtxLatentUpscaler(Arc<ltx::latent_upscaler::LatentUpscaler>),
     /// text on a wire (Generate text's answer)
     Text(Arc<String>),
     /// a language model that generates text, with its tokenizer
@@ -146,6 +153,11 @@ impl Value {
             Value::LanguageModel(m) => &m.lm,
             Value::VideoVae(m) => m.as_ref(),
             Value::AudioVae(m) => m.as_ref(),
+            Value::LtxTextEncoder(m) => m.as_ref(),
+            Value::LtxDiffusion(m) => m.as_ref(),
+            Value::LtxVideoVae(m) => m.as_ref(),
+            Value::LtxAudioVae(m) => m.as_ref(),
+            Value::LtxLatentUpscaler(m) => m.as_ref(),
             Value::Conditioning(_)
             | Value::Latent(_)
             | Value::Mask(_)
@@ -153,6 +165,7 @@ impl Value {
             | Value::Video(_)
             | Value::VideoLatent(_)
             | Value::VideoConditioning(_)
+            | Value::LtxConditioning(_)
             | Value::MossConditioning(_)
             | Value::KleinConditioning(_)
             | Value::ZImageConditioning(_)
@@ -593,6 +606,18 @@ enum Op {
     EmptyVideoLatentMinimax,
     SampleMinimaxVideo,
     DecodeVideoMinimax,
+    LoadDiffusionModelLtx,
+    LoadTextEncoderLtx,
+    LoadVAELtx,
+    LoadVAELtxAudio,
+    LoadLatentUpscalerLtx,
+    LoraLtx,
+    EmptyVideoLatentLtx,
+    EncodeVideoLtx,
+    FrameGuideLtx,
+    SampleLtx,
+    UpscaleVideoLatentLtx,
+    DecodeVideoLtx,
 }
 
 /// The node types the executor runs, by name (a family's types that run alike share an `Op`). Attention·<family>
@@ -724,6 +749,18 @@ const OPS: &[(&str, Op)] = &[
     ("EmptyVideoLatent·MiniMax-H3 Video", Op::EmptyVideoLatentMinimax),
     ("Sample·MiniMax-H3 Video", Op::SampleMinimaxVideo),
     ("DecodeVideo·MiniMax-H3 Video", Op::DecodeVideoMinimax),
+    ("LoadDiffusionModel·LTX-2.5", Op::LoadDiffusionModelLtx),
+    ("LoadTextEncoder·LTX-2.5", Op::LoadTextEncoderLtx),
+    ("LoadVAE·LTX-2.5", Op::LoadVAELtx),
+    ("LoadVAE·LTX-2.5 Audio", Op::LoadVAELtxAudio),
+    ("LoadLatentUpscaler·LTX-2.5", Op::LoadLatentUpscalerLtx),
+    ("Lora·LTX-2.5", Op::LoraLtx),
+    ("EmptyVideoLatent·LTX-2.5", Op::EmptyVideoLatentLtx),
+    ("EncodeVideo·LTX-2.5", Op::EncodeVideoLtx),
+    ("FrameGuide·LTX-2.5", Op::FrameGuideLtx),
+    ("Sample·LTX-2.5", Op::SampleLtx),
+    ("UpscaleVideoLatent·LTX-2.5", Op::UpscaleVideoLatentLtx),
+    ("DecodeVideo·LTX-2.5", Op::DecodeVideoLtx),
 ];
 
 /// The least MB worth holding a model in part (the plan's `part_floor_mb`): less saves too little of each pass's

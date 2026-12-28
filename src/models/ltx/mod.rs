@@ -6,6 +6,7 @@
 pub mod dit;
 pub mod frame_encoder;
 pub mod latent_upscaler;
+mod preview;
 pub mod sampler;
 pub mod sound_vae;
 pub mod te;

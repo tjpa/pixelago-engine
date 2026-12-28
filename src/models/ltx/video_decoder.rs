@@ -447,9 +447,12 @@ struct Plain {
 }
 
 pub struct VideoDecoder {
+    /// its file, which has the encoder too (`FrameEncoder`)
+    pub path: std::path::PathBuf,
     res: Residence,
-    mean: Vec<f32>,
-    std: Vec<f32>,
+    /// what a latent's channels are normalized by
+    pub mean: Vec<f32>,
+    pub std: Vec<f32>,
     conv_in: Plain,
     stages: Vec<Stage>,
     /// after each of the first three stages
@@ -645,6 +648,7 @@ impl VideoDecoder {
         }
         let (first, d) = (stages[0].d, stages[last].d);
         Ok(VideoDecoder {
+            path: ck.path.clone(),
             res: Residence::new(res),
             mean: l.host("per_channel_statistics.mean-of-means", ch)?,
             std: l.host("per_channel_statistics.std-of-means", ch)?,

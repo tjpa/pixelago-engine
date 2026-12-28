@@ -178,31 +178,6 @@ pub fn prompt_ids(tok: &tokenizers::Tokenizer, prompt: &str, pictures: usize) ->
     Ok(all)
 }
 
-/// A picture (`rgb`, h x w x 3) at a video's size as h x w x 3 floats in 0..1: stretched to it, or with `cut` the
-/// middle of it in the video's shape.
-pub fn to_canvas(rgb: &[u8], w: usize, h: usize, cw: usize, ch: usize, cut: bool) -> Vec<f32> {
-    let (mut x0, mut y0) = (0, 0);
-    if cut {
-        let (have, want) = (w as f64 / h as f64, cw as f64 / ch as f64);
-        if have > want {
-            x0 = ((w as f64 - w as f64 * (want / have)) / 2.0).round_ties_even() as usize;
-        } else if have < want {
-            y0 = ((h as f64 - h as f64 * (have / want)) / 2.0).round_ties_even() as usize;
-        }
-    }
-    let (iw, ih) = (w - 2 * x0, h - 2 * y0);
-    let inner: Vec<u8> = (y0..y0 + ih)
-        .flat_map(|y| &rgb[(y * w + x0) * 3..(y * w + x0 + iw) * 3])
-        .copied()
-        .collect();
-    let px = if (iw, ih) == (cw, ch) {
-        inner
-    } else {
-        crate::resize::lanczos_rgb(&inner, iw, ih, cw, ch)
-    };
-    px.iter().map(|v| *v as f32 / 255.0).collect()
-}
-
 /// A picture held in the video: the video frame it is, and its latent ([24, 1, h, w] at the video's size).
 #[derive(Clone)]
 pub struct Held {
@@ -708,10 +683,10 @@ mod tests {
     fn a_picture_is_stretched_or_cut_to_the_canvas() {
         // four columns, 0 to 3, two rows high
         let rgb: Vec<u8> = (0..8).flat_map(|i| [(i % 4) as u8 * 51; 3]).collect();
-        let cut = to_canvas(&rgb, 4, 2, 2, 2, true);
+        let cut = crate::resize::to_canvas(&rgb, 4, 2, 2, 2, true);
         assert_eq!(cut, [0.2, 0.2, 0.2, 0.4, 0.4, 0.4].repeat(2));
-        assert_eq!(to_canvas(&rgb, 4, 2, 4, 2, false).len(), 24);
-        let wide = to_canvas(&rgb, 4, 2, 2, 2, false);
+        assert_eq!(crate::resize::to_canvas(&rgb, 4, 2, 4, 2, false).len(), 24);
+        let wide = crate::resize::to_canvas(&rgb, 4, 2, 2, 2, false);
         assert!(wide[0] < 0.2 && wide[3] > 0.4, "{wide:?}");
     }
 

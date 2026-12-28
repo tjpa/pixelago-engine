@@ -9,12 +9,13 @@ use std::time::Instant;
 use pixelago_engine::Engine;
 use pixelago_engine::models::ltx::dit::{Dit, Video as Shape};
 use pixelago_engine::models::ltx::latent_upscaler::LatentUpscaler;
-use pixelago_engine::models::ltx::sampler::{DISTILLED, REFINE, noise, noised, sample, split};
+use pixelago_engine::models::ltx::sampler::{Guidance, Start, distilled, noise, refine, sample};
 use pixelago_engine::models::ltx::sound_vae::{RATE, SoundVae};
 use pixelago_engine::models::ltx::te::TextEncoder;
 use pixelago_engine::models::ltx::video_decoder::VideoDecoder;
 use pixelago_engine::safetensors::Checkpoint;
-use pixelago_engine::sampling::solvers::Sampler;
+use pixelago_engine::sampling::solvers::{Sampler, lincomb};
+use pixelago_engine::tensor::{DType, Tensor};
 use pixelago_engine::video::{Audio, Frames, QUALITIES, Video, save};
 use pixelago_engine::weights::Residency;
 
@@ -64,36 +65,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vae = Checkpoint::open(file("vae/ltx-2.5-video-vae-bf16.safetensors"))?;
     let part = if has("once") { 1 } else { 2 };
     let shape = |part: usize| Shape::of(s[0] / part, s[1] / part, s[2], FPS);
-    let mut v = shape(part);
-    let x = noise(&e, &v, seed)?;
-    let ancestral = Sampler::EulerAncestral;
-    sample(&e, &dit, &prompt, &v, ancestral, &x, &DISTILLED, seed, &mut |_, _| {
-        Ok(())
-    })?;
-    let (mut video, mut sound) = split(&e, &x, &v)?;
-    told("the first pass")?;
-    if !has("once") {
-        let stat = |n: &str| vae.read_f32(&format!("per_channel_statistics.{n}"));
-        let up = file("latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors");
-        let up = LatentUpscaler::load(&e, &Checkpoint::open(up)?, res)?;
-        video = up.upscale(&e, &video, &stat("mean-of-means")?, &stat("std-of-means")?)?;
-        drop(up);
-        told("the latent's upscaling")?;
-        v = shape(1);
-        let n = noise(&e, &v, seed.wrapping_add(1))?;
-        let x = noised(&e, &v, (&video, &sound), &n, REFINE[0])?;
+    let guided = Guidance {
+        cond: &prompt,
+        uncond: None,
+        cfg: 1.0,
+        sound_cfg: 1.0,
+    };
+    let pass = |v: &Shape, from: (&Tensor, &Tensor), sigmas: &[f32], seed: u64| {
+        let start = Start::new(&e, v, from, &[])?;
+        let x = noise(&e, v, seed)?;
+        let s0 = sigmas[0] as f64;
+        lincomb(&e, &x, &[(s0, &x), (1.0 - s0, &start.latents)])?;
         sample(
             &e,
             &dit,
-            &prompt,
-            &v,
-            ancestral,
+            &guided,
+            &start,
+            Sampler::EulerAncestral,
             &x,
-            &REFINE,
-            seed.wrapping_add(1),
-            &mut |_, _| Ok(()),
+            sigmas,
+            seed,
+            &mut |_, _, _| Ok(()),
         )?;
-        (video, sound) = split(&e, &x, &v)?;
+        start.split(&e, &x)
+    };
+    let v = shape(part);
+    let none = (
+        &Tensor::zeros(&e.dev, DType::F32, [128, v.frames, v.h, v.w])?,
+        &Tensor::zeros(&e.dev, DType::F32, [8, v.sound, 16])?,
+    );
+    let (mut video, mut sound) = pass(&v, none, &distilled(8), seed)?;
+    told("the first pass")?;
+    if !has("once") {
+        let up = file("latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors");
+        let up = LatentUpscaler::load(&e, &Checkpoint::open(up)?, res)?;
+        let stat = |n: &str| vae.read_f32(&format!("per_channel_statistics.{n}"));
+        video = up.upscale(&e, &video, &stat("mean-of-means")?, &stat("std-of-means")?)?;
+        drop(up);
+        told("the latent's upscaling")?;
+        (video, sound) = pass(&shape(1), (&video, &sound), &refine(3), seed.wrapping_add(1))?;
         told("the second pass")?;
     }
     dit.free(&e)?;

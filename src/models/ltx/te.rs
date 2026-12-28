@@ -44,6 +44,7 @@ const VIDEO: &str = "text_embedding_projection.video_aggregate_embed";
 const AUDIO: &str = "text_embedding_projection.audio_aggregate_embed";
 
 /// A prompt's features, a row a token.
+#[derive(Clone)]
 pub struct Features {
     /// for the picture's stream: [tokens, 4096]
     pub video: Tensor,

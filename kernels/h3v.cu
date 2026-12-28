@@ -103,26 +103,3 @@ extern "C" __global__ void e_cols(const float* x, float* col, int c, int h, int 
   xx = xx < 0 ? -xx : xx >= w ? 2 * w - 2 - xx : xx;
   col[i] = x[((u64)ch * h + y) * w + xx];
 }
-
-// ---- a LoRA beside an int8 product ----
-
-// o = x as bf16 (int8 values fit it exactly)
-extern "C" __global__ void l_wide(const signed char* x, unsigned short* o, u64 n) {
-  ITEM(i, n);
-  float v = (float)x[i];
-  u32 b;
-  memcpy(&b, &v, 4);
-  o[i] = (unsigned short)(b >> 16);
-}
-
-// an int8 product's sums plus the LoRA's, which is in their units
-extern "C" __global__ void l_add_i32(int* c, const float* x, u64 n) {
-  ITEM(i, n);
-  c[i] += (int)lrintf(x[i]);
-}
-
-// an F32 product plus the LoRA's
-extern "C" __global__ void l_add_f32(float* c, const float* x, u64 n) {
-  ITEM(i, n);
-  c[i] += x[i];
-}

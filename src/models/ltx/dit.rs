@@ -13,6 +13,7 @@
 //! A latent frame may have a sigma of its own (one that holds a given picture), and rows of pictures the video passes
 //! through may follow the video's own frames (`Video::guides`).
 
+use std::cell::Cell;
 use std::f64::consts::PI;
 use std::path::Path;
 
@@ -21,6 +22,7 @@ use crate::device::KernelSource;
 use crate::error::{Result, ensure};
 use crate::launch::{allow_smem, arg, blocks_for, launch};
 use crate::models::linear::{ALL, Linear, Product, small};
+use crate::models::lora::{Beside, Mat, Module, Owned, merge_plain, read_modules};
 use crate::ops::{self, AttnMode, AttnOpts, OutLayout, Precision};
 use crate::safetensors::Checkpoint;
 use crate::sampling::solvers::lincomb;
@@ -65,9 +67,12 @@ fn kernel(e: &Engine, name: &str) -> Result<cudarc::driver::CudaFunction> {
 }
 
 /// A linear and what it adds.
+#[derive(Clone)]
 struct Lin {
     w: Linear,
     bias: Option<Tensor>,
+    /// the LoRAs on it
+    loras: Vec<Beside>,
 }
 
 /// Rows as the next product takes them: rotated and in int8 with a scale a row, or F32.
@@ -114,20 +119,32 @@ impl Prod<'_> {
 
 impl Lin {
     fn times(&self, e: &Engine, x: &Rows) -> Result<Prod<'_>> {
-        let bias = self.bias.as_ref();
-        match (&x.xs, self.w.int8()) {
-            (Some(xs), Some((w, ws))) => Ok(Prod {
-                c: ops::matmul(e, &x.a, w, Precision::F32)?,
-                scales: Some((xs.clone(), ws)),
-                bias,
-            }),
-            (None, _) => Ok(Prod {
-                c: self.w.mm(e, &x.a)?,
-                scales: None,
-                bias,
-            }),
+        let (c, scales) = match (&x.xs, self.w.int8()) {
+            (Some(xs), Some((w, ws))) => (ops::matmul(e, &x.a, w, Precision::F32)?, Some((xs.clone(), ws))),
+            (None, w) => {
+                ensure!(
+                    w.is_none() || self.loras.is_empty(),
+                    "a LoRA on an attention with layers of int8 and of other formats is not supported"
+                );
+                (self.w.mm(e, &x.a)?, None)
+            }
             (Some(_), None) => unreachable!("int8 rows for a linear that is not int8"),
+        };
+        for l in &self.loras {
+            l.add(e, &x.a, &c)?;
         }
+        Ok(Prod {
+            c,
+            scales,
+            bias: self.bias.as_ref(),
+        })
+    }
+
+    /// The weights it multiplies by, its LoRAs' among them.
+    fn weights(&self) -> Vec<Weight> {
+        let mut v = self.w.weights();
+        v.extend(self.loras.iter().flat_map(Beside::weights));
+        v
     }
 }
 
@@ -354,6 +371,7 @@ impl Rope {
     }
 }
 
+#[derive(Clone)]
 struct Attn {
     q: Lin,
     k: Lin,
@@ -371,6 +389,18 @@ struct Attn {
 impl Attn {
     fn linears(&self) -> [&Lin; 4] {
         [&self.q, &self.k, &self.v, &self.o]
+    }
+
+    fn patched<'a>(&'a mut self, at: &str, all: &mut Vec<(String, Patched<'a>)>) {
+        for (l, name) in [
+            (&mut self.q, "to_q"),
+            (&mut self.k, "to_k"),
+            (&mut self.v, "to_v"),
+            (&mut self.o, "to_out.0"),
+        ] {
+            all.push((format!("{at}.{name}"), Patched::Rows(l)));
+        }
+        all.push((format!("{at}.to_gate_logits"), Patched::Plain(&mut self.gate)));
     }
 
     /// Heads `h0 .. h0 + nh` of a product.
@@ -531,12 +561,35 @@ impl Attn {
     }
 }
 
+#[derive(Clone)]
 struct Mlp {
     up: Lin,
     down: Lin,
 }
 
+/// A weight a LoRA may change.
+enum Patched<'a> {
+    /// one that takes the rows `Rows` holds, or (a timestep's embedding) F32 ones
+    Rows(&'a mut Lin),
+    F32(&'a mut Lin),
+    Plain(&'a mut Tensor),
+}
+
+impl Patched<'_> {
+    fn dims(&self) -> [usize; 2] {
+        match self {
+            Patched::Rows(l) | Patched::F32(l) => l.w.dims(),
+            Patched::Plain(t) => [t.shape.0[0], t.shape.0[1]],
+        }
+    }
+}
+
 impl Mlp {
+    fn patched<'a>(&'a mut self, at: &str, all: &mut Vec<(String, Patched<'a>)>) {
+        all.push((format!("{at}.net.0.proj"), Patched::Rows(&mut self.up)));
+        all.push((format!("{at}.net.2"), Patched::Rows(&mut self.down)));
+    }
+
     /// x += `add`, then x += gate * down(gelu(up(norm(x)))), `chunk` rows at a time.
     fn run(
         &self,
@@ -589,6 +642,7 @@ impl Mlp {
 }
 
 /// One stream's part of a block.
+#[derive(Clone)]
 struct Side {
     own: Attn,
     text: Attn,
@@ -633,6 +687,7 @@ impl Side {
     }
 }
 
+#[derive(Clone)]
 struct Block {
     video: Side,
     sound: Side,
@@ -698,6 +753,7 @@ impl Block {
 
 /// What turns the text encoder's features into the rows a stream attends to: registers fill the prompt up to 1024
 /// rows, and blocks of its own (without modulation or gates on their outputs) mix them.
+#[derive(Clone)]
 struct Connector {
     blocks: Vec<(Attn, Mlp)>,
     registers: Vec<f32>,
@@ -713,6 +769,7 @@ impl Connector {
 }
 
 /// A timestep's embedding, and `k` values of modulation for each of a stream's.
+#[derive(Clone)]
 struct Adaln {
     first: (Tensor, Tensor),
     second: Lin,
@@ -747,6 +804,9 @@ impl Adaln {
                 lincomb(e, &rest, &[(1.0, &x), (-1.0, &near)])?;
                 ops::matmul_acc_bf16(e, &ops::cast(e, &rest, DType::BF16)?, w, &y)?;
             }
+            for lora in &l.loras {
+                lora.add(e, &x, &y)?;
+            }
             if let Some(b) = &l.bias {
                 add_row(e, &y, b)?;
             }
@@ -759,6 +819,7 @@ impl Adaln {
 }
 
 /// A stream's ends: its latent's values in, its rows out, and its timestep embeddings.
+#[derive(Clone)]
 struct Stream {
     d: usize,
     first: (Tensor, Tensor),
@@ -772,6 +833,7 @@ struct Stream {
     connector: Connector,
 }
 
+#[derive(Clone)]
 pub struct Dit {
     video: Stream,
     sound: Stream,
@@ -780,6 +842,8 @@ pub struct Dit {
     blocks: Vec<Block>,
     pub attention: AttnMode,
     res: Residence,
+    /// what holds the LoRAs' weights
+    owned: Owned,
 }
 
 /// The sizes of what is sampled, and its rate.
@@ -963,13 +1027,103 @@ impl Dit {
             blocks,
             attention: AttnMode::Int8,
             res: Residence::new(res),
+            owned: vec![],
         })
+    }
+
+    /// This model running attention `mode`, its weights shared.
+    pub fn with_attention(&self, mode: AttnMode) -> Dit {
+        Dit {
+            attention: mode,
+            ..self.clone()
+        }
+    }
+
+    /// The weights a LoRA may name, by the checkpoint's names.
+    fn patched(&mut self) -> Vec<(String, Patched<'_>)> {
+        let mut v = vec![];
+        let sides = [
+            (
+                &mut self.video,
+                "",
+                "video_embeddings_connector",
+                ["av_ca_video_scale_shift", "av_ca_a2v_gate"],
+            ),
+            (
+                &mut self.sound,
+                "audio_",
+                "audio_embeddings_connector",
+                ["av_ca_audio_scale_shift", "av_ca_v2a_gate"],
+            ),
+        ];
+        for (s, a, connector, [cross, gate]) in sides {
+            v.push((format!("{a}patchify_proj"), Patched::Plain(&mut s.first.0)));
+            v.push((format!("{a}proj_out"), Patched::Plain(&mut s.last.0)));
+            for (ada, name) in [
+                (&mut s.ada, format!("{a}adaln_single")),
+                (&mut s.prompt, format!("{a}prompt_adaln_single")),
+                (&mut s.cross, format!("{cross}_adaln_single")),
+                (&mut s.gate, format!("{gate}_adaln_single")),
+            ] {
+                let emb = format!("{name}.emb.timestep_embedder");
+                v.push((format!("{emb}.linear_1"), Patched::Plain(&mut ada.first.0)));
+                v.push((format!("{emb}.linear_2"), Patched::F32(&mut ada.second)));
+                v.push((format!("{name}.linear"), Patched::F32(&mut ada.out)));
+            }
+            for (i, (attn, mlp)) in s.connector.blocks.iter_mut().enumerate() {
+                let at = format!("{connector}.transformer_1d_blocks.{i}");
+                attn.patched(&format!("{at}.attn1"), &mut v);
+                mlp.patched(&format!("{at}.ff"), &mut v);
+            }
+        }
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let at = format!("transformer_blocks.{i}");
+            for (s, a) in [(&mut b.video, ""), (&mut b.sound, "audio_")] {
+                s.own.patched(&format!("{at}.{a}attn1"), &mut v);
+                s.text.patched(&format!("{at}.{a}attn2"), &mut v);
+                s.mlp.patched(&format!("{at}.{a}ff"), &mut v);
+            }
+            b.to_sound.patched(&format!("{at}.audio_to_video_attn"), &mut v);
+            b.to_video.patched(&format!("{at}.video_to_audio_attn"), &mut v);
+        }
+        v
+    }
+
+    /// This model with a LoRA file at `strength`, run beside the products of the layers it names (`Beside`); merged only
+    /// into the small tensors kept on the GPU. The weights are shared.
+    pub fn with_lora(&self, e: &Engine, path: impl AsRef<Path>, strength: f32) -> Result<Dit> {
+        ensure!(self.res.parked(), "LTX-2.5: a LoRA goes on a parked model");
+        let mut d = self.clone();
+        let mut owned = std::mem::take(&mut d.owned);
+        let mut all = d.patched();
+        let modules: Vec<Module> = all
+            .iter()
+            .map(|(name, w)| {
+                let [n, k] = w.dims();
+                (name.clone(), name.clone(), 0, n, n, k)
+            })
+            .collect();
+        let f = read_modules(path.as_ref(), strength, &modules, &[], "LTX-2.5's layers")?;
+        for (name, w) in &mut all {
+            let Some(p) = f.patches.get(name) else { continue };
+            match w {
+                Patched::Rows(l) => {
+                    let scales = l.w.int8().map(|(_, ws)| ws.to_f32()).transpose()?;
+                    l.loras.push(Beside::new(e, p, scales.as_deref(), &mut owned)?);
+                }
+                Patched::F32(l) => l.loras.push(Beside::new(e, p, None, &mut owned)?),
+                Patched::Plain(t) => **t = merge_plain(e, &Mat::T(t.clone()), p)?,
+            }
+        }
+        drop(all);
+        d.owned = owned;
+        Ok(d)
     }
 
     /// The text encoder's features as the blocks see them (once a prompt).
     pub fn prompt(&self, e: &Engine, f: &super::te::Features) -> Result<Prompt> {
         let all = [&self.video.connector, &self.sound.connector];
-        let ws = all.iter().flat_map(|c| c.linears()).flat_map(|l| l.w.weights());
+        let ws = all.iter().flat_map(|c| c.linears()).flat_map(Lin::weights);
         let _pass = self.res.stream(&e.weights, ws.collect())?;
         let stream = _pass.is_some();
         let run = |c: &Connector, x: &Tensor| -> Result<Tensor> {
@@ -1080,7 +1234,7 @@ impl Dit {
             m: self,
             prompt,
             v: v.clone(),
-            split,
+            split: Cell::new(split),
             video: Rope::new(e, d, 3, &places, &idx)?,
             video_cross: Rope::new(e, da, 1, &times, &frame)?,
             sound: Rope::line(e, da, &sound)?,
@@ -1099,7 +1253,7 @@ impl Dit {
             .chain(self.blocks.iter().flat_map(Block::linears))
             .chain(self.video.connector.linears())
             .chain(self.sound.connector.linears())
-            .flat_map(|l| l.w.weights())
+            .flat_map(Lin::weights)
             .collect()
     }
 
@@ -1122,7 +1276,7 @@ impl Dit {
 
 /// Lets streamed linears' weights go.
 fn done<'a>(e: &Engine, ls: impl Iterator<Item = &'a Lin>) -> Result<()> {
-    for w in ls.flat_map(|l| l.w.weights()) {
+    for w in ls.flat_map(Lin::weights) {
         e.weights.drop_gpu(&w)?;
     }
     Ok(())
@@ -1133,7 +1287,7 @@ pub struct Run<'a> {
     m: &'a Dit,
     prompt: &'a Prompt,
     v: Video,
-    split: (usize, usize),
+    split: Cell<(usize, usize)>,
     video: Rope,
     /// the video's and the sound's time alone, in heads as wide as the sound's
     video_cross: Rope,
@@ -1144,6 +1298,23 @@ pub struct Run<'a> {
 pub type Trace<'a, 'b> = Option<(&'a [usize], &'b mut Vec<(usize, Tensor, Tensor)>)>;
 
 impl Run<'_> {
+    /// After a call that found the GPU full: gives back what it held and splits the next ones further. False when they
+    /// cannot be, or when the model's weights could make room instead.
+    pub fn split_more(&self, e: &Engine) -> bool {
+        let now = SPLITS.iter().position(|s| *s == self.split.get());
+        let Some(next) = now.and_then(|k| SPLITS.get(k + 1)).filter(|_| self.m.res.streams()) else {
+            return false;
+        };
+        let _ = e.dev.synchronize();
+        crate::device::trim_pool(&e.dev.ctx);
+        crate::elog!(
+            "LTX-2.5: the GPU's memory was full: the heads attended in {} parts",
+            next.1
+        );
+        self.split.set(*next);
+        true
+    }
+
     /// The velocity of the carried latents `x` ([values]) at `sigma`; `mask`: how much of it each of the video's latent
     /// frames has (its guides' among them), all of it without.
     pub fn velocity(&self, e: &Engine, x: &Tensor, sigma: f32, mask: Option<&[f32]>) -> Result<Tensor> {
@@ -1184,7 +1355,7 @@ impl Run<'_> {
         let per = if same { i32::MAX } else { (v.h * v.w) as i32 };
         let top = sigmas.iter().copied().fold(0.0, f32::max);
 
-        let ws = (m.stream_linears().chain(m.blocks.iter().flat_map(Block::linears))).flat_map(|l| l.w.weights());
+        let ws = (m.stream_linears().chain(m.blocks.iter().flat_map(Block::linears))).flat_map(Lin::weights);
         let _pass = m.res.stream(&e.weights, ws.collect())?;
         let stream = _pass.is_some();
         let given = |s: &'_ Stream, sigmas: &[f32], per: i32, top: f32, other: f32| -> Result<[Ada; 5]> {
@@ -1240,7 +1411,7 @@ impl Run<'_> {
         add_row(e, &xv.slice0(0, v.h * v.w)?, &m.first_frame)?;
 
         for (i, b) in m.blocks.iter().enumerate() {
-            b.run(e, [&xv, &xa], [&gv, &ga], m.attention, self.split)?;
+            b.run(e, [&xv, &xa], [&gv, &ga], m.attention, self.split.get())?;
             if stream {
                 done(e, b.linears())?;
             }
@@ -1351,7 +1522,7 @@ impl Loader<'_> {
         let bias = (self.ck.tensors.contains_key(&format!("{pre}.bias")))
             .then(|| self.vector(&format!("{name}.bias"), n))
             .transpose()?;
-        Ok(Lin { w, bias })
+        Ok(Lin { w, bias, loras: vec![] })
     }
 
     /// A small linear, multiplied in F32: its weight [n, k] and bias.

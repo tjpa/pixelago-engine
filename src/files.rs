@@ -26,7 +26,13 @@ use crate::folder::Folder;
 const MAX_ENTRIES: usize = 20_000;
 
 /// The model folders the engine lists and loads from (the loaders' inputs name files under them).
-pub const MODEL_FOLDERS: [&str; 4] = ["diffusion_models", "text_encoders", "vae", "loras"];
+pub const MODEL_FOLDERS: [&str; 5] = [
+    "diffusion_models",
+    "text_encoders",
+    "vae",
+    "latent_upscale_models",
+    "loras",
+];
 
 /// A folder a client may manage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

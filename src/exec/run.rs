@@ -19,8 +19,9 @@ use crate::mask::Mask;
 use crate::models::Tiling;
 use crate::models::flux2::vae::Vae as Flux2Vae;
 use crate::models::minimax::{sampler::Sampler, te::TextEncoder, vae::Vae};
-use crate::models::moss;
+use crate::models::{ltx, moss};
 use crate::nodes::Kind;
+use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
 use crate::tokenizer::Source;
 
@@ -447,6 +448,18 @@ impl Node<'_> {
             Op::EmptyVideoLatentMinimax => self.empty_video_latent_minimax(),
             Op::SampleMinimaxVideo => self.sample_minimax_video(),
             Op::DecodeVideoMinimax => self.decode_video_minimax(),
+            Op::LoadDiffusionModelLtx => self.load_ltx(),
+            Op::LoadTextEncoderLtx => self.load_ltx_text_encoder(),
+            Op::LoadVAELtx => self.load_ltx_video_vae(),
+            Op::LoadVAELtxAudio => self.load_ltx_audio_vae(),
+            Op::LoadLatentUpscalerLtx => self.load_ltx_latent_upscaler(),
+            Op::LoraLtx => self.lora_ltx(),
+            Op::EmptyVideoLatentLtx => self.empty_video_latent_ltx(),
+            Op::EncodeVideoLtx => self.encode_video_ltx(),
+            Op::FrameGuideLtx => self.frame_guide_ltx(),
+            Op::SampleLtx => self.sample_ltx(),
+            Op::UpscaleVideoLatentLtx => self.upscale_video_latent_ltx(),
+            Op::DecodeVideoLtx => self.decode_video_ltx(),
             Op::SaveImage => self.save_image(saved),
             Op::CompareImages => self.compare_images(),
             Op::GetVideoFrame => self.get_video_frame(),
@@ -2256,7 +2269,10 @@ impl Node<'_> {
             let mut pictures = Vec::new();
             for (v, frame, cut) in [(first, 0, false), (last, lat.frames - 1, true)] {
                 if let Some(Value::Image { rgb, w: pw, h: ph, .. }) = v {
-                    pictures.push((frame, video::to_canvas(rgb, *pw as usize, *ph as usize, w, h, cut)));
+                    pictures.push((
+                        frame,
+                        crate::resize::to_canvas(rgb, *pw as usize, *ph as usize, w, h, cut),
+                    ));
                 }
             }
             // (one after the other, so only one of the tower and the encoder is on the GPU at a time)
@@ -2383,6 +2399,241 @@ impl Node<'_> {
         };
         let [_, _, h, w] = lat.video.shape.dims4("video latent")?;
         let mut frames = crate::video::Frames::new(w as u32 * 16, h as u32 * 16);
+        let (id, stop, ev, of) = (self.id, self.stop, &mut *self.ev, lat.frames);
+        vae.decode(e, &lat.video, &mut |rgb| {
+            frames.push(rgb)?;
+            step(ev, id, stop, frames.len(), of, None)
+        })?;
+        Ok(vec![Value::Video(crate::video::Video {
+            frames: Arc::new(frames),
+            fps: lat.fps,
+            audio,
+        })])
+    }
+
+    // ---- LTX-2.5 ----
+
+    fn load_ltx(&mut self) -> Result<Vec<Value>> {
+        let dit = ltx::dit::Dit::load(self.e, self.model_file("file")?, Residency::Park)?;
+        Ok(vec![Value::LtxDiffusion(Arc::new(dit))])
+    }
+
+    fn load_ltx_text_encoder(&mut self) -> Result<Vec<Value>> {
+        let te = ltx::te::TextEncoder::load(self.e, self.model_file("file")?, Residency::Park)?;
+        Ok(vec![Value::LtxTextEncoder(Arc::new(te))])
+    }
+
+    fn load_ltx_video_vae(&mut self) -> Result<Vec<Value>> {
+        let ck = Checkpoint::open(self.model_file("file")?)?;
+        let vae = ltx::video_decoder::VideoDecoder::load(self.e, &ck, Residency::Park)?;
+        Ok(vec![Value::LtxVideoVae(Arc::new(vae))])
+    }
+
+    fn load_ltx_audio_vae(&mut self) -> Result<Vec<Value>> {
+        let ck = Checkpoint::open(self.model_file("file")?)?;
+        Ok(vec![Value::LtxAudioVae(Arc::new(ltx::sound_vae::SoundVae::load(&ck)?))])
+    }
+
+    fn load_ltx_latent_upscaler(&mut self) -> Result<Vec<Value>> {
+        let ck = Checkpoint::open(self.model_file("file")?)?;
+        let up = ltx::latent_upscaler::LatentUpscaler::load(self.e, &ck, Residency::Park)?;
+        Ok(vec![Value::LtxLatentUpscaler(Arc::new(up))])
+    }
+
+    fn lora_ltx(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::LtxDiffusion(dit)) = self.a.wire("diffusion_model")? else {
+            return Err(bad("LoRA: no diffusion model".into()));
+        };
+        let strength = self.a.num("strength")? as f32 / 100.0;
+        let dit = dit.with_lora(self.e, self.model_file("lora")?, strength)?;
+        Ok(vec![Value::LtxDiffusion(Arc::new(dit))])
+    }
+
+    fn empty_video_latent_ltx(&mut self) -> Result<Vec<Value>> {
+        let (w, h) = (self.a.num("width")? as usize, self.a.num("height")? as usize);
+        if w % ltx::dit::PIXELS != 0 || h % ltx::dit::PIXELS != 0 {
+            return Err(bad(format!(
+                "Empty video latent: {w} x {h}; LTX-2.5 takes sides that are multiples of 32"
+            )));
+        }
+        let fps = self.a.num("fps")? as usize;
+        let frames = ltx::sampler::frames_for(self.a.num("seconds")? as usize, fps);
+        let seconds = frames as f64 / fps as f64;
+        // (past it the model's sense of time runs out: `dit::REACH`)
+        if (frames - 1) as f64 / fps as f64 > 20.0 {
+            (self.ev)(Event::Notice {
+                node: self.id,
+                text: format!(
+                    "LTX-2.5 makes videos of up to 20 seconds. This one is {seconds:.2} seconds ({frames} frames), so \
+                     it may come out worse."
+                ),
+            });
+        }
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: format!("{frames} frames, {seconds:.2} seconds"),
+        });
+        let v = ltx::dit::Video::of(w, h, frames, fps as f32);
+        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+            video: Tensor::zeros(&self.e.dev, DType::F32, [ltx::dit::CH, v.frames, v.h, v.w])?,
+            audio: Tensor::zeros(
+                &self.e.dev,
+                DType::F32,
+                [ltx::dit::SOUND_CH, v.sound, ltx::dit::SOUND_BINS],
+            )?,
+            frames,
+            fps: (fps as u32, 1),
+        }))])
+    }
+
+    /// The prompt, and the frames held, which the text encoder does not see.
+    fn encode_video_ltx(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let Some(Value::LtxTextEncoder(te)) = a.wire("text_encoder")? else {
+            return Err(bad("Encode video prompt: no text encoder".into()));
+        };
+        let mut cond = ltx::sampler::Cond {
+            text: te.encode(e, &a.text_or("prompt")?)?,
+            held: vec![],
+        };
+        let frames = [(a.wire("first_frame")?, 0), (a.wire("last_frame")?, -1)];
+        if frames.iter().any(|f| f.0.is_some()) {
+            let (Some(Value::VideoLatent(lat)), Some(Value::LtxVideoVae(vae))) = (a.wire("latent")?, a.wire("vae")?)
+            else {
+                return Err(bad(
+                    "Encode video prompt: a first or last frame needs the latent and the VAE".into(),
+                ));
+            };
+            let strength = a.num("strength")? as f32 / 100.0;
+            let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?)?;
+            for (image, frame) in frames {
+                if let Some(image) = image {
+                    let held = held_frame(e, &enc, lat, image, frame, strength)?;
+                    cond = cond.hold(held).0;
+                }
+            }
+        }
+        Ok(vec![Value::LtxConditioning(Arc::new(cond))])
+    }
+
+    fn frame_guide_ltx(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let (
+            Some(Value::LtxConditioning(cond)),
+            Some(Value::VideoLatent(lat)),
+            Some(Value::LtxVideoVae(vae)),
+            Some(image),
+        ) = (
+            a.wire("conditioning")?,
+            a.wire("latent")?,
+            a.wire("vae")?,
+            a.wire("image")?,
+        )
+        else {
+            return Err(bad("Frame guide: missing inputs".into()));
+        };
+        let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?)?;
+        let strength = a.num("strength")? as f32 / 100.0;
+        let (cond, gone) = cond.hold(held_frame(e, &enc, lat, image, a.num("frame")?, strength)?);
+        if !gone.is_empty() {
+            let gone: Vec<String> = gone.iter().map(|f| f.to_string()).collect();
+            (self.ev)(Event::Text {
+                node: self.id,
+                text: format!("In place of the image held before at frame {}", gone.join(" and ")),
+            });
+        }
+        Ok(vec![Value::LtxConditioning(Arc::new(cond))])
+    }
+
+    fn sample_ltx(&mut self) -> Result<Vec<Value>> {
+        use ltx::sampler as ls;
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::LtxDiffusion(dit)), Some(Value::LtxConditioning(pos)), Some(Value::VideoLatent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let v = ltx_video(lat0)?;
+        if let Some(why) = pos.misfit(&v) {
+            return Err(bad(format!("Sample: {why}")));
+        }
+        let (cfg, sound_cfg) = (a.num("cfg")? as f32 / 100.0, a.num("audio_cfg")? as f32 / 100.0);
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &ls::SAMPLING,
+            Some(crate::formats::LTX),
+            a.num("steps")? as usize,
+            v.frames * v.h * v.w,
+        )?;
+        let seed = a.num("seed")? as u64;
+        let start = ls::Start::new(e, &v, (&lat0.video, &lat0.audio), &pos.held)?;
+        let x = ls::noise(e, &start.v, seed)?;
+        if !start_latent(e, &x, &start.latents, &sig)? {
+            return Ok(vec![Value::VideoLatent(lat0.clone())]);
+        }
+        // (the frames held are the video's, whichever prompt: a negative one's own are not used)
+        let uncond = match a.wire("negative")? {
+            Some(Value::LtxConditioning(c)) if cfg != 1.0 || sound_cfg != 1.0 => Some(dit.prompt(e, &c.text)?),
+            _ => None,
+        };
+        let g = ls::Guidance {
+            cond: &dit.prompt(e, &pos.text)?,
+            uncond: uncond.as_ref(),
+            cfg,
+            sound_cfg,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        ls::sample(e, dit, &g, &start, kind, &x, &sig, seed, &mut |k, of, p| {
+            step(ev, id, stop, k, of, p)
+        })?;
+        let (video, audio) = start.split(e, &x)?;
+        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+            video,
+            audio,
+            frames: lat0.frames,
+            fps: lat0.fps,
+        }))])
+    }
+
+    fn upscale_video_latent_ltx(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (Some(Value::LtxLatentUpscaler(up)), Some(Value::VideoLatent(lat)), Some(Value::LtxVideoVae(vae))) =
+            (a.wire("latent_upscaler")?, a.wire("latent")?, a.wire("vae")?)
+        else {
+            return Err(bad("Upscale video latent: missing inputs".into()));
+        };
+        let video = up.upscale(self.e, &lat.video, &vae.mean, &vae.std)?;
+        let [_, _, h, w] = video.shape.dims4("video latent")?;
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: format!("{} x {}", w * ltx::dit::PIXELS, h * ltx::dit::PIXELS),
+        });
+        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+            video,
+            audio: lat.audio.clone(),
+            frames: lat.frames,
+            fps: lat.fps,
+        }))])
+    }
+
+    fn decode_video_ltx(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::LtxVideoVae(vae)), Some(Value::VideoLatent(lat))) = (a.wire("vae")?, a.wire("latent")?) else {
+            return Err(bad("Decode video: missing inputs".into()));
+        };
+        // (the sound first: it takes little, so a GPU found too full for it has cost no frames)
+        let audio = match a.wire("audio_vae")? {
+            Some(Value::LtxAudioVae(v)) => Some(Arc::new(crate::video::Audio {
+                rate: ltx::sound_vae::RATE,
+                channels: v.decode(e, &lat.audio)?,
+            })),
+            _ => None,
+        };
+        let [_, _, h, w] = lat.video.shape.dims4("video latent")?;
+        let side = |n: usize| (n * ltx::dit::PIXELS) as u32;
+        let mut frames = crate::video::Frames::new(side(w), side(h));
         let (id, stop, ev, of) = (self.id, self.stop, &mut *self.ev, lat.frames);
         vae.decode(e, &lat.video, &mut |rgb| {
             frames.push(rgb)?;
@@ -2696,6 +2947,7 @@ impl Node<'_> {
             Some(Value::Qi21Diffusion(m)) => vec![Value::Qi21Diffusion(Arc::new(m.with_attention(mode)))],
             Some(Value::IdeogramDiffusion(m)) => vec![Value::IdeogramDiffusion(Arc::new(m.with_attention(mode)))],
             Some(Value::SeedVR2Diffusion(m)) => vec![Value::SeedVR2Diffusion(Arc::new(m.with_attention(mode)))],
+            Some(Value::LtxDiffusion(m)) => vec![Value::LtxDiffusion(Arc::new(m.with_attention(mode)))],
             _ => return Err(bad("Attention: no diffusion model".into())),
         })
     }
@@ -3072,4 +3324,42 @@ fn wired_video_cond(v: Option<&Value>) -> Option<&Arc<crate::models::minimax::vi
         Some(Value::VideoConditioning(c)) => Some(c),
         _ => None,
     }
+}
+
+/// The shape of an LTX-2.5 video on a wire.
+fn ltx_video(lat: &crate::exec::VideoLatent) -> Result<ltx::dit::Video> {
+    let [_, _, h, w] = lat.video.shape.dims4("video latent")?;
+    let (side, fps) = (ltx::dit::PIXELS, lat.fps.0 as f32 / lat.fps.1 as f32);
+    Ok(ltx::dit::Video::of(w * side, h * side, lat.frames, fps))
+}
+
+/// `image` as LTX-2.5 holds it at `frame` of the video `lat` (negative: from the end): cut to the video's shape and
+/// encoded.
+fn held_frame(
+    e: &Engine,
+    enc: &ltx::frame_encoder::FrameEncoder,
+    lat: &crate::exec::VideoLatent,
+    image: &Value,
+    frame: i64,
+    strength: f32,
+) -> Result<ltx::sampler::Held> {
+    let Value::Image { rgb, w: pw, h: ph, .. } = image else {
+        return Err(bad("a frame to hold must be an image".into()));
+    };
+    let of = lat.frames as i64;
+    let at = if frame < 0 { of + frame } else { frame };
+    if !(0..of).contains(&at) {
+        return Err(bad(format!(
+            "frame {frame} of a video of {of} frames (0 to {})",
+            of - 1
+        )));
+    }
+    let v = ltx_video(lat)?;
+    let (w, h) = (v.w * ltx::dit::PIXELS, v.h * ltx::dit::PIXELS);
+    let px = crate::resize::to_canvas(rgb, *pw as usize, *ph as usize, w, h, true);
+    Ok(ltx::sampler::Held {
+        frame: at as usize,
+        latent: enc.encode(e, &px, w, h)?,
+        strength,
+    })
 }

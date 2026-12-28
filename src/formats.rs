@@ -21,6 +21,10 @@ pub const MINIMAX: &str = "MiniMax-H3";
 pub const MINIMAX_VIDEO: &str = "MiniMax-H3 Video";
 /// The VAE of MiniMax-H3's sound.
 pub const MINIMAX_AUDIO: &str = "MiniMax-H3 Audio";
+/// LTX-2.5: a video model with sound, its text encoder (Gemma 4 12B), its video VAE and its latent upscaler.
+pub const LTX: &str = "LTX-2.5";
+/// The VAE of its sound.
+pub const LTX_AUDIO: &str = "LTX-2.5 Audio";
 pub const KLEIN: &str = "FLUX.2 Klein";
 /// FLUX.2 Klein 4B: the same design as Klein 9B, smaller, with Qwen3 4B as its text encoder (a family of its own, so the
 /// two sizes' files are not wired together).
@@ -59,6 +63,7 @@ pub enum Part {
     DiffusionModel,
     TextEncoder,
     Vae,
+    LatentUpscaler,
 }
 
 impl Part {
@@ -68,11 +73,12 @@ impl Part {
             Part::DiffusionModel => "diffusion_models",
             Part::TextEncoder => "text_encoders",
             Part::Vae => "vae",
+            Part::LatentUpscaler => "latent_upscale_models",
         }
     }
 
     pub fn from_folder(f: &str) -> Option<Part> {
-        [Part::DiffusionModel, Part::TextEncoder, Part::Vae]
+        [Part::DiffusionModel, Part::TextEncoder, Part::Vae, Part::LatentUpscaler]
             .into_iter()
             .find(|p| p.folder() == f)
     }
@@ -82,6 +88,7 @@ impl Part {
             Part::DiffusionModel => "diffusion model",
             Part::TextEncoder => "text encoder",
             Part::Vae => "VAE",
+            Part::LatentUpscaler => "latent upscaler",
         }
     }
 
@@ -91,6 +98,7 @@ impl Part {
             Part::DiffusionModel => "Load diffusion model",
             Part::TextEncoder => "Load text encoder",
             Part::Vae => "Load VAE",
+            Part::LatentUpscaler => "Load latent upscaler",
         }
     }
 }
@@ -150,7 +158,7 @@ pub fn weight(family: &str, part: Part) -> Option<Weight> {
         .map(|m| m.weight)
 }
 
-const MODELS: [Model; 35] = {
+const MODELS: [Model; 40] = {
     use FileDType::{F16, F32, I8, U8};
     [
         Model {
@@ -726,6 +734,83 @@ const MODELS: [Model; 35] = {
             weight: Weight::VaeDecoder,
             linears: &[],
         },
+        Model {
+            family: LTX,
+            part: Part::DiffusionModel,
+            // (LTX-2.3's tensors, and the first frame's embedding)
+            is: &[
+                "model.diffusion_model.audio_patchify_proj.weight",
+                "model.diffusion_model.keyframes_abs_pos_embedding",
+            ],
+            runs: "LTX-2.5 (4096 wide)",
+            has: &[(
+                "model.diffusion_model.transformer_blocks.0.prompt_scale_shift_table",
+                None,
+            )],
+            not: &[],
+            width: Some(("model.diffusion_model.patchify_proj.weight", 0, 4096)),
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &["model.diffusion_model.transformer_blocks."],
+        },
+        Model {
+            family: LTX,
+            part: Part::TextEncoder,
+            // Gemma 4 12B with the projections of its features
+            is: &[
+                "model.layers.0.pre_feedforward_layernorm.weight",
+                "model.layers.0.layer_scalar",
+                "text_embedding_projection.video_aggregate_embed.weight",
+            ],
+            runs: "Gemma 4 12B with LTX-2.5's projections and its tokenizer",
+            has: &[("tokenizer_json", None)],
+            not: &[],
+            width: Some(("model.norm.weight", 0, 3840)),
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &["model.layers."],
+        },
+        Model {
+            family: LTX,
+            part: Part::Vae,
+            is: &["decoder.det_stages.0.0.attn.qkv.weight", "decoder.conv_in_x_t.weight"],
+            runs: "the video VAE",
+            has: &[("encoder.conv_in.conv.weight", None)],
+            not: &[],
+            width: Some(("decoder.conv_in.weight", 1, 128)),
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &[],
+        },
+        Model {
+            family: LTX_AUDIO,
+            part: Part::Vae,
+            is: &["audio_vae.decoder.conv_in.conv.weight", "vocoder.vocoder.ups.0.weight"],
+            runs: "the audio VAE",
+            has: &[],
+            not: &[],
+            width: None,
+            rotated: None,
+            // (kept in host memory, a layer at a time on the GPU)
+            weight: Weight::File { num: 0, den: 1 },
+            linears: &[],
+        },
+        Model {
+            family: LTX,
+            part: Part::LatentUpscaler,
+            is: &[
+                "initial_conv.weight",
+                "upsampler.0.weight",
+                "post_upsample_res_blocks.0.conv1.weight",
+            ],
+            runs: "the spatial upscaler to twice the size",
+            has: &[],
+            not: &[],
+            width: Some(("initial_conv.weight", 1, 128)),
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &[],
+        },
     ]
 };
 
@@ -1250,6 +1335,40 @@ mod tests {
         assert_eq!(recognise(Part::Vae, &sound), Ok(MINIMAX_AUDIO));
     }
 
+    /// LTX-2.5's files are told from LTX-2.3's, whose tensors they share, and its video VAE from its audio VAE.
+    #[test]
+    fn ltx_25_is_told_from_the_ltx_before_it() {
+        let dit = [
+            (
+                "model.diffusion_model.audio_patchify_proj.weight",
+                F16,
+                &[2048, 128][..],
+            ),
+            ("model.diffusion_model.patchify_proj.weight", F16, &[4096, 128]),
+            (
+                "model.diffusion_model.transformer_blocks.0.prompt_scale_shift_table",
+                F16,
+                &[2, 4096],
+            ),
+            ("model.diffusion_model.keyframes_abs_pos_embedding", F16, &[1, 4096]),
+        ];
+        assert_eq!(recognise(Part::DiffusionModel, &header(&dit)), Ok(LTX));
+        assert!(recognise(Part::DiffusionModel, &header(&dit[..3])).is_err());
+        let video = header(&[
+            ("decoder.det_stages.0.0.attn.qkv.weight", F16, &[1, 1]),
+            ("decoder.conv_in_x_t.weight", F16, &[1, 1]),
+            ("decoder.conv_in.weight", F16, &[1, 128]),
+            ("encoder.conv_in.conv.weight", F16, &[1, 1]),
+        ]);
+        assert_eq!(recognise(Part::Vae, &video), Ok(LTX));
+        let sound = header(&[
+            ("audio_vae.decoder.conv_in.conv.weight", F16, &[1, 1]),
+            ("vocoder.vocoder.ups.0.weight", F16, &[1, 1]),
+        ]);
+        assert_eq!(recognise(Part::Vae, &sound), Ok(LTX_AUDIO));
+        assert!(recognise(Part::LatentUpscaler, &video).is_err());
+    }
+
     /// Qwen3's text layers in the repackaged files' layout, `w` wide, with the norm the sizes are told by.
     fn qwen3(w: usize) -> Vec<(&'static str, FileDType, &'static [usize])> {
         let w: &'static [usize] = Vec::leak(vec![w]);
@@ -1389,6 +1508,23 @@ mod tests {
                 KLEIN,
             ),
             (Part::TextEncoder, "text_encoders/qwen_3_8b_fp8mixed.safetensors", KLEIN),
+            (
+                Part::DiffusionModel,
+                "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+                LTX,
+            ),
+            (
+                Part::TextEncoder,
+                "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+                LTX,
+            ),
+            (Part::Vae, "vae/ltx-2.5-video-vae-bf16.safetensors", LTX),
+            (Part::Vae, "vae/ltx-2.5-audio-vae-bf16.safetensors", LTX_AUDIO),
+            (
+                Part::LatentUpscaler,
+                "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+                LTX,
+            ),
             // MiniMax-H3's in NVFP4 (AWQ), on the shared linear
             (
                 Part::TextEncoder,

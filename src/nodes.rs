@@ -69,9 +69,19 @@ pub const PORT_H3V_LATENT: u32 = 49;
 pub const PORT_H3V_VAE: u32 = 50;
 /// MiniMax-H3's audio VAE
 pub const PORT_H3_AUDIO_VAE: u32 = 51;
+pub const PORT_LTX_TEXT_ENCODER: u32 = 52;
+pub const PORT_LTX_DIFFUSION: u32 = 53;
+pub const PORT_LTX_CONDITIONING: u32 = 54;
+/// a video's latent and its sound's, on one wire
+pub const PORT_LTX_LATENT: u32 = 55;
+pub const PORT_LTX_VAE: u32 = 56;
+pub const PORT_LTX_AUDIO_VAE: u32 = 57;
+pub const PORT_LTX_LATENT_UPSCALER: u32 = 58;
+/// a latent upscaler whose family is not known yet (as the "any" ports above)
+pub const PORT_ANY_LATENT_UPSCALER: u32 = 59;
 
 /// The generic loaders: (type, its file input's part, output name, unresolved port).
-pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 3] = [
+pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 4] = [
     (
         "LoadDiffusionModel",
         crate::formats::Part::DiffusionModel,
@@ -85,6 +95,12 @@ pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 3] = [
         PORT_ANY_TEXT_ENCODER,
     ),
     ("LoadVAE", crate::formats::Part::Vae, "vae", PORT_ANY_VAE),
+    (
+        "LoadLatentUpscaler",
+        crate::formats::Part::LatentUpscaler,
+        "latent_upscaler",
+        PORT_ANY_LATENT_UPSCALER,
+    ),
 ];
 
 /// The resolved types (`Resolved`: the type, the generic node it stands for, its family), keyed by generic node and
@@ -300,6 +316,20 @@ pub const RESOLVED: &[Resolved] = &[
         "DecodeVideo",
         crate::formats::MINIMAX_VIDEO,
     ),
+    // (LTX-2.5: every part its own, and the VAE of its sound)
+    Resolved::new("LoadDiffusionModel·LTX-2.5", "LoadDiffusionModel", crate::formats::LTX),
+    Resolved::new("LoadTextEncoder·LTX-2.5", "LoadTextEncoder", crate::formats::LTX),
+    Resolved::new("LoadVAE·LTX-2.5", "LoadVAE", crate::formats::LTX),
+    Resolved::new("LoadLatentUpscaler·LTX-2.5", "LoadLatentUpscaler", crate::formats::LTX),
+    Resolved::new("Attention·LTX-2.5", "Attention", crate::formats::LTX),
+    Resolved::new("Lora·LTX-2.5", "Lora", crate::formats::LTX),
+    Resolved::new("EmptyVideoLatent·LTX-2.5", "EmptyVideoLatent", crate::formats::LTX),
+    Resolved::new("EncodeVideo·LTX-2.5", "EncodeVideo", crate::formats::LTX),
+    Resolved::new("FrameGuide·LTX-2.5", "FrameGuide", crate::formats::LTX),
+    Resolved::new("Sample·LTX-2.5", "Sample", crate::formats::LTX),
+    Resolved::new("UpscaleVideoLatent·LTX-2.5", "UpscaleVideoLatent", crate::formats::LTX),
+    Resolved::new("DecodeVideo·LTX-2.5", "DecodeVideo", crate::formats::LTX),
+    Resolved::new("LoadVAE·LTX-2.5 Audio", "LoadVAE", crate::formats::LTX_AUDIO),
 ];
 
 /// The Attention node's choices, in its order (the first its default): what each runs.
@@ -435,6 +465,13 @@ const H3V_PORTS: Ports = Ports {
     conditioning: PORT_H3V_CONDITIONING,
     latent: PORT_H3V_LATENT,
 };
+const LTX_PORTS: Ports = Ports {
+    text_encoder: PORT_LTX_TEXT_ENCODER,
+    diffusion: PORT_LTX_DIFFUSION,
+    vae: PORT_LTX_VAE,
+    conditioning: PORT_LTX_CONDITIONING,
+    latent: PORT_LTX_LATENT,
+};
 const MOSS_PORTS: Ports = Ports {
     text_encoder: PORT_MOSS_TEXT_ENCODER,
     diffusion: PORT_MOSS_DIFFUSION,
@@ -503,6 +540,8 @@ enum Settings {
     Guided,
     /// those, skip-layer guidance, sampler and scheduler (MOSS-Image)
     Moss,
+    /// Guided's, and a CFG for the sound (LTX-2.5)
+    Sound,
 }
 
 /// Whether a family is FLUX.2 Klein (either size): its Sample's defaults and schedules are Klein's.
@@ -510,20 +549,25 @@ fn is_klein(family: Option<&str>) -> bool {
     matches!(family, Some(crate::formats::KLEIN) | Some(crate::formats::KLEIN4))
 }
 
+/// LTX-2.5's own schedulers: the distilled model's, its second pass's, and the full model's.
+const LTX_SCHEDULERS: [&str; 3] = ["distilled", "distilled refine", "ltx"];
+
 /// The schedulers a family's Sample offers, in order: the standard ones, FLUX.2 Klein's own (`flux2`) first for Klein,
 /// Qwen-Image 2.1 Turbo's (`turbo`, its published eight sigmas) last for Qwen-Image 2.1, Ideogram 4.6's own
-/// (`ideogram`) first for Ideogram 4.6.
+/// (`ideogram`) first for Ideogram 4.6, LTX-2.5's three first for LTX-2.5.
 pub fn scheduler_names(family: Option<&str>) -> Vec<&'static str> {
     let standard = crate::sampling::schedule::SCHEDULERS
         .iter()
         .copied()
-        .filter(|s| !["flux2", "turbo", "ideogram"].contains(s));
+        .filter(|s| !["flux2", "turbo", "ideogram"].contains(s) && !LTX_SCHEDULERS.contains(s));
     if is_klein(family) {
         std::iter::once("flux2").chain(standard).collect()
     } else if family == Some(crate::formats::IDEOGRAM) {
         std::iter::once("ideogram").chain(standard).collect()
     } else if family == Some(crate::formats::QI21) {
         standard.chain(std::iter::once("turbo")).collect()
+    } else if family == Some(crate::formats::LTX) {
+        LTX_SCHEDULERS.into_iter().chain(standard).collect()
     } else {
         standard.collect()
     }
@@ -556,6 +600,9 @@ fn model_nodes(names: [&'static str; 5], p: &Ports, settings: Settings) -> Vec<K
             ("steps", Spec::Num { lo: 1, hi: 200 }),
             ("cfg", Spec::Num { lo: 0, hi: 3000 }),
         ]);
+    }
+    if settings == Settings::Sound {
+        sample.push(("audio_cfg", Spec::Num { lo: 0, hi: 3000 }));
     }
     if settings == Settings::Moss {
         // 0 off, 1 on: block 22 left out of the negative prompt's evaluations for the first half of the steps
@@ -851,6 +898,39 @@ fn video_nodes(names: [&'static str; 3], p: &Ports, audio_vae: u32) -> Vec<Kind>
     ]
 }
 
+/// A Load latent upscaler, named `name`, giving `port`.
+fn latent_upscaler_loader(name: &'static str, port: u32) -> Kind {
+    kind(name, vec![("file", Spec::Text)], vec![("latent_upscaler", port)])
+}
+
+/// A video family's Frame guide and Upscale video latent, named `names`; its latent upscaler's port is `upscaler`.
+fn guide_nodes(names: [&'static str; 2], p: &Ports, upscaler: u32) -> Vec<Kind> {
+    vec![
+        // (the frame counted from the first, or with a negative number from the end; the strength in hundredths)
+        kind(
+            names[0],
+            vec![
+                ("conditioning", wire(p.conditioning)),
+                ("latent", wire(p.latent)),
+                ("vae", wire(p.vae)),
+                ("image", wire(PORT_IMAGE)),
+                ("frame", Spec::Num { lo: -9999, hi: 9999 }),
+                ("strength", Spec::Num { lo: 0, hi: 100 }),
+            ],
+            vec![("conditioning", p.conditioning)],
+        ),
+        kind(
+            names[1],
+            vec![
+                ("latent_upscaler", wire(upscaler)),
+                ("latent", wire(p.latent)),
+                ("vae", wire(p.vae)),
+            ],
+            vec![("latent", p.latent)],
+        ),
+    ]
+}
+
 /// The catalog, in the order the core sees it (a node's type is its position here) and frontends list it: by
 /// palette category, in the order a workflow uses them (`palette_rank`), a generic node's resolved types after it.
 pub fn catalog() -> Vec<Kind> {
@@ -1077,6 +1157,41 @@ pub fn catalog() -> Vec<Kind> {
     v.push(lora_node(r("Lora", MINIMAX_VIDEO), PORT_H3V_DIFFUSION));
     v.extend(video_nodes(video(MINIMAX_VIDEO), &H3V_PORTS, PORT_H3_AUDIO_VAE));
     for (f, p) in [(MINIMAX_VIDEO, PORT_H3V_VAE), (MINIMAX_AUDIO, PORT_H3_AUDIO_VAE)] {
+        v.push(kind(r("LoadVAE", f), vec![("file", Spec::Text)], vec![("vae", p)]));
+    }
+    // (LTX-2.5, and the nodes it brings: after the rest, so their types keep their places)
+    use crate::formats::{LTX, LTX_AUDIO};
+    v.extend(guide_nodes(
+        ["FrameGuide", "UpscaleVideoLatent"],
+        &ANY_PORTS,
+        PORT_ANY_LATENT_UPSCALER,
+    ));
+    v.push(latent_upscaler_loader("LoadLatentUpscaler", PORT_ANY_LATENT_UPSCALER));
+    v.extend(model_nodes(
+        [
+            r("LoadDiffusionModel", LTX),
+            r("LoadTextEncoder", LTX),
+            "",
+            "",
+            r("Sample", LTX),
+        ],
+        &LTX_PORTS,
+        Settings::Sound,
+    ));
+    v.push(attention_node(r("Attention", LTX), PORT_LTX_DIFFUSION));
+    v.push(lora_node(r("Lora", LTX), PORT_LTX_DIFFUSION));
+    let mut own = video_nodes(video(LTX), &LTX_PORTS, PORT_LTX_AUDIO_VAE);
+    // (its frame rate is the workflow's to choose, and how much of the frames held is kept)
+    own[0].inputs.push(("fps", Spec::Num { lo: 1, hi: 120 }));
+    own[1].inputs.push(("strength", Spec::Num { lo: 0, hi: 100 }));
+    let guides = [r("FrameGuide", LTX), r("UpscaleVideoLatent", LTX)];
+    own.extend(guide_nodes(guides, &LTX_PORTS, PORT_LTX_LATENT_UPSCALER));
+    v.extend(own);
+    v.push(latent_upscaler_loader(
+        r("LoadLatentUpscaler", LTX),
+        PORT_LTX_LATENT_UPSCALER,
+    ));
+    for (f, p) in [(LTX, PORT_LTX_VAE), (LTX_AUDIO, PORT_LTX_AUDIO_VAE)] {
         v.push(kind(r("LoadVAE", f), vec![("file", Spec::Text)], vec![("vae", p)]));
     }
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
@@ -1362,6 +1477,21 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Sampling",
             "The video's size and length, for the model of the sampler it feeds.",
         ),
+        "FrameGuide" => (
+            "Frame guide",
+            "Conditioning",
+            "Holds an image at a frame of the video. Put it before a second pass to hold a frame at the new size: a frame held there before, or at another size, gives way to it.",
+        ),
+        "UpscaleVideoLatent" => (
+            "Upscale video latent",
+            "Sampling",
+            "A latent video at a larger size, for a second pass of Sample. Its sound goes through unchanged.",
+        ),
+        "LoadLatentUpscaler" => (
+            "Load latent upscaler",
+            "Models",
+            "A latent upscaler from the models folder; its family is read from the file.",
+        ),
         "DecodeVideo" => (
             "Decode video",
             "Video",
@@ -1525,6 +1655,18 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "Sample·MiniMax-H3 Video" => {
             "Noise to a latent video and its sound (MiniMax-H3): 20 steps of res_multistep at CFG 1 with the simple scheduler."
         }
+        "EmptyVideoLatent·LTX-2.5" => {
+            "The video's size, length and frame rate: sides a multiple of 32 (LTX-2.5). The length goes up to the next one the model makes, 8 frames apart. For a second pass, start at half the size you want: Upscale video latent doubles it."
+        }
+        "EncodeVideo·LTX-2.5" => {
+            "A video's prompt as conditioning (LTX-2.5). Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both; the text encoder does not see them, so describe them too."
+        }
+        "UpscaleVideoLatent·LTX-2.5" => {
+            "A latent video at twice its width and height (LTX-2.5), for a second pass of Sample with the distilled refine scheduler at 3 steps. Its sound goes through unchanged."
+        }
+        "Sample·LTX-2.5" => {
+            "Noise to a latent video and its sound (LTX-2.5). The distilled model takes 8 steps of euler_ancestral at CFG 1 with the distilled scheduler, then 3 with distilled refine on the upscaled latent."
+        }
         "Sample·MiniMax-H3" => "Six steps from noise to a latent image (MiniMax-H3).",
         "Sample·SeedVR2" => {
             "The image restored at its new size (SeedVR2): one step from noise, conditioned on the encoded image (SeedVR2 conditioning). Keep 1 step of euler at CFG 1 and denoise 1."
@@ -1573,12 +1715,14 @@ const PALETTE_ORDER: &[&str] = &[
     "LoadDiffusionModel",
     "LoadTextEncoder",
     "LoadVAE",
+    "LoadLatentUpscaler",
     "Lora",
     "Attention",
     // Conditioning
     "EncodeText",
     "EncodeEdit",
     "EncodeVideo",
+    "FrameGuide",
     "ControlMOSS",
     "SeedVR2Conditioning",
     // Sampling
@@ -1588,6 +1732,7 @@ const PALETTE_ORDER: &[&str] = &[
     "Sample",
     "UpscaleLatent",
     "UpscaleLatentBy",
+    "UpscaleVideoLatent",
     // Image
     "LoadImage",
     "EncodeImage",
@@ -1628,10 +1773,10 @@ pub fn palette_rank(name: &str) -> usize {
 pub fn type_kind(name: &str) -> &'static str {
     match generic(name) {
         n if loader_part(n).is_some() => "loader",
-        "EncodeText" | "EncodeEdit" | "EncodeVideo" => "conditioning",
+        "EncodeText" | "EncodeEdit" | "EncodeVideo" | "FrameGuide" => "conditioning",
         "EmptyLatent" | "EmptyVideoLatent" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
-        "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" => "sampling",
+        "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" | "UpscaleVideoLatent" => "sampling",
         "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" => "image",
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
@@ -1721,7 +1866,14 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         }
         ("EncodeVideo", "first_frame") => {
             u.label = Some("first frame".into());
-            u.help = Some("Optional: the image the video starts from. It is stretched to the video's size.".into());
+            u.help = Some(
+                if family == Some(crate::formats::LTX) {
+                    "Optional: the image the video starts from. It is cut to the video's shape."
+                } else {
+                    "Optional: the image the video starts from. It is stretched to the video's size."
+                }
+                .into(),
+            );
         }
         ("EncodeVideo", "last_frame") => {
             u.label = Some("last frame".into());
@@ -1737,6 +1889,28 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.needed_with = vec!["first_frame".into(), "last_frame".into()];
             u.help = Some("For a first or last frame: the video VAE, which encodes it.".into());
         }
+        ("EncodeVideo", "strength") => {
+            u.label = Some("frame strength".into());
+            u.default = num(70);
+            u.decimals = 2;
+            u.step = Some(5);
+            u.help = Some("How closely the first and last frames are kept. 1.00 keeps them as they are, which can hold the movement back; a second pass with a Frame guide at 1.00 brings their detail back.".into());
+        }
+        ("FrameGuide", "strength") => {
+            u.default = num(100);
+            u.decimals = 2;
+            u.step = Some(5);
+            u.help = Some("How closely the image is kept: 1.00 keeps it as it is.".into());
+        }
+        ("FrameGuide", "frame") => {
+            u.default = num(0);
+            u.help = Some("0 is the first frame. Negative numbers count from the end: -1 is the last.".into());
+        }
+        ("FrameGuide", "image") => u.help = Some("The image, cut to the video's shape.".into()),
+        ("FrameGuide", "latent") => {
+            u.help = Some("The latent the next Sample takes, for the video's size and length.".into());
+        }
+        ("FrameGuide" | "UpscaleVideoLatent", "vae") => u.label = Some("video VAE".into()),
         ("GenerateText", "prompt") => {
             u.multiline = true;
             u.unused_when = Some("prompt_text".into());
@@ -1916,13 +2090,23 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             }
         }
         ("EmptyVideoLatent", "width" | "height") => {
-            u.default = num(if input == "width" { 1344 } else { 768 });
+            let ltx = family == Some(crate::formats::LTX);
+            u.default = num(match input {
+                "width" if ltx => 1280,
+                "width" => 1344,
+                _ if ltx => 704,
+                _ => 768,
+            });
             u.step = Some(32);
         }
         ("EmptyVideoLatent", "seconds") => {
             u.default = num(500);
             u.decimals = 2;
             u.step = Some(50);
+        }
+        ("EmptyVideoLatent", "fps") => {
+            u.label = Some("frames a second".into());
+            u.default = num(24);
         }
         ("DecodeVideo", "vae") => u.label = Some("video VAE".into()),
         ("DecodeVideo", "audio_vae") => {
@@ -1949,7 +2133,10 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 1
             } else if is_klein(family) {
                 4
-            } else if matches!(family, Some(crate::formats::ZIMAGE | crate::formats::KREA2)) {
+            } else if matches!(
+                family,
+                Some(crate::formats::ZIMAGE | crate::formats::KREA2 | crate::formats::LTX)
+            ) {
                 8
             } else if family == Some(crate::formats::IDEOGRAM) {
                 12
@@ -1970,6 +2157,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                                 | crate::formats::SEEDVR2
                                 | crate::formats::IDEOGRAM
                                 | crate::formats::MINIMAX_VIDEO
+                                | crate::formats::LTX
                         )
                     )
                 {
@@ -1981,6 +2169,13 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.decimals = 2;
             u.step = Some(10);
             u.help = Some("Guidance scale; needs a negative prompt.".into());
+        }
+        ("Sample", "audio_cfg") => {
+            u.label = Some("audio CFG".into());
+            u.default = num(100);
+            u.decimals = 2;
+            u.step = Some(10);
+            u.help = Some("The sound's guidance scale; needs a negative prompt.".into());
         }
         ("Sample", "denoise") => {
             u.default = num(100);
@@ -1998,14 +2193,12 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 .iter()
                 .map(|s| s.0.to_string())
                 .collect();
-            // (Z-Image and MiniMax-H3's video: res_multistep)
-            if matches!(family, Some(crate::formats::ZIMAGE | crate::formats::MINIMAX_VIDEO)) {
-                u.default = u
-                    .choices
-                    .iter()
-                    .position(|c| c == "res_multistep")
-                    .map(|i| Input::Num(i as i64));
-            }
+            let usual = match family {
+                Some(crate::formats::ZIMAGE | crate::formats::MINIMAX_VIDEO) => "res_multistep",
+                Some(crate::formats::LTX) => "euler_ancestral",
+                _ => "",
+            };
+            u.default = (u.choices.iter().position(|c| c == usual)).map(|i| Input::Num(i as i64));
             u.help = Some(
                 "The standard samplers; er_sde and euler_ancestral add noise every step, from the engine's own random numbers."
                     .into(),
@@ -2019,6 +2212,8 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 "ideogram is Ideogram 4.6's own (logit-normal, shifted with the image's size: 12 steps); the rest are the standard schedulers. "
             } else if family == Some(crate::formats::QI21) {
                 "turbo is Qwen-Image 2.1 Turbo's own: its published eight sigmas at 8 steps (read evenly off them at other counts); the rest are the standard schedulers. "
+            } else if family == Some(crate::formats::LTX) {
+                "distilled is the distilled model's own (8 steps), and distilled refine its second pass's (3 steps): it starts from the latent wired in, with noise mixed in. ltx is the full model's, shifted with the latent's size. The rest are the standard schedulers. "
             } else {
                 "The standard schedulers. "
             };

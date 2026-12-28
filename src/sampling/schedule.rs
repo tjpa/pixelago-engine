@@ -10,8 +10,9 @@ pub enum ModelSampling {
     Flux { shift: f32 },
 }
 
-/// The schedulers a sampler can take: the standard ones, then FLUX.2's own, Qwen-Image 2.1 Turbo's and Ideogram 4.6's.
-pub const SCHEDULERS: [&str; 12] = [
+/// The schedulers a sampler can take: the standard ones, then FLUX.2's own, Qwen-Image 2.1 Turbo's, Ideogram 4.6's and
+/// LTX-2.5's three.
+pub const SCHEDULERS: [&str; 15] = [
     "simple",
     "sgm_uniform",
     "karras",
@@ -24,6 +25,9 @@ pub const SCHEDULERS: [&str; 12] = [
     "flux2",
     "turbo",
     "ideogram",
+    "distilled",
+    "distilled refine",
+    "ltx",
 ];
 
 impl ModelSampling {
@@ -203,7 +207,7 @@ fn beta_ppf(q: f64, a: f64, b: f64) -> f64 {
 }
 
 /// The schedule `name` for `steps` steps: the sigmas, from the largest down, ending in 0 (`flux2` is FLUX.2's own
-/// schedule, for an image of `pixels`).
+/// schedule, for an image of `pixels`; LTX-2.5's is for a latent of that many cells).
 pub fn schedule(name: &str, m: &ModelSampling, steps: usize, pixels: usize) -> Option<Vec<f32>> {
     let table = m.table();
     let (smin, smax) = (table[0], *table.last().unwrap());
@@ -324,6 +328,9 @@ pub fn schedule(name: &str, m: &ModelSampling, steps: usize, pixels: usize) -> O
         "flux2" => crate::models::flux2::sampler::sigmas(steps, pixels, 1),
         "turbo" => crate::models::qi21::sampler::turbo_sigmas(steps),
         "ideogram" => crate::models::ideogram::sampler::sigmas(steps, pixels),
+        "distilled" => crate::models::ltx::sampler::distilled(steps),
+        "distilled refine" => crate::models::ltx::sampler::refine(steps),
+        "ltx" => crate::models::ltx::sampler::sigmas(steps, pixels),
         _ => return None,
     })
 }

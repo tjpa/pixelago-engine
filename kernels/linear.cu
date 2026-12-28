@@ -40,3 +40,23 @@ extern "C" __global__ void __launch_bounds__(NT) lin_i8_f32_g(const signed char*
   }
   for (int c = threadIdx.x; c < k; c += NT) o[at + c] = __bfloat162float(__float2bfloat16_rn(row[c] * sc));
 }
+
+// ---- a LoRA beside a product (models::lora::Beside): n values, 256 threads a block ----
+
+// o = x as bf16 (int8 values fit it exactly)
+extern "C" __global__ void lora_wide(const signed char* x, __nv_bfloat16* o, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) o[i] = __float2bfloat16_rn((float)x[i]);
+}
+
+// an int8 product's sums plus the LoRA's, which is in their units
+extern "C" __global__ void lora_add_i32(int* c, const float* x, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) c[i] += (int)lrintf(x[i]);
+}
+
+// an F32 product plus the LoRA's
+extern "C" __global__ void lora_add_f32(float* c, const float* x, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) c[i] += x[i];
+}
