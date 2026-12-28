@@ -459,6 +459,7 @@ impl Node<'_> {
             Op::EmptyVideoLatentLtx => self.empty_video_latent_ltx(),
             Op::EncodeVideoLtx => self.encode_video_ltx(),
             Op::FrameGuideLtx => self.frame_guide_ltx(),
+            Op::FrameGuideMinimax => self.frame_guide_minimax(),
             Op::SampleLtx => self.sample_ltx(),
             Op::UpscaleVideoLatentLtx => self.upscale_video_latent_ltx(),
             Op::UpscaleVideoLatentMinimax => self.upscale_video_latent_minimax(),
@@ -2820,14 +2821,50 @@ impl Node<'_> {
         let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?)?;
         let strength = a.num("strength")? as f32 / 100.0;
         let (cond, gone) = cond.hold(held_frame(e, &enc, lat, image, a.num("frame")?, strength)?);
-        if !gone.is_empty() {
-            let gone: Vec<String> = gone.iter().map(|f| f.to_string()).collect();
-            (self.ev)(Event::Text {
-                node: self.id,
-                text: format!("In place of the image held before at frame {}", gone.join(" and ")),
-            });
-        }
+        self.say_what_gave_way(&gone);
         Ok(vec![Value::LtxConditioning(Arc::new(cond))])
+    }
+
+    fn frame_guide_minimax(&mut self) -> Result<Vec<Value>> {
+        use crate::models::minimax::{frame_encoder::FrameEncoder, video};
+        let (a, e) = (&self.a, self.e);
+        let (
+            Some(Value::VideoConditioning(cond)),
+            Some(Value::VideoLatent(lat)),
+            Some(Value::VideoVae(vae)),
+            Some(image),
+        ) = (
+            a.wire("conditioning")?,
+            a.wire("latent")?,
+            a.wire("vae")?,
+            a.wire("image")?,
+        )
+        else {
+            return Err(bad("Frame guide: missing inputs".into()));
+        };
+        let s = video::VideoShape::of_latent(&lat.video, &lat.audio)?;
+        let (w, h) = (s.w * 16, s.h * 16);
+        let (frame, px) = frame_to_hold(image, a.num("frame")?, lat.frames, (w, h))?;
+        let latent = FrameEncoder::load(e, &vae.path, false)?.encode(e, &px, w, h)?;
+        let (cond, gone) = cond.hold(video::Held { frame, latent });
+        self.say_what_gave_way(&gone);
+        Ok(vec![Value::VideoConditioning(Arc::new(cond))])
+    }
+
+    /// Tells which frames a Frame guide's image took the place of, if any.
+    fn say_what_gave_way(&mut self, gone: &[usize]) {
+        let text = match gone {
+            [] => return,
+            [one] => format!("In place of the image held before at frame {one}"),
+            [most @ .., last] => {
+                let most: Vec<String> = most.iter().map(|f| f.to_string()).collect();
+                format!(
+                    "In place of the images held before at frames {} and {last}",
+                    most.join(", ")
+                )
+            }
+        };
+        (self.ev)(Event::Text { node: self.id, text });
     }
 
     fn sample_ltx(&mut self) -> Result<Vec<Value>> {
@@ -3628,10 +3665,23 @@ fn held_frame(
     frame: i64,
     strength: f32,
 ) -> Result<ltx::sampler::Held> {
+    let v = ltx_video(lat)?;
+    let (w, h) = (v.w * ltx::dit::PIXELS, v.h * ltx::dit::PIXELS);
+    let (frame, px) = frame_to_hold(image, frame, lat.frames, (w, h))?;
+    Ok(ltx::sampler::Held {
+        frame,
+        latent: enc.encode(e, &px, w, h)?,
+        strength,
+    })
+}
+
+/// The frame that `frame` names (a negative one counted from the end) of a video of `frames`, and `image` cut to the
+/// video's `w` x `h` for it.
+fn frame_to_hold(image: &Value, frame: i64, frames: usize, (w, h): (usize, usize)) -> Result<(usize, Vec<f32>)> {
     let Value::Image { rgb, w: pw, h: ph, .. } = image else {
         return Err(bad("a frame to hold must be an image".into()));
     };
-    let of = lat.frames as i64;
+    let of = frames as i64;
     let at = if frame < 0 { of + frame } else { frame };
     if !(0..of).contains(&at) {
         return Err(bad(format!(
@@ -3639,12 +3689,6 @@ fn held_frame(
             of - 1
         )));
     }
-    let v = ltx_video(lat)?;
-    let (w, h) = (v.w * ltx::dit::PIXELS, v.h * ltx::dit::PIXELS);
     let px = crate::resize::to_canvas(rgb, *pw as usize, *ph as usize, w, h, true);
-    Ok(ltx::sampler::Held {
-        frame: at as usize,
-        latent: enc.encode(e, &px, w, h)?,
-        strength,
-    })
+    Ok((at as usize, px))
 }

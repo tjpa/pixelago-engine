@@ -831,6 +831,23 @@ fn held_frames_pinned_and_streamed_alike() {
     assert_eq!(both.misfit(&s), None);
     assert!(both.misfit(&VideoShape::of(192, 160, 22)).is_some());
     assert!(both.misfit(&VideoShape::of(192, 128, 5)).is_some());
+    // (one more is held beside them, one at a frame already held takes its place, and one of another size both's)
+    let frames = |c: &video::Cond| c.held.iter().map(|k| k.frame).collect::<Vec<_>>();
+    let (three, gone) = both.hold(video::Held {
+        frame: 9,
+        ..first.clone()
+    });
+    assert_eq!((frames(&three), gone), (vec![0, 21, 9], vec![]));
+    let (again, gone) = three.hold(last.clone());
+    assert_eq!((frames(&again), gone), (vec![0, 9, 21], vec![21]));
+    assert_eq!(again.pictures, both.pictures);
+    let larger = video::Held {
+        frame: 0,
+        latent: Tensor::from_f32(&e.dev, [24, 1, 2 * s.h, 2 * s.w], &vec![0.0; 96 * s.h * s.w]).unwrap(),
+    };
+    let (alone, gone) = both.hold(larger);
+    assert_eq!((frames(&alone), gone), (vec![0], vec![0, 21]));
+    assert_eq!(alone.misfit(&VideoShape::of(384, 256, 22)), None);
     let call = |m: &Sampler, c: &video::Cond, split: (usize, usize)| {
         let p = m.video_prompt(&e, c, &s, 7).unwrap();
         let run = m.video_run_in(&e, &p, s, split).unwrap();

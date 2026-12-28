@@ -325,6 +325,11 @@ pub const RESOLVED: &[Resolved] = &[
         crate::formats::MINIMAX_VIDEO,
     ),
     Resolved::new(
+        "FrameGuide·MiniMax-H3 Video",
+        "FrameGuide",
+        crate::formats::MINIMAX_VIDEO,
+    ),
+    Resolved::new(
         "UpscaleVideoLatent·MiniMax-H3 Video",
         "UpscaleVideoLatent",
         crate::formats::MINIMAX_VIDEO,
@@ -950,7 +955,7 @@ fn latent_upscaler_loader(name: &'static str, port: u32) -> Kind {
 /// A video family's Frame guide and Upscale video latent, named `names`; its latent upscaler's port is `upscaler`.
 fn guide_nodes(names: [&'static str; 2], p: &Ports, upscaler: u32) -> Vec<Kind> {
     vec![
-        // (the frame counted from the first, or with a negative number from the end; the strength in hundredths)
+        // (the frame counted from the first, or with a negative number from the end)
         kind(
             names[0],
             vec![
@@ -959,7 +964,6 @@ fn guide_nodes(names: [&'static str; 2], p: &Ports, upscaler: u32) -> Vec<Kind> 
                 ("vae", wire(p.vae)),
                 ("image", wire(PORT_IMAGE)),
                 ("frame", Spec::Num { lo: -9999, hi: 9999 }),
-                ("strength", Spec::Num { lo: 0, hi: 100 }),
             ],
             vec![("conditioning", p.conditioning)],
         ),
@@ -1228,8 +1232,11 @@ pub fn catalog() -> Vec<Kind> {
     // (its frame rate is the workflow's to choose, and how much of the frames held is kept)
     own[0].inputs.push(("fps", Spec::Num { lo: 1, hi: 120 }));
     own[1].inputs.push(("strength", Spec::Num { lo: 0, hi: 100 }));
-    let guides = [r("FrameGuide", LTX), r("UpscaleVideoLatent", LTX)];
-    own.extend(guide_nodes(guides, &LTX_PORTS, PORT_LTX_LATENT_UPSCALER));
+    let names = [r("FrameGuide", LTX), r("UpscaleVideoLatent", LTX)];
+    let mut guides = guide_nodes(names, &LTX_PORTS, PORT_LTX_LATENT_UPSCALER);
+    // (in hundredths, as Encode video prompt's)
+    guides[0].inputs.push(("strength", Spec::Num { lo: 0, hi: 100 }));
+    own.extend(guides);
     v.extend(own);
     v.push(latent_upscaler_loader(
         r("LoadLatentUpscaler", LTX),
@@ -1280,6 +1287,13 @@ pub fn catalog() -> Vec<Kind> {
         ],
         vec![("latent", PORT_H3V_LATENT)],
     ));
+    // (its Frame guide: the other of the two nodes has a kind of its own, above)
+    let names = [r("FrameGuide", MINIMAX_VIDEO), ""];
+    v.extend(
+        guide_nodes(names, &H3V_PORTS, PORT_H3_LATENT_UPSCALER)
+            .into_iter()
+            .take(1),
+    );
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1762,6 +1776,9 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeVideo·LTX-2.5" => {
             "A video's prompt as conditioning (LTX-2.5). Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both; the text encoder does not see them, so describe them too."
         }
+        "FrameGuide·MiniMax-H3 Video" => {
+            "Holds an image at a frame of the video (MiniMax-H3). The text encoder does not see it, so describe it in the prompt too. Put it before a second pass to hold a frame at the new size: a frame held there before, or at another size, gives way to it."
+        }
         "UpscaleVideoLatent·MiniMax-H3 Video" => {
             "A latent video at another width and height (MiniMax-H3): sides a multiple of 32, best with the shape the video has. Decode it as it is, or give it a second pass of Sample at a low denoise. Its sound goes through unchanged."
         }
@@ -2086,7 +2103,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         }
         ("FrameGuide" | "UpscaleVideoLatent", "vae") => {
             u.label = Some("video VAE".into());
-            if family == Some(crate::formats::MINIMAX_VIDEO) {
+            if generic(kind) == "UpscaleVideoLatent" && family == Some(crate::formats::MINIMAX_VIDEO) {
                 u.help = Some("Not needed for MiniMax-H3.".into());
             }
         }

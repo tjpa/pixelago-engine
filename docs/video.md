@@ -65,7 +65,7 @@ Inputs marked ? are optional.
 | --- | --- | --- |
 | `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
 | `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`?, `strength` (LTX only) | `conditioning` |
-| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only so far) | `conditioning` |
+| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only) | `conditioning` |
 | `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (H3 does not need it), `width`, `height` (H3 only) | `latent` |
 | `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
 | `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
@@ -83,7 +83,7 @@ Inputs marked ? are optional.
     with its own position.
 - **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
   running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
-  node says which. H3 has none yet, though its model can hold a picture at any frame.
+  node says which. The image is cut to the video's shape.
 - **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
   has `width` and `height` as well.
 - **Get video frame** makes a still, or the first frame of a video that carries on from this one.
@@ -486,6 +486,20 @@ unchanged. On a video of 1344 × 768 and 124 frames, against recordings:
 
 An upscaled video is soft as it is. A second pass of Sample on it, 4 steps at denoise 0.2, adds detail (tried once, from
 832 × 480 to 1664 × 960).
+
+**Frame guide for H3.** It holds an image at any frame, beside the first and last frames and the references a prompt
+already has. The VAE encodes it at the latent's size, and its rows go with the other held frames', at the time of its
+frame. The text encoder does not see it, so describe it in the prompt too. H3 has no strength for it: the image is kept
+as it is. Against two recordings at 512 × 320, one with a first frame and guides at frames 20 and 55 of 56, the other with two
+reference pictures and a guide at frame 10 of 22:
+
+| | Result |
+| --- | --- |
+| The held images' latents | 0.2–1.1 % |
+| A call of the diffusion model | 2.2–7.7 % for the picture (its own noise 1.7–6.7 %), 1.6–4.3 % for the sound (0.9–7.2 %) |
+
+A second pass at 1664 × 960 after the latent upscaler takes two Frame guides to hold a first frame and a middle one at
+the new size, 0.8 s each; the text encoder does not run again.
 
 ## Not settled
 

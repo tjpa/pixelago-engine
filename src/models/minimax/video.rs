@@ -162,17 +162,26 @@ impl Cond {
         }
     }
 
+    /// This with `new` held too, and the frames that gave way to it: one already at its place, and those of another
+    /// size.
+    pub fn hold(&self, new: Held) -> (Cond, Vec<usize>) {
+        let stays = |k: &Held| k.frame != new.frame && k.latent.shape == new.latent.shape;
+        let (mut held, gone): (Vec<_>, Vec<_>) = self.held.iter().cloned().partition(stays);
+        held.push(new);
+        (Cond { held, ..self.clone() }, gone.iter().map(|k| k.frame).collect())
+    }
+
     /// Why this prompt's held frames do not fit a video of `shape`, when they do not.
     pub fn misfit(&self, shape: &VideoShape) -> Option<String> {
         let off = (self.held.iter())
             .find(|k| k.latent.shape.0 != [24, 1, shape.h, shape.w] || k.frame >= shape.video_frames())?;
         let [_, _, h, w] = off.latent.shape.dims4("a held frame").ok()?;
         Some(format!(
-            "the prompt's first or last frame was made for another video ({} x {}, frame {}) than the latent's ({} x {}, \
-             {} frames): wire the same latent into Encode video prompt and Sample",
+            "the conditioning holds frame {} of a video of {} x {}, and the latent is {} x {} with {} frames. Put a Frame \
+             guide between them, with this latent, to hold the frame at its size",
+            off.frame,
             w * 16,
             h * 16,
-            off.frame + 1,
             shape.w * 16,
             shape.h * 16,
             shape.video_frames()

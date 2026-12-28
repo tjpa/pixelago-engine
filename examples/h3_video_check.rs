@@ -92,8 +92,22 @@ fn main() {
             latent: up(&read(dir, &format!("key{i}")), &[24, 1, size(i).1 / 16, size(i).0 / 16]),
         })
         .collect();
+    // (and those a Frame guide holds, wherever they are)
+    let guides: Vec<usize> = (m.get("guide_frames").and_then(|s| s.as_array()).into_iter().flatten())
+        .map(|f| f.as_u64().unwrap() as usize)
+        .collect();
+    let mut guided: Vec<Held> = (guides.iter().enumerate())
+        .map(|(i, frame)| Held {
+            frame: *frame,
+            latent: up(
+                &read(dir, &format!("gkey{i}")),
+                &[24, 1, num("height") / 16, num("width") / 16],
+            ),
+        })
+        .collect();
     let mut text =
-        (referred || pictures > 0 || !clips.is_empty() || m.get("wav_rates").is_some()).then(|| read(dir, "cond"));
+        (referred || !guides.is_empty() || pictures > 0 || !clips.is_empty() || m.get("wav_rates").is_some())
+            .then(|| read(dir, "cond"));
     if a[5..].iter().any(|p| p == "frames") {
         let enc = FrameEncoder::load(&e, &a[3], false).unwrap();
         for (i, k) in held.iter_mut().enumerate() {
@@ -104,6 +118,17 @@ fn main() {
                 "frame {i}'s latent: {:.3e} in {:.2} s",
                 error(&own.to_f32().unwrap(), &read(dir, &format!("key{i}"))),
                 t.elapsed().as_secs_f64()
+            );
+            if a[5..].iter().any(|p| p == "own") {
+                k.latent = own;
+            }
+        }
+        for (i, k) in guided.iter_mut().enumerate() {
+            let own = (enc.encode(&e, &read(dir, &format!("gpic{i}")), num("width"), num("height"))).unwrap();
+            println!(
+                "the latent held at frame {}: {:.3e}",
+                k.frame,
+                error(&own.to_f32().unwrap(), &read(dir, &format!("gkey{i}")))
             );
             if a[5..].iter().any(|p| p == "own") {
                 k.latent = own;
@@ -370,6 +395,7 @@ fn main() {
         if std::env::var("H3_NO_SOUNDS").is_err() {
             refs.extend(sounds.into_iter().map(Ref::Sound));
         }
+        held.extend(guided);
         let cond = Cond {
             text: up(&text, &[text.len() / 5120, 5120]),
             pictures: spans,
