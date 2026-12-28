@@ -29,6 +29,8 @@ pub struct AudioTrack {
 
 /// The metadata key the workflow is under, as in a PNG's text.
 const KEY: &[u8] = b"pixelago";
+/// The key players look for a video's own picture under.
+const POSTER: &[u8] = b"com.apple.quicktime.artwork";
 
 /// The clock edit lists and the whole file's length are told in, in ticks a second.
 const MOVIE_CLOCK: u64 = 90_000;
@@ -290,8 +292,9 @@ fn avc_config(parameters: &[u8]) -> Result<Vec<u8>> {
     Ok(o.0)
 }
 
-/// Writes the file. `text`: the workflow, for its metadata.
-pub fn write(out: &mut impl Write, v: VideoTrack, a: Option<AudioTrack>, text: &str) -> Result<()> {
+/// Writes the file. For its metadata, each left out if empty: `text`, the workflow, and `poster`, a JPEG to show in the
+/// video's place.
+pub fn write(out: &mut impl Write, v: VideoTrack, a: Option<AudioTrack>, text: &str, poster: &[u8]) -> Result<()> {
     if v.frames.is_empty() {
         return Err(Error::Node("Save video: the video has no frames".into()));
     }
@@ -382,9 +385,7 @@ pub fn write(out: &mut impl Write, v: VideoTrack, a: Option<AudioTrack>, text: &
                     });
                 });
             }
-            if !text.is_empty() {
-                metadata(o, text);
-            }
+            metadata(o, text, poster);
         });
         o.0
     };
@@ -437,24 +438,35 @@ pub fn write(out: &mut impl Write, v: VideoTrack, a: Option<AudioTrack>, text: &
     Ok(())
 }
 
-/// The metadata box: `KEY`'s text.
-fn metadata(o: &mut Out, text: &str) {
+/// The metadata box: the workflow under `KEY`, and the picture shown in the video's place under `POSTER`.
+fn metadata(o: &mut Out, text: &str, poster: &[u8]) {
+    // (each value's kind: 1 is UTF-8 text, 13 a JPEG)
+    let all = [(KEY, 1, text.as_bytes()), (POSTER, 13, poster)];
+    let has: Vec<_> = all.into_iter().filter(|v| !v.2.is_empty()).collect();
+    if has.is_empty() {
+        return;
+    }
     o.full(b"meta", 0, |o| {
         o.full(b"hdlr", 0, |o| {
             o.u32(0).bytes(b"mdta").u32s(&[0; 3]).u8(0);
         });
         o.full(b"keys", 0, |o| {
-            o.u32(1).boxed(b"mdta", |o| {
-                o.bytes(KEY);
-            });
+            o.u32(has.len() as u32);
+            for (key, ..) in &has {
+                o.boxed(b"mdta", |o| {
+                    o.bytes(key);
+                });
+            }
         });
         o.boxed(b"ilst", |o| {
-            // (named by the key's number, from 1; its value: UTF-8 text, of no language)
-            o.boxed(&1u32.to_be_bytes(), |o| {
-                o.boxed(b"data", |o| {
-                    o.u32s(&[1, 0]).bytes(text.as_bytes());
+            // (each named by its key's number, from 1, and of no language)
+            for (k, (_, kind, value)) in (1u32..).zip(&has) {
+                o.boxed(&k.to_be_bytes(), |o| {
+                    o.boxed(b"data", |o| {
+                        o.u32s(&[*kind, 0]).bytes(value);
+                    });
                 });
-            });
+            }
         });
     });
 }
@@ -462,10 +474,10 @@ fn metadata(o: &mut Out, text: &str) {
 /// The most of a file's index this reads: hours of video come to a few megabytes.
 const INDEX_MOST: u64 = 256 << 20;
 
-/// The workflow a video Pixelago saved carries, if any.
-pub fn read_text(f: &mut (impl Read + Seek)) -> Option<String> {
+/// A file's index (its `moov` box).
+fn index(f: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
     let mut at = 0;
-    let moov = loop {
+    loop {
         f.seek(SeekFrom::Start(at)).ok()?;
         let mut h = [0u8; 16];
         f.read_exact(&mut h).ok()?;
@@ -474,18 +486,39 @@ pub fn read_text(f: &mut (impl Read + Seek)) -> Option<String> {
             n => n as u64,
         };
         if &h[4..8] == b"moov" {
-            let mut b = vec![0; size.checked_sub(8).filter(|n| *n <= INDEX_MOST)? as usize];
+            // (as much as the file has: a size it does not have takes no memory)
+            let n = size.checked_sub(8).filter(|n| *n <= INDEX_MOST)?;
+            let mut b = Vec::new();
             f.seek(SeekFrom::Start(at + 8)).ok()?;
-            f.read_exact(&mut b).ok()?;
-            break b;
+            f.take(n).read_to_end(&mut b).ok()?;
+            return (b.len() as u64 == n).then_some(b);
         }
         at = at.checked_add(size.max(8))?;
-    };
-    let ilst = child(child(&moov, b"meta")?.get(4..)?, b"ilst")?;
-    let keys = child(child(&moov, b"meta")?.get(4..)?, b"keys")?.get(8..)?;
-    let place = boxes(keys).position(|(_, k)| k == KEY)? as u32 + 1;
-    let data = child(child(ilst, &place.to_be_bytes())?, b"data")?;
-    String::from_utf8(data.get(8..)?.to_vec()).ok()
+    }
+}
+
+/// What an index's metadata has under `key`.
+fn value<'a>(moov: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let meta = child(moov, b"meta")?.get(4..)?;
+    let place = boxes(child(meta, b"keys")?.get(8..)?).position(|(_, k)| k == key)? as u32 + 1;
+    child(child(child(meta, b"ilst")?, &place.to_be_bytes())?, b"data")?.get(8..)
+}
+
+/// The workflow a video Pixelago saved carries, if any.
+pub fn read_text(f: &mut (impl Read + Seek)) -> Option<String> {
+    String::from_utf8(value(&index(f)?, KEY)?.to_vec()).ok()
+}
+
+/// The picture a video Pixelago saved carries to be shown in its place (a JPEG), if any, and the video's own size.
+pub fn read_poster(f: &mut (impl Read + Seek)) -> Option<(Vec<u8>, [u32; 2])> {
+    let moov = index(f)?;
+    let jpeg = value(&moov, POSTER)?.to_vec();
+    let stsd = [b"trak", b"mdia", b"minf", b"stbl", b"stsd"]
+        .iter()
+        .try_fold(&moov[..], |b, name| child(b, name))?;
+    let size = child(stsd.get(8..)?, b"avc1")?.get(24..28)?;
+    let side = |k: usize| u16::from_be_bytes([size[k], size[k + 1]]) as u32;
+    Some((jpeg, [side(0), side(2)]))
 }
 
 /// The boxes laid one after another in `b`: each one's name and contents.
@@ -504,8 +537,15 @@ fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A whole small file with `poster` inside.
+    pub fn file(poster: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write(&mut out, video(5), None, "", poster).unwrap();
+        out
+    }
 
     fn video(frames: usize) -> VideoTrack {
         let unit = |t: u8, n: usize| [vec![0, 0, 0, 1, t], vec![7; n]].concat();
@@ -576,7 +616,7 @@ mod tests {
             let (v, a) = (video(n), sound(packets.max(2)));
             let packets = a.coded.packets.clone();
             let mut file = Vec::new();
-            write(&mut file, video(n), Some(a), "{\"a\": 1}").unwrap();
+            write(&mut file, video(n), Some(a), "{\"a\": 1}", b"a jpeg").unwrap();
             let moov = child(&file, b"moov").unwrap();
             let traks: Vec<&[u8]> = boxes(moov).filter(|b| &b.0 == b"trak").map(|b| b.1).collect();
             assert_eq!(traks.len(), 2);
@@ -595,20 +635,32 @@ mod tests {
                 read_text(&mut std::io::Cursor::new(&file)).as_deref(),
                 Some("{\"a\": 1}")
             );
+            assert_eq!(
+                read_poster(&mut std::io::Cursor::new(&file)),
+                Some((b"a jpeg".to_vec(), [64, 32]))
+            );
         }
     }
 
     #[test]
     fn a_silent_video_and_one_with_no_workflow() {
         let mut file = Vec::new();
-        write(&mut file, video(5), None, "").unwrap();
+        write(&mut file, video(5), None, "", b"").unwrap();
         let moov = child(&file, b"moov").unwrap();
         assert_eq!(boxes(moov).filter(|b| &b.0 == b"trak").count(), 1);
         assert_eq!(read_text(&mut std::io::Cursor::new(&file)), None);
         for junk in [&b""[..], b"not a video at all", &file[..40], &[0; 64]] {
             assert_eq!(read_text(&mut std::io::Cursor::new(junk)), None);
+            assert_eq!(read_poster(&mut std::io::Cursor::new(junk)), None);
         }
-        assert!(write(&mut Vec::new(), video(0), None, "").is_err());
+        // (a picture and no workflow)
+        let mut file = Vec::new();
+        write(&mut file, video(5), None, "", b"a jpeg").unwrap();
+        assert_eq!(read_text(&mut std::io::Cursor::new(&file)), None);
+        assert!(read_poster(&mut std::io::Cursor::new(&file)).is_some());
+        // (cut short in its index)
+        assert_eq!(read_poster(&mut std::io::Cursor::new(&file[..200])), None);
+        assert!(write(&mut Vec::new(), video(0), None, "", b"").is_err());
     }
 
     #[test]

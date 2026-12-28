@@ -563,6 +563,7 @@ async fn protocol() {
             );
             assert_eq!((&v["fps"], &v["sound"]), (&json!(24.0), &json!(true)));
             assert!(v["path"].as_str().unwrap().ends_with("x.mp4"));
+            assert_eq!(v["name"], "x.mp4");
             assert!(matches!(a.next().await, Some(Ok(Message::Binary(b))) if b.len() == 3));
             break;
         }

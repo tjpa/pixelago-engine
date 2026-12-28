@@ -661,8 +661,8 @@ fn id_of(text: &str) -> Option<u64> {
 }
 
 /// One job's events as messages; an image is its JSON message and then the PNG as a binary frame, a video its message
-/// and then its first frame.
-fn send_event(to: &UnboundedSender<Message>, job: u64, e: Event) {
+/// and then its first frame. `output`: the folder saved files are named in.
+fn send_event(to: &UnboundedSender<Message>, job: u64, output: Option<&Path>, e: Event) {
     let m = match e {
         Event::Accepted { run, reused } => ServerMsg::Accepted { job, run, reused },
         Event::Rejected(problems) => {
@@ -707,6 +707,7 @@ fn send_event(to: &UnboundedSender<Message>, job: u64, e: Event) {
             let m = ServerMsg::Video {
                 job,
                 node,
+                name: output_name(output, &path),
                 path: path.display().to_string(),
                 bytes: poster.len() as u64,
                 size: about.size,
@@ -842,7 +843,7 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
                         Event::Video { path, .. } => videos.push(output_name(q.output.as_deref(), path)),
                         _ => {}
                     }
-                    send_event(&to, j.id, e)
+                    send_event(&to, j.id, q.output.as_deref(), e)
                 },
                 &q.stop,
             )
@@ -1653,26 +1654,41 @@ fn graph_name(name: &str) -> bool {
     crate::files::graph_path(name)
 }
 
+/// Why a request is refused: the error's code, if it has one, and its words.
+type Refusal = (Option<&'static str>, String);
+
 /// The answer to `get_image`: the message and the PNG.
-fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Result<(ServerMsg, Vec<u8>), String> {
+fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Result<(ServerMsg, Vec<u8>), Refusal> {
+    let plain = |message: String| (None, message);
     let dir = match folder {
         "input" => site.input.as_ref(),
         "output" => site.output.as_ref(),
         _ => {
-            return Err(format!(
+            return Err(plain(format!(
                 "no image folder {folder:?}: the image folders are input and output"
-            ));
+            )));
         }
     }
-    .ok_or_else(|| format!("this server has no {folder} folder"))?;
+    .ok_or_else(|| plain(format!("this server has no {folder} folder")))?;
     let path = dir
         .file(name)
-        .map_err(|_| format!("{name:?} is not a file name in a folder"))?;
-    let bytes = std::fs::read(path).map_err(|e| format!("{folder}/{name}: {e}"))?;
-    let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes).map_err(|e| format!("{folder}/{name}: {e}"))?;
+        .map_err(|_| plain(format!("{name:?} is not a file name in a folder")))?;
+    let cannot = |e: &dyn std::fmt::Display| plain(format!("{folder}/{name}: {e}"));
+    // (a video: the picture it carries to be shown in its place, never the whole file read)
+    let (bytes, own) = if pixelago_protocol::file_kind(name) == Some("video") {
+        let mut f = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| cannot(&e))?);
+        let (jpeg, size) = crate::video::read_poster(&mut f).ok_or_else(|| {
+            let code = pixelago_protocol::code::NO_PICTURE;
+            (Some(code), format!("{folder}/{name} has no picture of itself inside"))
+        })?;
+        (jpeg, Some(size))
+    } else {
+        (std::fs::read(path).map_err(|e| cannot(&e))?, None)
+    };
+    let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes).map_err(|e| cannot(&e))?;
     // (any other kind is sent as a PNG, upright: the frontend shows what Load image reads)
     let not_png = crate::picture::Kind::of(&bytes) != Some(crate::picture::Kind::Png);
-    let full = Some([w, h]);
+    let full = own.or(Some([w, h]));
     let (png, w, h) = if max > 0 && (w > max || h > max) {
         // (a picture with an alpha keeps it, small)
         let (px, ch) = match alpha {
@@ -1687,7 +1703,7 @@ fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Re
         };
         let (small, sw, sh) = crate::png::shrink(&px, ch, w, h, max);
         (
-            crate::png::encode_text(&small, ch, sw, sh, &[]).map_err(|e| e.to_string())?,
+            crate::png::encode_text(&small, ch, sw, sh, &[]).map_err(|e| plain(e.to_string()))?,
             sw,
             sh,
         )
@@ -1703,7 +1719,7 @@ fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Re
             }
             None => crate::png::encode_rgb(&rgb, w, h),
         };
-        (png.map_err(|e| e.to_string())?, w, h)
+        (png.map_err(|e| plain(e.to_string()))?, w, h)
     } else {
         (bytes, w, h)
     };
@@ -2380,14 +2396,17 @@ where
                         let site = s.site.clone();
                         let r = tokio::task::spawn_blocking(move || get_image(&site, &folder, &name, max))
                             .await
-                            .unwrap_or_else(|e| Err(e.to_string()));
+                            .unwrap_or_else(|e| Err((None, e.to_string())));
                         match r {
                             Ok((m, png)) => {
                                 let _ = to.send(answer(re, m));
                                 let _ = to.send(Message::binary(png));
                                 continue;
                             }
-                            Err(message) => ServerMsg::Error { code: None, message },
+                            Err((code, message)) => ServerMsg::Error {
+                                code: code.map(Into::into),
+                                message,
+                            },
                         }
                     }
                     Ok(ClientMsg::SaveGraph { name, graph }) => {
@@ -2808,6 +2827,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A video in the output folder is shown by the picture inside it, with the video's own size; one without is
+    /// refused by a code of its own.
+    #[test]
+    fn a_videos_picture_is_got_as_an_image() {
+        let dir = std::env::temp_dir().join(format!("pixelago-poster-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[90; 40 * 20 * 3], 40, 20, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        for (name, poster) in [("a.mp4", &jpeg[..]), ("bare.mp4", b"")] {
+            std::fs::write(dir.join(name), crate::video::test_file(poster)).unwrap();
+        }
+        std::fs::write(dir.join("junk.webm"), b"not a video").unwrap();
+        let site = Site {
+            output: Some(crate::folder::Folder::new(&dir)),
+            ..Default::default()
+        };
+        let (m, png) = get_image(&site, "output", "a.mp4", 10).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(
+            matches!(
+                m,
+                ServerMsg::ImageData {
+                    w: 10,
+                    h: 5,
+                    full: Some([64, 32]),
+                    ..
+                }
+            ),
+            "{m:?}"
+        );
+        for name in ["bare.mp4", "junk.webm"] {
+            let (code, _) = get_image(&site, "output", name, 10).unwrap_err();
+            assert_eq!(code, Some(pixelago_protocol::code::NO_PICTURE), "{name}");
+        }
+        assert_eq!(get_image(&site, "output", "gone.mp4", 10).unwrap_err().0, None);
+        for name in ["a.mp4", "bare.mp4", "junk.webm"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     fn run(job: u64) -> RunSummary {
         RunSummary {

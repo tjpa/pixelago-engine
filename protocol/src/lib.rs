@@ -432,6 +432,8 @@ pub mod code {
     pub const TOO_BIG: &str = "too_big";
     /// A file is not one the engine can read as what it was sent as (an upload that is no picture).
     pub const UNREADABLE_FILE: &str = "unreadable_file";
+    /// (protocol 25) A video has no picture inside to show in its place (`GetImage`).
+    pub const NO_PICTURE: &str = "no_picture";
 
     // ---- a run that failed (`Failed`) ----
     /// The GPU's memory ran out, even after the engine made room.
@@ -1001,6 +1003,9 @@ pub enum ServerMsg {
         job: u64,
         node: u32,
         path: String,
+        /// its name in the output folder, for `GetFile`
+        #[serde(default)]
+        name: String,
         bytes: u64,
         size: u64,
         w: u32,

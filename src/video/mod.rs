@@ -14,7 +14,9 @@ mod aac;
 mod mp4;
 mod nvenc;
 
-pub use mp4::read_text;
+#[cfg(test)]
+pub(crate) use mp4::tests::file as test_file;
+pub use mp4::{read_poster, read_text};
 
 /// A decoded video: its frames, how fast they are shown, and its sound.
 #[derive(Clone)]
@@ -189,6 +191,7 @@ pub fn save(
         },
     )?;
     let parameters = enc.parameters()?;
+    let poster = small_poster(&v.frames)?;
     let mut frames = Vec::with_capacity(v.frames.len());
     // the sound beside the pictures: neither waits for the other
     let sound = std::thread::scope(|s| -> Result<Option<aac::Coded>> {
@@ -235,7 +238,7 @@ pub fn save(
     let part = std::path::PathBuf::from(part);
     let written = (|| -> Result<u64> {
         let mut f = BufWriter::new(File::create(&part)?);
-        mp4::write(&mut f, video, audio, text)?;
+        mp4::write(&mut f, video, audio, text, &poster)?;
         let f = f.into_inner().map_err(|e| Error::Io(e.into_error()))?;
         let n = f.metadata()?.len();
         drop(f);
@@ -250,9 +253,26 @@ pub fn save(
 
 /// Frame `k` of a video as a JPEG, to show in its place.
 pub fn poster(frames: &Frames, k: usize) -> Result<Vec<u8>> {
+    jpeg(&frames.get(k)?, frames.w, frames.h)
+}
+
+/// The longest side of the picture inside a saved video.
+const POSTER_SIDE: u32 = 640;
+
+/// A video's first frame, small: kept inside the file, so a list of files shows it without a video decoder.
+fn small_poster(frames: &Frames) -> Result<Vec<u8>> {
+    let rgb = frames.get(0)?;
+    if frames.w.max(frames.h) <= POSTER_SIDE {
+        return jpeg(&rgb, frames.w, frames.h);
+    }
+    let (small, w, h) = crate::png::shrink(&rgb, 3, frames.w, frames.h, POSTER_SIDE);
+    jpeg(&small, w, h)
+}
+
+fn jpeg(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
-        .encode(&frames.get(k)?, frames.w, frames.h, image::ExtendedColorType::Rgb8)
+        .encode(rgb, w, h, image::ExtendedColorType::Rgb8)
         .map_err(|e| Error::Internal(format!("JPEG: {e}")))?;
     Ok(out)
 }
@@ -322,6 +342,8 @@ mod tests {
             read_text(&mut File::open(&path).unwrap()).as_deref(),
             Some("{\"nodes\": []}")
         );
+        let (jpeg, size) = read_poster(&mut File::open(&path).unwrap()).unwrap();
+        assert_eq!((&jpeg[..2], size), (&[0xff, 0xd8][..], [256, 192]));
         // stopped part way: no file, whole or not
         let stopped = dir.join("b.mp4");
         let r = save(&e, &v, 19, "", &stopped, &mut |k| {

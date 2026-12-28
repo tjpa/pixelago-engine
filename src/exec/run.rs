@@ -2765,7 +2765,7 @@ impl Node<'_> {
 
     /// The next numbered file of `prefix` in the output folder that is not there yet (the count starts again when the
     /// engine does: nothing is overwritten). The prefix comes from the graph: it may name a folder inside the output
-    /// folder, and nothing outside it.
+    /// folder, which is made if it is not there, and nothing outside it.
     fn next_file(&self, node: &str, prefix: &str, ext: &str, saved: &mut u32) -> Result<std::path::PathBuf> {
         loop {
             *saved += 1;
@@ -2775,6 +2775,10 @@ impl Node<'_> {
                 ))
             })?;
             if !p.exists() {
+                if let Some(dir) = p.parent() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| bad(format!("{node}: cannot make the folder of {prefix:?}: {e}")))?;
+                }
                 return Ok(p);
             }
         }
@@ -2900,7 +2904,6 @@ mod video_tests {
             inputs: [("filename_prefix".to_string(), Input::Text("clips/a".into()))].into(),
         }]);
         g.extra.insert("layout".into(), serde_json::json!({"5": [1, 2]}));
-        std::fs::create_dir_all(dir.join("clips")).unwrap();
         let run = |name: &str, op: Op, args: &[Arg]| {
             let mut events = Vec::new();
             let wired: Vec<Option<Value>> = std::iter::once(Some(video.clone()))
@@ -2975,6 +2978,7 @@ mod video_tests {
         }
         let (r, _) = run("SaveVideo", Op::SaveVideo, &save(1));
         assert!(r.is_err_and(|e| e.to_string().contains("must stay inside")));
+        // (the folder the prefix names was made by the first)
         for f in ["clips/a_00001.mp4", "clips/a_00002.mp4"] {
             std::fs::remove_file(dir.join(f)).unwrap();
         }

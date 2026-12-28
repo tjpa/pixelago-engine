@@ -298,7 +298,9 @@ large a file is beside its thumbnail.
 
 `video` tells of a video a node saved: its path, size on disk, sides, frames, frame rate and whether it has sound. What
 follows it is a JPEG of the first frame, not the file, which can be hundreds of megabytes and is wanted only when
-someone plays or keeps it: `get_file` gets it in pieces. A run's summary lists its `videos` beside its `images`.
+someone plays or keeps it: `get_file` gets it in pieces, by the `name` it has in the output folder. The file carries a
+small JPEG of that frame too, which `get_image` answers with, so a folder of videos is shown without a video decoder
+on either side; a video that has none is the error `no_picture`. A run's summary lists its `videos` beside its `images`.
 
 An input may carry `needed_with`, the names of other inputs: an optional wire that has to be connected once one of them
 is (Encode video prompt's latent and VAE, with a first or last frame wired).

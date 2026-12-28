@@ -1,10 +1,10 @@
-# Video (design, 2026-12-27; stages 1 to 3 built)
+# Video (design, 2026-12-27; stages 1 to 4 built)
 
 Built so far: the video wire, Get video frame, Save video and protocol 25 (`src/video/`), and MiniMax-H3's video model
 from a prompt (`src/models/minimax/video.rs`, `video_vae.rs`, `audio_vae.rs`): Empty video latent, Encode video prompt,
 Decode video, and types of the loaders, Attention, LoRA and Sample; then the first and last frame
-(`frame_encoder.rs`) and the turbo LoRAs. [Stage 2](#stage-2-as-built) and [stage 3](#stage-3-as-built) have the
-measurements.
+(`frame_encoder.rs`) and the turbo LoRAs; then playing in the frontend. [Stage 2](#stage-2-as-built),
+[stage 3](#stage-3-as-built) and [stage 4](#stage-4-as-built) have the measurements and what was learnt.
 
 Two video models with sound, MiniMax-H3 (video) and LTX-2.5, on one set of nodes. H3 comes first. The nodes are designed
 against both, so that adding LTX-2.5 adds a family and no node a workflow has to be rebuilt around.
@@ -175,7 +175,7 @@ H.264 video and AAC sound in an MP4 play everywhere, which is what a saved video
 
 ## Protocol 25 and the frontend
 
-- A new message, `video`: `node`, `path`, `size`, `w`, `h`, `frames`, `fps`, `sound`, and a JPEG of the first frame as
+- A new message, `video`: `node`, `path`, `name`, `size`, `w`, `h`, `frames`, `fps`, `sound`, and a JPEG of the first frame as
   its binary frame (`bytes` long). The video itself is fetched with `get_file`, in pieces, only when it is played or
   downloaded.
 - `list_files` takes `latent_upscale_models` (with the loader that needs it).
@@ -292,6 +292,22 @@ On the machine with an RTX 4070 (12 GB) and 16 GB of memory the same template ta
 LoRA 12 s, sampling 394 s, decoding with sound 30 s. The GPU held at most 11.9 GB, and at least 1.7 GB of memory stayed
 free. A step takes 66 s, against 49 s from a prompt alone without a LoRA; what each of the two adds was not measured
 there.
+
+## Stage 4, as built
+
+- **Posters.** Save video puts its first frame inside the file as well, a JPEG of at most 640 a side, under the key
+  players look for a video's picture (`com.apple.quicktime.artwork`). `get_image` answers with it, so Outputs and
+  Queue show videos as they show images, and neither side needs a video decoder for that. A video saved before this, or
+  made elsewhere, has none and is shown as an icon.
+- **In the browser** a video plays in the image viewer, by a `<video>` element laid over the canvas, looping, with the
+  browser's controls and its sound. It opens from the node, Outputs, Inputs and Queue, and the arrow keys go between
+  recent videos and images. Space stops and starts it; Esc closes it, whichever of the two has the keys. The file is
+  got whole first (`get_file`): 7 MB for 5 s at 1344 x 768. What a browser cannot play is said, with Download beside.
+- **The native app** gets the file into its cache folder and opens it in the desktop's video player. The copies are
+  deleted a day later, when the next video is played.
+- **A video dropped on the window** opens the workflow that made it, as an image does.
+- A filename prefix may name a folder that is not there yet: it is made. Before, the run failed at its last node, for
+  images too.
 
 ## Not settled
 

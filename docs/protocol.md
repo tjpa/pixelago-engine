@@ -118,6 +118,7 @@ A request the engine cannot act on is answered with an `error`: its `message`, a
 | `bad_name` | a name or path the engine does not take |
 | `too_big` | more bytes than one message may carry |
 | `unreadable_file` | the file is not what it was sent as |
+| `no_picture` | (protocol 25) a video has no picture inside to show in its place (`get_image`) |
 
 ### Versions
 
@@ -190,7 +191,7 @@ Each carries `job`. A job ends with exactly one of the last four.
 | `notice` | `node`, `text` | something the person should know while it runs |
 | `text` | `node`, `text` | a text the node shows |
 | `image` | `node`, `path`, `bytes`, `input`? | an image was saved; its file follows as a frame. With `input` (protocol 23) it is only shown, not saved: Compare images' two, as PNG, by the input each came in by (`image_a`, `image_b`), and `path` is empty |
-| `video` | `node`, `path`, `bytes`, `size`, `w`, `h`, `frames`, `fps`, `sound`? | a video was saved (protocol 25); its first frame, a JPEG of `bytes`, follows as a frame. The file is an MP4 of `size` bytes: get it with `get_file` when it is wanted |
+| `video` | `node`, `path`, `name`, `bytes`, `size`, `w`, `h`, `frames`, `fps`, `sound`? | a video was saved (protocol 25); its first frame, a JPEG of `bytes`, follows as a frame. The file is an MP4 of `size` bytes, `name` in the output folder: get it with `get_file` when it is wanted |
 | `node_done` | `node`, `ms` | |
 | `stopping` | | it will stop before its next node or sampler step |
 | `rejected` | `errors`, `problems`? | the graph has problems and nothing runs; `done` follows |
@@ -251,7 +252,9 @@ use it to mark the nodes a run would not have to repeat. Matching a graph agains
   not run}` or null.
 - **`upload`** without `to` keeps an image under a name made from its content. With `to`, a folder in the input folder
   ("" is the top), the file keeps its own name.
-- **`get_image`** shrinks the image so that neither side exceeds `max`; 0 sends it as it is.
+- **`get_image`** shrinks the image so that neither side exceeds `max`; 0 sends it as it is. For a video it sends the
+  picture Save video puts inside the file (its first frame, at most 640 a side), with `full` the video's own size; a
+  video without one is answered with the error `no_picture`.
 - **`save_graph`** replaces a graph of the same name. A graph's name is its path in the graphs folder without `.json`,
   such as `animals/fox`.
 
