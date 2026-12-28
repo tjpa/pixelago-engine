@@ -1,5 +1,5 @@
-// MiniMax-H3's video model: its latents to rows and back, its video VAE's tokens and frames, and its audio VAE's
-// convolutions and activations. One thread an item; arrays are F32.
+// MiniMax-H3's video model: its latents to rows and back, and its video VAE's
+// tokens and frames. One thread an item; arrays are F32.
 
 #include "half.h"
 
@@ -87,57 +87,6 @@ extern "C" __global__ void v_frame(const float* a, const float* b, const float* 
   float v = b ? b[at] * (1.0f - wa) + a[at] * wa : a[at];
   v = fminf(fmaxf(v * st[3 + c] + st[c], 0.0f), 1.0f);
   o[i] = (unsigned char)(v * 255.0f + 0.5f);
-}
-
-// ---- the audio VAE: signals are rows of channels, [time, channels] ----
-
-// the inputs of a 1D convolution as rows of a product: o[t][c][k] = x[t + (k - pad) dil][c], 0 past the ends. With
-// stride > 1, a transposed convolution's: tap k of output t reads input (t + pad - k) / stride where that is whole.
-// item = value
-extern "C" __global__ void a_unfold(const float* x, float* o, u32 len, u32 ch, u32 taps, int pad, int dil, int stride,
-                                    u64 n) {
-  ITEM(i, n);
-  int k = i % taps;
-  u32 c = i / taps % ch;
-  long long t = i / taps / ch, s;
-  if (stride > 1) {
-    long long u = t + pad - k;
-    s = u >= 0 && u % stride == 0 ? u / stride : -1;
-  } else {
-    s = t + (long long)(k - pad) * dil;
-  }
-  o[i] = s >= 0 && s < (long long)len ? x[s * ch + c] : 0.0f;
-}
-
-// the anti-aliased periodic activation: the signal at twice the rate (12-tap filter fu, edges held), y + sin^2(a y) / b
-// with a channel's a = e^alpha, b = e^beta, back to the rate (12-tap filter fd, edges held). item = value
-extern "C" __global__ void a_snake(const float* x, const float* alpha, const float* beta, const float* fu, const float* fd,
-                                   float* o, u32 len, u32 ch, u64 n) {
-  ITEM(i, n);
-  u32 c = i % ch;
-  long long t = i / ch, last = (long long)len - 1;
-  float al = expf(alpha[c]), rb = 1.0f / (expf(beta[c]) + 1e-9f), acc = 0.0f;
-  for (int j = 0; j < 12; j++) {
-    long long u = 2 * t + j - 5;
-    u = u < 0 ? 0 : u > 2 * last + 1 ? 2 * last + 1 : u;
-    // a sample at the double rate: the taps of its parity over six inputs
-    float y = 0.0f;
-    for (int k = (int)(u & 1) ^ 1; k < 12; k += 2) {
-      long long s = (u + 5 - k) / 2;
-      s = s < 0 ? 0 : s > last ? last : s;
-      y += fu[k] * x[s * ch + c];
-    }
-    y *= 2.0f;
-    float sn = sinf(al * y);
-    acc += fd[j] * (y + rb * (sn * sn));
-  }
-  o[i] = acc;
-}
-
-// o = (o or 0) + x * f. item = value
-extern "C" __global__ void a_add(float* o, const float* x, float f, u32 fresh, u64 n) {
-  ITEM(i, n);
-  o[i] = (fresh ? 0.0f : o[i]) + x[i] * f;
 }
 
 // ---- the video VAE's encoder, on one frame ----

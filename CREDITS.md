@@ -128,6 +128,8 @@ it matches the model's weights.
   its video VAE (`kernels/ltx_vae.cu`) compute follows the authors' code. The VAE's window attention is neighborhood
   attention: Ali Hassani, Steven Walton, Jiachen Li, Shen Li, Humphrey Shi, "Neighborhood Attention Transformer", 2023
   (github.com/SHI-Labs/NATTEN), whose rule for windows at the edges it keeps.
+  Its sound VAE's two vocoders are of BigVGAN's design (above); both models run it from `src/models/sound.rs` and
+  `kernels/sound.cu`.
 
 ## The language models
 

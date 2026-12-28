@@ -345,6 +345,12 @@ there.
 
   - The encoder (`src/models/ltx/frame_encoder.rs`) takes one picture, which is all the published workflows encode. Its
     3D convolutions then come to 2D ones. The latent is 8e-4 off the f32 run, and 512×320 takes 10 ms.
+- **The sound VAE** is built, not yet on a node (`src/models/ltx/sound_vae.rs`, `examples/ltx_sound_check.rs`).
+  - A decoder makes a spectrogram, one vocoder sound at 16 kHz, and a second what 48 kHz holds above it. The vocoders are
+    of H3's design, so both models use `src/models/sound.rs`.
+  - It must run in full f32. Its sound is 3e-6 off a run in f64; a run with tensor-core f32 convolutions is 4e-3 off.
+  - 5 s of sound takes 0.13 s and 0.4 GB, 20 s takes 0.4 s and 1.4 GB, the weights' upload included.
+  - Only the decoder is built. Encoding a sound waits for Load audio (stage 6).
 
 ## Not settled
 

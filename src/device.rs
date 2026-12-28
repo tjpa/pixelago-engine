@@ -576,6 +576,7 @@ mod tests {
             &wan::vae::WAN,
             &seedvr2::dit::SEEDVR2,
             &tiles::TILES,
+            &crate::models::sound::SOUND,
             &minimax::H3V,
             &ltx::te::GEMMA4,
             &ltx::dit::LTX,

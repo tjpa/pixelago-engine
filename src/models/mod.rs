@@ -12,6 +12,7 @@ pub mod qi21;
 pub mod qwen3;
 pub mod qwen35;
 pub mod seedvr2;
+pub mod sound;
 pub mod tiles;
 pub(crate) mod vae_tiles;
 pub use vae_tiles::Tiling;
@@ -54,6 +55,8 @@ models!(
     minimax::audio_vae::AudioVae,
     ltx::te::TextEncoder,
     ltx::dit::Dit,
+    ltx::video_decoder::VideoDecoder,
+    ltx::sound_vae::SoundVae,
     moss::te::TextEncoder,
     moss::dit::Dit,
     flux2::dit::Dit,
