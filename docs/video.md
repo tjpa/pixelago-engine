@@ -323,8 +323,7 @@ there.
   - Its two streams attend to each other from a snapshot taken before either is written, as the authors' code does.
     Writing the video first moves the sound by about 5 %.
   - The int8 file's velocity is 2.5e-2 to 3.4e-2 off the same file's run in f32 for the video, and 5e-3 to 8e-3 for the
-    sound, at three noise levels (`examples/ltx_dit_check.rs`). The bar against the authors' bf16 model is not measured:
-    it needs their 42 GB file.
+    sound, at three noise levels (`examples/ltx_dit_check.rs`). It meets the √2 bar (see "Stage 6, as built").
   - A call takes 0.32 s for 121 frames at 640×352 and 1.46 s at 1280×704, on 24 GB. With its weights streamed from host
     memory, 1280×704 takes 1.51 s a call in 6.3 GiB. It has not been run on a smaller card.
   - A frame held at strength s has a noise level of its own, 1 - s of the video's, and is sampled from there: at 1 it is
@@ -562,6 +561,20 @@ read fp16 and sum in f32.
 Tried over two passes at 1280 × 704 and 121 frames. A clip's last second at frame 0 comes out at 31.6 dB and carries on:
 the picture changes no more at the seam than between other frames. A clip held from frame 49 comes out at 30.9 dB. The
 picture before it can be almost still, whichever way it is held.
+
+**The √2 bar for LTX.** The int8 file meets it. The error a call against the authors' bf16 file run in f32, over 56 calls:
+all 8 steps of five clips at 640 × 352 (one upright, one of 97 frames), one with its first frame held, and one at
+1280 × 704 with 121 frames. Every run gets the same inputs, and readies the prompt with its own connectors.
+
+| | Picture | Sound |
+| --- | --- | --- |
+| The authors' bf16 | 5.30 % | 2.18 % |
+| The bar, × √2 | 7.49 % | 3.08 % |
+| The int8 file here | 5.58 % (1.05 ×) | 1.57 % (0.72 ×) |
+| Its weights alone, the rest in f32 | 2.71 % | 0.86 % |
+
+No case is past 1.16 × the bf16 model's own error for the picture. `examples/ltx_bar_check.rs` measures it. It covers the
+diffusion model only: every run has the same text features, from the int8 text encoder.
 
 **LTX's duration model** (`src/models/ltx/duration.rs`, `examples/ltx_duration_check.rs`). It reads the prompt as the
 diffusion model's blocks see it, after the connectors, and gives seconds. With its one learnt query a head's score of a
