@@ -66,7 +66,7 @@ Inputs marked ? are optional.
 | `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
 | `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`?, `strength` (LTX only) | `conditioning` |
 | `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only so far) | `conditioning` |
-| `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (LTX only) | `latent` |
+| `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (H3 does not need it), `width`, `height` (H3 only) | `latent` |
 | `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
 | `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
 | `GetVideoFrame` | `video`, `frame` (negative: from the end) | `image` |
@@ -198,7 +198,7 @@ Each stage ends in something that runs.
    today; the vision tower's code exists for the other Qwen3-VL sizes). Then the turbo LoRAs.
 4. **The frontend:** the `video` message, posters, playing in the browser, templates.
 5. **LTX-2.5:** Gemma 4 12B, the diffusion model, both VAEs, the latent upscaler, the second pass.
-6. **Later:** H3's references with Load audio and Load video (built), H3's latent upscaler, the duration model, playing
+6. **Later:** H3's references with Load audio and Load video, and its latent upscaler (built); the duration model, playing
    inside the native app.
 
 ### Checks
@@ -471,6 +471,21 @@ On a small video (512 × 320, 39 frames) with a picture and two clips with sound
 A clip shorter than the video may be played again at its start before the scene the prompt asks for; the recording does
 the same with the same prompt and seed. A clip of 5.2 s at 1344 × 768 makes 81,577 rows a call for a video of that size and
 length, and ran with 7 GB of the GPU free.
+
+**H3's latent upscaler** (`src/models/minimax/latent_upscaler.rs`, `examples/h3_upscale_check.rs`). Load latent upscaler
+and Upscale video latent take it as they take LTX's, but it goes to any width and height, so the node has both. Twelve
+residual blocks at the latent's size, a bilinear resize of each frame, twelve more at the new one; the sound goes through
+unchanged. On a video of 1344 × 768 and 124 frames, against recordings:
+
+| | 1920 × 1088 | 2560 × 1440 |
+| --- | --- | --- |
+| Off a run in f32 | 0.007 % | 0.007 % |
+| The recording in fp16, off the engine's | 0.11 % | 0.13 % |
+| Time | 1.4 s (the recording: 1.0 s) | 2.1 s (1.5 s) |
+| Memory | 2.4 GB | 4.2 GB (4.3 GB) |
+
+An upscaled video is soft as it is. A second pass of Sample on it, 4 steps at denoise 0.2, adds detail (tried once, from
+832 × 480 to 1664 × 960).
 
 ## Not settled
 

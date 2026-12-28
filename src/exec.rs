@@ -89,6 +89,7 @@ pub enum Value {
     /// MiniMax-H3's video VAE, and its sound's
     VideoVae(Arc<VideoVae>),
     AudioVae(Arc<AudioVae>),
+    H3LatentUpscaler(Arc<crate::models::minimax::latent_upscaler::LatentUpscaler>),
     LtxTextEncoder(Arc<ltx::te::TextEncoder>),
     LtxDiffusion(Arc<ltx::dit::Dit>),
     /// LTX-2.5's prompt and the frames it holds
@@ -154,6 +155,7 @@ impl Value {
             Value::LanguageModel(m) => &m.lm,
             Value::VideoVae(m) => m.as_ref(),
             Value::AudioVae(m) => m.as_ref(),
+            Value::H3LatentUpscaler(m) => m.as_ref(),
             Value::LtxTextEncoder(m) => m.as_ref(),
             Value::LtxDiffusion(m) => m.as_ref(),
             Value::LtxVideoVae(m) => m.as_ref(),
@@ -618,12 +620,14 @@ enum Op {
     LoadVAELtx,
     LoadVAELtxAudio,
     LoadLatentUpscalerLtx,
+    LoadLatentUpscalerMinimax,
     LoraLtx,
     EmptyVideoLatentLtx,
     EncodeVideoLtx,
     FrameGuideLtx,
     SampleLtx,
     UpscaleVideoLatentLtx,
+    UpscaleVideoLatentMinimax,
     DecodeVideoLtx,
 }
 
@@ -764,12 +768,14 @@ const OPS: &[(&str, Op)] = &[
     ("LoadVAE·LTX-2.5", Op::LoadVAELtx),
     ("LoadVAE·LTX-2.5 Audio", Op::LoadVAELtxAudio),
     ("LoadLatentUpscaler·LTX-2.5", Op::LoadLatentUpscalerLtx),
+    ("LoadLatentUpscaler·MiniMax-H3 Video", Op::LoadLatentUpscalerMinimax),
     ("Lora·LTX-2.5", Op::LoraLtx),
     ("EmptyVideoLatent·LTX-2.5", Op::EmptyVideoLatentLtx),
     ("EncodeVideo·LTX-2.5", Op::EncodeVideoLtx),
     ("FrameGuide·LTX-2.5", Op::FrameGuideLtx),
     ("Sample·LTX-2.5", Op::SampleLtx),
     ("UpscaleVideoLatent·LTX-2.5", Op::UpscaleVideoLatentLtx),
+    ("UpscaleVideoLatent·MiniMax-H3 Video", Op::UpscaleVideoLatentMinimax),
     ("DecodeVideo·LTX-2.5", Op::DecodeVideoLtx),
 ];
 

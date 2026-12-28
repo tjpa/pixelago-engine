@@ -11,6 +11,7 @@ pub mod audio_encoder;
 pub mod audio_vae;
 mod bk;
 pub mod frame_encoder;
+pub mod latent_upscaler;
 pub mod sampler;
 pub mod te;
 pub mod vae;

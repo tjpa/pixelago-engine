@@ -121,6 +121,8 @@ it matches the model's weights.
   al., "High-Fidelity Audio Compression with Improved RVQGAN", 2023 (github.com/descriptinc/descript-audio-codec, MIT).
   How the sound is carried on the video's noise schedule, so that one sampler takes
   both, and how the first and last frames are fitted to the video and held in it, were learnt from ComfyUI (GPL-3.0).
+- MiniMax-H3's latent upscaler (`src/models/minimax/latent_upscaler.rs`): LBH-123-AI
+  (huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler, Apache-2.0).
 - The Wan 2.1 VAE (`src/models/wan/`, Krea 2's latents and, in its RGBA form at /16, Qwen-Image 2.1's): Team Wan,
   Alibaba, "Wan: Open and Advanced Large-Scale Video Generative Models", 2025 (github.com/Wan-Video/Wan2.1,
   Apache-2.0).

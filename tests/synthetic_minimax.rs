@@ -12,6 +12,7 @@ mod common;
 use common::*;
 
 use pixelago_engine::formats::{MINIMAX, MINIMAX_AUDIO, MINIMAX_VIDEO, Part, recognise};
+use pixelago_engine::models::minimax::latent_upscaler::LatentUpscaler;
 use pixelago_engine::models::minimax::video::{self, VideoShape};
 use pixelago_engine::models::minimax::video_vae::VideoVae;
 use pixelago_engine::models::minimax::{
@@ -1088,6 +1089,91 @@ const FRAME: &[f64] = &[
     0.18848194181919098,
     -0.15536752343177795,
     0.4469139873981476,
+];
+
+/// The latent upscaler to a size that is no multiple of the first: pinned, the same streamed, and following the scale.
+#[test]
+fn latent_upscaler_pinned_and_streamed_alike() {
+    let Some(e) = engine() else { return };
+    let path = temp("h3-latent-upscaler");
+    let mut g = Gen::new(61);
+    let ch = 64;
+    let conv = |g: &mut Gen, n: &str, o: usize, i: usize| {
+        g.bf16(
+            &format!("{n}.weight"),
+            &[o, i, 3, 3, 3],
+            0.7 / ((i * 27) as f32).sqrt(),
+            0.0,
+        );
+        g.bf16(&format!("{n}.bias"), &[o], 0.05, 0.0);
+    };
+    let vec = |g: &mut Gen, n: &str, mean: f32| {
+        g.bf16(&format!("{n}.weight"), &[ch], 0.1, mean);
+        g.bf16(&format!("{n}.bias"), &[ch], 0.05, 0.0);
+    };
+    let linear = |g: &mut Gen, n: &str, o: usize, i: usize| {
+        g.bf16(&format!("{n}.weight"), &[o, i], 1.0 / (i as f32).sqrt(), 0.0);
+        g.bf16(&format!("{n}.bias"), &[o], 0.05, 0.0);
+    };
+    conv(&mut g, "conv_in", ch, 24);
+    linear(&mut g, "embed.0", 64, 1);
+    linear(&mut g, "embed.2", 64, 64);
+    for root in ["in_blocks", "out_blocks"] {
+        // (a block, a convolution over time, a block)
+        for b in [0, 2] {
+            let p = format!("{root}.{b}");
+            vec(&mut g, &format!("{p}.in_layers.0"), 1.0);
+            conv(&mut g, &format!("{p}.in_layers.2"), ch, ch);
+            linear(&mut g, &format!("{p}.emb_layers.1"), 2 * ch, 64);
+            vec(&mut g, &format!("{p}.out_norm"), 1.0);
+            conv(&mut g, &format!("{p}.out_layers.2"), ch, ch);
+        }
+        let p = format!("{root}.1");
+        vec(&mut g, &format!("{p}.norm"), 1.0);
+        g.bf16(&format!("{p}.dwconv.weight"), &[ch, 1, 5, 1, 1], 0.4, 0.0);
+        g.bf16(&format!("{p}.dwconv.bias"), &[ch], 0.05, 0.0);
+        g.bf16(
+            &format!("{p}.pwconv.weight"),
+            &[ch, ch, 1, 1, 1],
+            1.0 / (ch as f32).sqrt(),
+            0.0,
+        );
+        g.bf16(&format!("{p}.pwconv.bias"), &[ch], 0.05, 0.0);
+    }
+    vec(&mut g, "norm_out", 1.0);
+    conv(&mut g, "conv_out", 24, ch);
+    write_st(&path, &g.t);
+    let ck = Checkpoint::open(&path).unwrap();
+    let x = Tensor::from_f32(&e.dev, [24, 7, 10, 16], &Rng::new(67).vec_f32(24 * 7 * 10 * 16)).unwrap();
+    let up = |m: &LatentUpscaler, to| m.upscale(&e, &x, to, &mut |_, _| Ok(())).unwrap();
+    let m = LatentUpscaler::load(&e, &ck, Residency::Park).unwrap();
+    let streamed = up(&m, [18, 28]);
+    assert_eq!(streamed.shape.0, [24, 7, 18, 28]);
+    let streamed = streamed.to_f32().unwrap();
+    pin("an upscaled latent", &streamed, UPSCALED, 2e-3);
+    m.make_resident(&e).unwrap();
+    assert!(
+        bits(&up(&m, [18, 28]).to_f32().unwrap()) == bits(&streamed),
+        "resident, the latent differs"
+    );
+    m.evict(&e).unwrap();
+    assert_eq!(up(&m, [6, 8]).shape.0, [24, 7, 6, 8]);
+    let _ = std::fs::remove_file(&path);
+}
+
+const UPSCALED: &[f64] = &[
+    84672.0,
+    -0.007596824283831107,
+    0.5850535912326551,
+    0.7381340063370145,
+    -1.1569780111312866,
+    -0.7878993153572083,
+    -0.4062625467777252,
+    1.2658299207687378,
+    -0.3323461711406708,
+    -0.31197822093963623,
+    -0.0834723711013794,
+    -0.04606030881404877,
 ];
 
 /// The video VAE's decoder on two runs of frames and tiles three deep (480 pixels): pinned, and streamed alike.

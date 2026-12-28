@@ -627,6 +627,17 @@ pub const FILES: &[(&str, &str, &[Download])] = &[
     ),
     (
         "LoadLatentUpscaler",
+        "MiniMax-H3 Video",
+        &[same(
+            MINIMAX_VIDEO,
+            "latent_upscale_models/minimax_h3_latent_upscaler_3d_v1_bf16.safetensors",
+            "any size, bf16",
+            690_592_992,
+            "4f57821f5837f32f7142b67d815606dbd7550f194e5c769f7d6c3f83b146a5e6",
+        )],
+    ),
+    (
+        "LoadLatentUpscaler",
         "LTX-2.5",
         &[same(
             LTX,

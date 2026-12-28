@@ -355,21 +355,23 @@ extern "C" __global__ void ve_halve(const float* y, const float* x, float* o, in
 
 // the inputs of a convolution of 3 x 3 x 3, or of 3 x 3 in each frame (taps 27 or 9), padded by one with zeros:
 // col[c * taps + k][j] (rows `ld` apart) is what tap k (frame, line, column) of output place p0 + j reads of channel c, as BF16, F16 or
-// F32 (kind 0, 1, 2). One grid row a (channel, tap)
-extern "C" __global__ void lu_columns(const float* x, void* col, int taps, int f, int h, int w, i64 p0, int pc,
-                                      int ld, int kind) {
-  int r = blockIdx.y, k = r % taps, c = r / taps;
+// F32 (kind 0, 1, 2). One grid row a tap of 32 channels, one thread a place
+extern "C" __global__ void lu_columns(const float* x, void* col, int channels, int taps, int f, int h, int w, i64 p0,
+                                      int pc, int ld, int kind) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= pc) return;
+  int k = blockIdx.y % taps, c0 = blockIdx.y / taps * 32, c1 = c0 + 32 < channels ? c0 + 32 : channels;
   int dt = taps == 27 ? k / 9 - 1 : 0, dy = k / 3 % 3 - 1, dx = k % 3 - 1;
-  const float* xc = x + (i64)c * f * h * w;
-  i64 row = (i64)r * ld;
-  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < pc; j += gridDim.x * blockDim.x) {
-    unsigned p = (unsigned)(p0 + j), line = p / (unsigned)w;
-    int xx = (int)(p % (unsigned)w) + dx, y = (int)(line % (unsigned)h) + dy, t = (int)(line / (unsigned)h) + dt;
-    bool in = t >= 0 && t < f && y >= 0 && y < h && xx >= 0 && xx < w;
-    float v = in ? xc[((i64)t * h + y) * w + xx] : 0.0f;
-    if (kind == 0) ((__nv_bfloat16*)col)[row + j] = __float2bfloat16_rn(v);
-    else if (kind == 1) ((__half*)col)[row + j] = __float2half_rn(v);
-    else ((float*)col)[row + j] = v;
+  unsigned p = (unsigned)(p0 + j), line = p / (unsigned)w;
+  int xx = (int)(p % (unsigned)w) + dx, y = (int)(line % (unsigned)h) + dy, t = (int)(line / (unsigned)h) + dt;
+  bool in = t >= 0 && t < f && y >= 0 && y < h && xx >= 0 && xx < w;
+  i64 size = (i64)f * h * w, from = ((i64)t * h + y) * w + xx;
+  for (int c = c0; c < c1; c++) {
+    float v = in ? x[c * size + from] : 0.0f;
+    i64 to = (i64)(c * taps + k) * ld + j;
+    if (kind == 0) ((__nv_bfloat16*)col)[to] = __float2bfloat16_rn(v);
+    else if (kind == 1) ((__half*)col)[to] = __float2half_rn(v);
+    else ((float*)col)[to] = v;
   }
 }
 

@@ -53,6 +53,7 @@ models!(
     minimax::vae::Vae,
     minimax::video_vae::VideoVae,
     minimax::audio_vae::AudioVae,
+    minimax::latent_upscaler::LatentUpscaler,
     ltx::te::TextEncoder,
     ltx::dit::Dit,
     ltx::video_decoder::VideoDecoder,

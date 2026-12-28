@@ -454,12 +454,14 @@ impl Node<'_> {
             Op::LoadVAELtx => self.load_ltx_video_vae(),
             Op::LoadVAELtxAudio => self.load_ltx_audio_vae(),
             Op::LoadLatentUpscalerLtx => self.load_ltx_latent_upscaler(),
+            Op::LoadLatentUpscalerMinimax => self.load_minimax_latent_upscaler(),
             Op::LoraLtx => self.lora_ltx(),
             Op::EmptyVideoLatentLtx => self.empty_video_latent_ltx(),
             Op::EncodeVideoLtx => self.encode_video_ltx(),
             Op::FrameGuideLtx => self.frame_guide_ltx(),
             Op::SampleLtx => self.sample_ltx(),
             Op::UpscaleVideoLatentLtx => self.upscale_video_latent_ltx(),
+            Op::UpscaleVideoLatentMinimax => self.upscale_video_latent_minimax(),
             Op::DecodeVideoLtx => self.decode_video_ltx(),
             Op::SaveImage => self.save_image(saved),
             Op::CompareImages => self.compare_images(),
@@ -2540,6 +2542,45 @@ impl Node<'_> {
         let (text, spans) = te.encode_pictures(e, &ids, &seen)?;
         let cond = video::Cond::with_references(text, &spans, refs);
         Ok(vec![Value::VideoConditioning(Arc::new(cond))])
+    }
+
+    fn load_minimax_latent_upscaler(&mut self) -> Result<Vec<Value>> {
+        let ck = Checkpoint::open(self.model_file("file")?)?;
+        let up = crate::models::minimax::latent_upscaler::LatentUpscaler::load(self.e, &ck, Residency::Park)?;
+        Ok(vec![Value::H3LatentUpscaler(Arc::new(up))])
+    }
+
+    fn upscale_video_latent_minimax(&mut self) -> Result<Vec<Value>> {
+        let a = &self.a;
+        let (Some(Value::H3LatentUpscaler(up)), Some(Value::VideoLatent(lat))) =
+            (a.wire("latent_upscaler")?, a.wire("latent")?)
+        else {
+            return Err(bad("Upscale video latent: missing inputs".into()));
+        };
+        let (w, h) = (a.num("width")? as usize, a.num("height")? as usize);
+        if w % 32 != 0 || h % 32 != 0 {
+            return Err(bad(format!(
+                "Upscale video latent: {w} x {h}; MiniMax-H3 takes sides that are multiples of 32"
+            )));
+        }
+        let [_, _, from_h, from_w] = lat.video.shape.dims4("video latent")?;
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: format!("{} x {} to {w} x {h}", from_w * 16, from_h * 16),
+        });
+        if (from_w * 16, from_h * 16) == (w, h) {
+            return Ok(vec![Value::VideoLatent(lat.clone())]);
+        }
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        let video = up.upscale(self.e, &lat.video, [h / 16, w / 16], &mut |k, of| {
+            step(ev, id, stop, k, of, None)
+        })?;
+        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+            video,
+            audio: lat.audio.clone(),
+            frames: lat.frames,
+            fps: lat.fps,
+        }))])
     }
 
     fn empty_video_latent_minimax(&mut self) -> Result<Vec<Value>> {

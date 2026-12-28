@@ -21,16 +21,16 @@ const EPS: f32 = 1e-5;
 const SCRATCH: usize = 256 << 20;
 const STRIDE: usize = 64;
 
-struct Conv {
+pub(in crate::models) struct Conv {
     /// [outputs, inputs, taps]: 27 taps, or 9 in each frame alone
-    w: Weight,
+    pub(in crate::models) w: Weight,
     b: Tensor,
     shape: [usize; 3],
 }
 
-struct Norm {
-    mul: Tensor,
-    add: Tensor,
+pub(in crate::models) struct Norm {
+    pub(in crate::models) mul: Tensor,
+    pub(in crate::models) add: Tensor,
 }
 
 struct Block {
@@ -50,20 +50,20 @@ pub struct LatentUpscaler {
     pub reads: DType,
 }
 
-struct Loader<'a> {
-    e: &'a Engine,
-    ck: &'a Checkpoint,
-    res: Residency,
+pub(in crate::models) struct Loader<'a> {
+    pub(in crate::models) e: &'a Engine,
+    pub(in crate::models) ck: &'a Checkpoint,
+    pub(in crate::models) res: Residency,
 }
 
 impl Loader<'_> {
-    fn vector(&self, name: &str, n: usize) -> Result<Tensor> {
+    pub(in crate::models) fn vector(&self, name: &str, n: usize) -> Result<Tensor> {
         let v = self.ck.read_f32(name)?;
         ensure!(v.len() == n, "{name}: {} values, expected {n}", v.len());
         Tensor::from_f32(&self.e.dev, [n], &v)
     }
 
-    fn conv(&self, name: &str, [o, i, taps]: [usize; 3]) -> Result<Conv> {
+    pub(in crate::models) fn conv(&self, name: &str, [o, i, taps]: [usize; 3]) -> Result<Conv> {
         let weight = format!("{name}.weight");
         let shape = &self.ck.get(&weight)?.shape;
         let want = [o, i, 3, 3, 3];
@@ -76,7 +76,7 @@ impl Loader<'_> {
         })
     }
 
-    fn norm(&self, name: &str, ch: usize) -> Result<Norm> {
+    pub(in crate::models) fn norm(&self, name: &str, ch: usize) -> Result<Norm> {
         Ok(Norm {
             mul: self.vector(&format!("{name}.weight"), ch)?,
             add: self.vector(&format!("{name}.bias"), ch)?,
@@ -100,14 +100,14 @@ impl Loader<'_> {
 
 /// What a pass needs beside its values: the engine, whether weights are dropped after their use, and the products' kind.
 #[derive(Clone, Copy)]
-struct Pass<'a> {
-    e: &'a Engine,
-    streams: bool,
-    reads: DType,
+pub(in crate::models) struct Pass<'a> {
+    pub(in crate::models) e: &'a Engine,
+    pub(in crate::models) streams: bool,
+    pub(in crate::models) reads: DType,
 }
 
 impl Conv {
-    fn run(&self, p: Pass, x: &Tensor) -> Result<Tensor> {
+    pub(in crate::models) fn run(&self, p: Pass, x: &Tensor) -> Result<Tensor> {
         let (e, [o, i, taps]) = (p.e, self.shape);
         let [ch, f, h, w] = x.shape.dims4("the upscaler's values")?;
         ensure!(ch == i, "{ch} channels for a convolution of {i}");
@@ -132,14 +132,14 @@ impl Conv {
             let n = chunk.min(places - p0);
             let ld = n.next_multiple_of(STRIDE);
             let (xp, cp, at, pc, ldi) = (x.ptr(), col.ptr(), p0 as i64, n as i32, ld as i32);
-            let is = [taps, f, h, w].map(|v| v as i32);
+            let is = [i, taps, f, h, w].map(|v| v as i32);
             let mut args = vec![arg(&xp), arg(&cp)];
             args.extend(is.iter().map(arg));
             args.extend([arg(&at), arg(&pc), arg(&ldi), arg(&kind)]);
             launch(
                 &e.dev,
                 &columns,
-                (n.div_ceil(256) as u32, k as u32, 1),
+                (n.div_ceil(256) as u32, (i.div_ceil(32) * taps) as u32, 1),
                 256,
                 0,
                 &mut args,
@@ -161,7 +161,7 @@ impl Conv {
 
 impl Norm {
     /// Normalized by groups of channels over the whole video, then SiLU if `silu`.
-    fn run(&self, p: Pass, x: &Tensor, silu: bool) -> Result<Tensor> {
+    pub(in crate::models) fn run(&self, p: Pass, x: &Tensor, silu: bool) -> Result<Tensor> {
         let [c, f, h, w] = x.shape.dims4("the upscaler's values")?;
         let flat = x.reshape([c, f * h, w])?;
         ops::group_norm(p.e, &flat, GROUPS, &self.mul, &self.add, EPS, silu)?.reshape([c, f, h, w])

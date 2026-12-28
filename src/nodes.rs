@@ -81,6 +81,7 @@ pub const PORT_LTX_LATENT_UPSCALER: u32 = 58;
 pub const PORT_ANY_LATENT_UPSCALER: u32 = 59;
 /// a sound's samples: every family's
 pub const PORT_AUDIO: u32 = 60;
+pub const PORT_H3_LATENT_UPSCALER: u32 = 61;
 
 /// The generic loaders: (type, its file input's part, output name, unresolved port).
 pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 4] = [
@@ -316,6 +317,16 @@ pub const RESOLVED: &[Resolved] = &[
     Resolved::new(
         "DecodeVideo·MiniMax-H3 Video",
         "DecodeVideo",
+        crate::formats::MINIMAX_VIDEO,
+    ),
+    Resolved::new(
+        "LoadLatentUpscaler·MiniMax-H3 Video",
+        "LoadLatentUpscaler",
+        crate::formats::MINIMAX_VIDEO,
+    ),
+    Resolved::new(
+        "UpscaleVideoLatent·MiniMax-H3 Video",
+        "UpscaleVideoLatent",
         crate::formats::MINIMAX_VIDEO,
     ),
     // (LTX-2.5: every part its own, and the VAE of its sound)
@@ -1246,6 +1257,29 @@ pub fn catalog() -> Vec<Kind> {
         ],
         vec![("video", PORT_VIDEO)],
     ));
+    // (MiniMax-H3's latent upscaler, which takes the size to go to)
+    v.push(latent_upscaler_loader(
+        r("LoadLatentUpscaler", MINIMAX_VIDEO),
+        PORT_H3_LATENT_UPSCALER,
+    ));
+    v.push(kind(
+        r("UpscaleVideoLatent", MINIMAX_VIDEO),
+        vec![
+            ("latent_upscaler", wire(PORT_H3_LATENT_UPSCALER)),
+            ("latent", wire(PORT_H3V_LATENT)),
+            // (not read: the generic node's, so that one wired for another model is no mistake)
+            (
+                "vae",
+                Spec::Wire {
+                    port: PORT_H3V_VAE,
+                    required: false,
+                },
+            ),
+            ("width", Spec::Num { lo: 32, hi: 16384 }),
+            ("height", Spec::Num { lo: 32, hi: 16384 }),
+        ],
+        vec![("latent", PORT_H3V_LATENT)],
+    ));
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1728,6 +1762,9 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeVideo·LTX-2.5" => {
             "A video's prompt as conditioning (LTX-2.5). Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both; the text encoder does not see them, so describe them too."
         }
+        "UpscaleVideoLatent·MiniMax-H3 Video" => {
+            "A latent video at another width and height (MiniMax-H3): sides a multiple of 32, best with the shape the video has. Decode it as it is, or give it a second pass of Sample at a low denoise. Its sound goes through unchanged."
+        }
         "UpscaleVideoLatent·LTX-2.5" => {
             "A latent video at twice its width and height (LTX-2.5), for a second pass of Sample with the distilled refine scheduler at 3 steps. Its sound goes through unchanged."
         }
@@ -2047,7 +2084,12 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("FrameGuide", "latent") => {
             u.help = Some("The latent the next Sample takes, for the video's size and length.".into());
         }
-        ("FrameGuide" | "UpscaleVideoLatent", "vae") => u.label = Some("video VAE".into()),
+        ("FrameGuide" | "UpscaleVideoLatent", "vae") => {
+            u.label = Some("video VAE".into());
+            if family == Some(crate::formats::MINIMAX_VIDEO) {
+                u.help = Some("Not needed for MiniMax-H3.".into());
+            }
+        }
         ("GenerateText", "prompt") => {
             u.multiline = true;
             u.unused_when = Some("prompt_text".into());
@@ -2234,6 +2276,10 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 _ if ltx => 704,
                 _ => 768,
             });
+            u.step = Some(32);
+        }
+        ("UpscaleVideoLatent", "width" | "height") => {
+            u.default = num(if input == "width" { 2560 } else { 1440 });
             u.step = Some(32);
         }
         ("EmptyVideoLatent", "seconds") => {

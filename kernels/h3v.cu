@@ -103,3 +103,35 @@ extern "C" __global__ void e_cols(const float* x, float* col, int c, int h, int 
   xx = xx < 0 ? -xx : xx >= w ? 2 * w - 2 - xx : xx;
   col[i] = x[((u64)ch * h + y) * w + xx];
 }
+
+// ---- the latent upscaler ----
+
+// o[c][t][p] = b[c] + the sum over k of w[c][k] x[c][t + k - taps / 2][p], frames off the video zero. x [c, f, plane].
+// One thread a value of o
+extern "C" __global__ void u_over_time(const float* x, const float* w, const float* b, float* o, int taps, int f,
+                                       u64 plane, u64 n) {
+  ITEM(i, n);
+  u64 line = i / plane, p = i % plane, c = line / f;
+  int t = (int)(line % f);
+  float v = b[c];
+  for (int k = 0; k < taps; k++) {
+    int at = t + k - taps / 2;
+    if (at >= 0 && at < f) v += w[c * taps + k] * x[(c * f + at) * plane + p];
+  }
+  o[i] = v;
+}
+
+// planes of hi x wi to h x w, bilinear between the places' centres, the edge's beyond the outermost. One thread a value
+// of o
+extern "C" __global__ void u_resize(const float* x, float* o, int hi, int wi, int h, int w, u64 n) {
+  ITEM(i, n);
+  int xo = (int)(i % w), yo = (int)(i / w % h);
+  const float* s = x + i / ((u64)h * w) * hi * wi;
+  float fy = fmaxf((yo + 0.5f) * ((float)hi / h) - 0.5f, 0.0f), fx = fmaxf((xo + 0.5f) * ((float)wi / w) - 0.5f, 0.0f);
+  int y0 = (int)fy < hi - 1 ? (int)fy : hi - 1, x0 = (int)fx < wi - 1 ? (int)fx : wi - 1;
+  int y1 = y0 + 1 < hi ? y0 + 1 : y0, x1 = x0 + 1 < wi ? x0 + 1 : x0;
+  float ay = fy - y0, ax = fx - x0;
+  float top = s[(u64)y0 * wi + x0] * (1.0f - ax) + s[(u64)y0 * wi + x1] * ax;
+  float low = s[(u64)y1 * wi + x0] * (1.0f - ax) + s[(u64)y1 * wi + x1] * ax;
+  o[i] = top * (1.0f - ay) + low * ay;
+}

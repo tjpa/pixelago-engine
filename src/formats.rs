@@ -158,7 +158,7 @@ pub fn weight(family: &str, part: Part) -> Option<Weight> {
         .map(|m| m.weight)
 }
 
-const MODELS: [Model; 40] = {
+const MODELS: [Model; 41] = {
     use FileDType::{F16, F32, I8, U8};
     [
         Model {
@@ -796,6 +796,22 @@ const MODELS: [Model; 40] = {
             linears: &[],
         },
         Model {
+            family: MINIMAX_VIDEO,
+            part: Part::LatentUpscaler,
+            is: &[
+                "conv_in.weight",
+                "in_blocks.0.emb_layers.1.weight",
+                "in_blocks.1.dwconv.weight",
+            ],
+            runs: "the video upscaler to any size",
+            has: &[],
+            not: &[],
+            width: Some(("conv_in.weight", 1, 24)),
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &[],
+        },
+        Model {
             family: LTX,
             part: Part::LatentUpscaler,
             is: &[
@@ -1367,6 +1383,12 @@ mod tests {
         ]);
         assert_eq!(recognise(Part::Vae, &sound), Ok(LTX_AUDIO));
         assert!(recognise(Part::LatentUpscaler, &video).is_err());
+        let h3 = header(&[
+            ("conv_in.weight", F16, &[512, 24]),
+            ("in_blocks.0.emb_layers.1.weight", F16, &[1024, 64]),
+            ("in_blocks.1.dwconv.weight", F16, &[512, 1]),
+        ]);
+        assert_eq!(recognise(Part::LatentUpscaler, &h3), Ok(MINIMAX_VIDEO));
     }
 
     /// Qwen3's text layers in the repackaged files' layout, `w` wide, with the norm the sizes are told by.
