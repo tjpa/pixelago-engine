@@ -114,14 +114,15 @@ fn axis(n: usize, area: f64) -> impl Fn(usize) -> f64 {
 }
 
 /// A prompt for the video model: the text encoder's states, which of their rows are pictures (each one's first row and
-/// its rows, its opening and closing tokens among them), the frames it holds, and the latents of the pictures it refers
-/// to ([24, 1, h, w], each at a size of its own).
+/// its rows, its opening and closing tokens among them), the frames it holds, and the latents of the pictures and
+/// the sounds it refers to ([24, 1, h, w], each at a size of its own; [32, 2, frames], each at its own length).
 #[derive(Clone)]
 pub struct Cond {
     pub text: Tensor,
     pub pictures: Vec<(usize, usize)>,
     pub held: Vec<Held>,
     pub refs: Vec<Tensor>,
+    pub sounds: Vec<Tensor>,
 }
 
 impl Cond {
@@ -131,6 +132,7 @@ impl Cond {
             pictures: vec![],
             held: vec![],
             refs: vec![],
+            sounds: vec![],
         }
     }
 
@@ -142,14 +144,16 @@ impl Cond {
             pictures: spans.iter().map(|&(at, n)| (at - 1, n + 2)).collect(),
             held,
             refs: vec![],
+            sounds: vec![],
         }
     }
 
-    /// `text` with a picture's rows at each of `spans` (as `with_frames` takes them) and the pictures' latents, in the
-    /// prompt's order.
-    pub fn with_references(text: Tensor, spans: &[(usize, usize)], refs: Vec<Tensor>) -> Cond {
+    /// `text` with a picture's rows at each of `spans` (as `with_frames` takes them) and the pictures' and the sounds'
+    /// latents, in the prompt's order.
+    pub fn with_references(text: Tensor, spans: &[(usize, usize)], refs: Vec<Tensor>, sounds: Vec<Tensor>) -> Cond {
         Cond {
             refs,
+            sounds,
             ..Cond::with_frames(text, spans, vec![])
         }
     }
@@ -173,8 +177,8 @@ impl Cond {
 }
 
 /// The prompt's tokens after `pictures` pictures, each a label and one image token between its opening and closing
-/// ones (the label a text of its own to the tokenizer).
-pub fn prompt_ids(tok: &tokenizers::Tokenizer, prompt: &str, pictures: usize) -> Result<Vec<u32>> {
+/// ones (the label a text of its own to the tokenizer), and `sounds` sounds, each a label alone.
+pub fn prompt_ids(tok: &tokenizers::Tokenizer, prompt: &str, pictures: usize, sounds: usize) -> Result<Vec<u32>> {
     use crate::models::qwen3::te::{IMAGE_PAD, VISION_END, VISION_START};
     let ids = |s: &str| -> Result<Vec<u32>> {
         let t = tok
@@ -186,6 +190,9 @@ pub fn prompt_ids(tok: &tokenizers::Tokenizer, prompt: &str, pictures: usize) ->
     for i in 1..=pictures {
         all.extend(ids(&format!("<Picture {i}>: "))?);
         all.extend([VISION_START, IMAGE_PAD, VISION_END]);
+    }
+    for i in 1..=sounds {
+        all.extend(ids(&format!("<Audio {i}>: "))?);
     }
     all.extend(ids(prompt)?);
     Ok(all)
@@ -218,20 +225,22 @@ pub fn reference_size(w: usize, h: usize, size: RefSize, area: usize) -> (usize,
     (side(w), side(h))
 }
 
-/// The first picture `prompt` names (`<Picture n>`) that is not one of its `pictures`.
-pub fn unknown_picture(prompt: &str, pictures: usize) -> Option<usize> {
-    (prompt.split("<Picture ").skip(1))
+/// The first reference of a `kind` ("Picture" or "Audio") that `prompt` names (`<Picture n>`) and that is not one of
+/// its `count`.
+pub fn unknown_reference(prompt: &str, kind: &str, count: usize) -> Option<usize> {
+    (prompt.split(&format!("<{kind} ")).skip(1))
         .filter_map(|rest| rest.split_once('>')?.0.parse().ok())
-        .find(|n| !(1..=pictures).contains(n))
+        .find(|n| !(1..=count).contains(n))
 }
 
 /// A prompt ready for the calls of one sampling: its text refined, and its held frames and its references as rows
-/// ([_, 96]; a reference with its latent's height and width).
+/// ([_, 96], a reference with its latent's height and width; a sound's [_, 32], an ear after the other).
 pub struct Prompt {
     text: Tensor,
     pictures: Vec<(usize, usize)>,
     held: Vec<(usize, Tensor)>,
     refs: Vec<([usize; 2], Tensor)>,
+    sounds: Vec<Tensor>,
 }
 
 impl Prompt {
@@ -242,28 +251,39 @@ impl Prompt {
             pictures: vec![],
             held: vec![],
             refs: vec![],
+            sounds: vec![],
         }
     }
 
-    /// The rows that are given, not made: the held frames', then the references'.
+    /// The picture rows that are given, not made: the held frames', then the references'.
     fn given(&self) -> impl Iterator<Item = &Tensor> {
         (self.held.iter().map(|k| &k.1)).chain(self.refs.iter().map(|r| &r.1))
     }
 
-    /// Its rows: the text's, and those given.
-    fn rows(&self) -> [usize; 2] {
-        [self.text.shape.0[0], self.given().map(|r| r.shape.0[0]).sum()]
+    /// Its rows: the text's, the pictures' given and the sounds'.
+    fn rows(&self) -> [usize; 3] {
+        [
+            self.text.shape.0[0],
+            self.given().map(|r| r.shape.0[0]).sum(),
+            self.sounds.iter().map(|r| r.shape.0[0]).sum(),
+        ]
     }
 }
 
 /// How much of a held frame's or a reference's rows is noise, which is also the sigma they are given while the video's is higher.
 const HELD: f32 = 1e-3;
 
-/// Every row's position (time, row, column): the text's at (row, 0, 0); then the references', a unit of time each; then,
-/// all from there on, the sound's (a latent frame a unit of time, an ear at each edge of the picture) and the video's
+/// Every row's position (time, row, column): the text's at (row, 0, 0); then the references', a picture a unit of time and
+/// a sound one for each of its latent frames, one after the other; then, all from there on, the sound's (a latent frame a unit of time, an ear at each edge of the picture) and the video's
 /// (5/3 a video frame, a latent frame holding 1, 4, 4, 4 and 4 of them in turn). The held frames, each where its video
-/// frame is, have their rows before the references'. `refs` are the references' latent heights and widths.
-fn positions(text: usize, held: impl Iterator<Item = usize>, refs: &[[usize; 2]], s: &VideoShape) -> Vec<f32> {
+/// frame is, have their rows before the references'. `refs` are the references' latent heights and widths, `sounds` the sounds' latent frames.
+fn positions(
+    text: usize,
+    held: impl Iterator<Item = usize>,
+    refs: &[[usize; 2]],
+    sounds: &[usize],
+    s: &VideoShape,
+) -> Vec<f32> {
     let mut pos = Vec::with_capacity(3 * (text + 2 * s.audio + s.video_rows()));
     for r in 0..text {
         pos.extend([r as f32, 0.0, 0.0]);
@@ -275,7 +295,7 @@ fn positions(text: usize, held: impl Iterator<Item = usize>, refs: &[[usize; 2]]
             pos.extend([t as f32, y(p / (w / 2)) as f32, x(p % (w / 2)) as f32]);
         }
     };
-    let start = (text + refs.len()) as f64;
+    let start = (text + refs.len() + sounds.iter().sum::<usize>()) as f64;
     for frame in held {
         plane(&mut pos, start + 5.0 / 3.0 * frame as f64, [s.h, s.w]);
     }
@@ -283,10 +303,14 @@ fn positions(text: usize, held: impl Iterator<Item = usize>, refs: &[[usize; 2]]
         plane(&mut pos, (text + i) as f64, *size);
     }
     let x = axis(s.w / 2, ((s.h * s.w) as f64).sqrt());
-    for ear in [x(0), x(s.w / 2 - 1)] {
-        for t in 0..s.audio {
-            pos.extend([(start + t as f64) as f32, 0.0, ear as f32]);
+    let mut at = (text + refs.len()) as f64;
+    for &frames in sounds.iter().chain([&s.audio]) {
+        for ear in [x(0), x(s.w / 2 - 1)] {
+            for t in 0..frames {
+                pos.extend([(at + t as f64) as f32, 0.0, ear as f32]);
+            }
         }
+        at += frames as f64;
     }
     let mut t = start;
     for f in 0..s.frames {
@@ -323,6 +347,20 @@ fn patchify(e: &Engine, lat: &Tensor, [frames, h, w]: [usize; 3]) -> Result<Tens
         "v_patchify",
         n,
         &mut [arg(&xp), arg(&op), arg(&h), arg(&w), arg(&f), arg(&items)],
+    )?;
+    Ok(rows)
+}
+
+/// The values of a sound's latent ([32, 2, frames]) times `scale` as rows of 32, an ear's frames after the other's.
+fn audio_rows(e: &Engine, lat: &Tensor, frames: usize, scale: f32) -> Result<Tensor> {
+    let n = lat.numel();
+    let rows = Tensor::alloc(&e.dev, DType::F32, [n / 32, 32])?;
+    let (xp, op, at, items) = (lat.ptr(), rows.ptr(), frames as u32, n as u64);
+    go(
+        e,
+        "v_audio_rows",
+        n,
+        &mut [arg(&xp), arg(&op), arg(&scale), arg(&at), arg(&items)],
     )?;
     Ok(rows)
 }
@@ -373,11 +411,23 @@ impl Sampler {
             );
             refs.push(([h, w], given(r, h, w)?));
         }
+        // (a sound is given as it is, with no noise)
+        let mut sounds = Vec::with_capacity(cond.sounds.len());
+        for z in &cond.sounds {
+            let [c, ears, frames] = z.shape.dims3("a reference sound")?;
+            ensure!(
+                c == 32 && ears == 2 && frames > 0,
+                "a reference sound's latent is {:?}",
+                z.shape
+            );
+            sounds.push(audio_rows(e, z, frames, 1.0)?);
+        }
         Ok(Prompt {
             text: self.refine(e, &cond.text)?,
             pictures: cond.pictures.clone(),
             held,
             refs,
+            sounds,
         })
     }
 
@@ -434,7 +484,7 @@ impl Sampler {
         shape: VideoShape,
         (chunk, parts_of_heads): (usize, usize),
     ) -> Result<Run<'a>> {
-        let [t, k] = prompt.rows();
+        let [t, k, heard] = prompt.rows();
         ensure!(
             self.is_video() && self.heads == 1,
             "this is not MiniMax-H3's video model (its image model takes an image's latent)"
@@ -474,11 +524,17 @@ impl Sampler {
         if k > 0 {
             parts.push(part(t, k, 0, 2, 0));
         }
-        parts.extend([part(t + k, a, 0, 1, 12 * d), part(t + k + a, v, 0, 0, 0)]);
+        // (the sets of `velocity`: the video's time, the sound's, the pictures' given, the sounds' given)
+        if heard > 0 {
+            parts.push(part(t + k, heard, 0, 2 + (k > 0) as usize, 12 * d));
+        }
+        let c = t + k + heard;
+        parts.extend([part(c, a, 0, 1, 12 * d), part(c + a, v, 0, 0, 0)]);
+        let sounds: Vec<usize> = prompt.sounds.iter().map(|r| r.shape.0[0] / 2).collect();
         let sizes: Vec<[usize; 2]> = prompt.refs.iter().map(|r| r.0).collect();
         let rows = Rows {
             parts,
-            pos: positions(t, prompt.held.iter().map(|h| h.0), &sizes, &shape),
+            pos: positions(t, prompt.held.iter().map(|h| h.0), &sizes, &sounds, &shape),
             chunk,
             heads: self.dims.heads.div_ceil(parts_of_heads),
         };
@@ -486,7 +542,7 @@ impl Sampler {
             model: self,
             prompt,
             shape,
-            w: self.work(e, rows, if k > 0 { 3 } else { 2 })?,
+            w: self.work(e, rows, 2 + (k > 0) as usize + (heard > 0) as usize)?,
         })
     }
 }
@@ -509,12 +565,12 @@ impl Run<'_> {
         let (nv, na) = (s.video_values(), s.audio_values());
         let flat = x.reshape([x.numel()])?;
         let (xv, xa) = (flat.slice0(0, nv)?, flat.slice0(nv, na)?);
-        let [t, k] = self.prompt.rows();
-        let (c, a, v) = (t + k, 2 * s.audio, s.video_rows());
+        let [t, k, heard] = self.prompt.rows();
+        let (c, a, v) = (t + k + heard, 2 * s.audio, s.video_rows());
         let (h, wd, fr, at) = (s.h as u32, s.w as u32, s.frames as u32, s.audio as u32);
         let alloc = |n: usize, k: usize| Tensor::alloc(&e.dev, DType::F32, [n, k]);
 
-        // the rows: text, held frames, references, sound, video
+        // the rows: text, held frames, references, their sounds, sound, video
         bk::bias(e, &self.prompt.text, &m.zeros, &w.x, d as u32, 0, t as u32)?;
         let mut to = t;
         for rows in self.prompt.given() {
@@ -522,30 +578,31 @@ impl Run<'_> {
             Sampler::project(e, rows, [n, 96, d], (&m.patch_w, &m.patch_b), &w.x, to)?;
             to += n;
         }
+        for rows in &self.prompt.sounds {
+            let n = rows.shape.0[0];
+            Sampler::project(e, rows, [n, 32, d], (&audio.patch_w, &audio.patch_b), &w.x, to)?;
+            to += n;
+        }
         {
             let rv = patchify(e, &xv, [s.frames, s.h, s.w])?;
-            let ra = alloc(a, 32)?;
             Sampler::project(e, &rv, [v, 96, d], (&m.patch_w, &m.patch_b), &w.x, c + a)?;
-            let (xp, op, n) = (xa.ptr(), ra.ptr(), na as u64);
-            go(
-                e,
-                "v_audio_rows",
-                na,
-                &mut [arg(&xp), arg(&op), arg(&carry), arg(&at), arg(&n)],
-            )?;
+            let ra = audio_rows(e, &xa, s.audio, carry)?;
             Sampler::project(e, &ra, [a, 32, d], (&audio.patch_w, &audio.patch_b), &w.x, c)?;
         }
-        let (tv, ta) = (m.te(e, sigma)?, m.te(e, sa)?);
+        let mut times = vec![m.te(e, sigma)?, m.te(e, sa)?];
         if k > 0 {
-            m.run_blocks(e, w, &[&tv, &ta, &m.te(e, sigma.min(HELD))?])?;
-        } else {
-            m.run_blocks(e, w, &[&tv, &ta])?;
+            times.push(m.te(e, sigma.min(HELD))?);
         }
+        if heard > 0 {
+            times.push(m.te(e, 0.0)?);
+        }
+        m.run_blocks(e, w, &times.iter().collect::<Vec<_>>())?;
+        let (tv, ta) = (&times[0], &times[1]);
 
         // each stream's rows through the final norm at its own time and its head
         let out = Tensor::alloc(&e.dev, DType::F32, [s.values()])?;
         let (ov, oa) = (out.slice0(0, nv)?, out.slice0(nv, na)?);
-        m.final_norm(e, w, &ta, c, a, &w.act)?;
+        m.final_norm(e, w, ta, c, a, &w.act)?;
         let ra = alloc(a, 32)?;
         Sampler::project(e, &w.act, [a, d, 32], (&audio.out_w, &audio.out_b), &ra, 0)?;
         let (rp, xp, op, n) = (ra.ptr(), xa.ptr(), oa.ptr(), na as u64);
@@ -564,7 +621,7 @@ impl Run<'_> {
                 arg(&n),
             ],
         )?;
-        m.final_norm(e, w, &tv, c + a, v, &w.act)?;
+        m.final_norm(e, w, tv, c + a, v, &w.act)?;
         let rv = alloc(v, 96)?;
         Sampler::project(e, &w.act, [v, d, 96], (&m.head_w, &m.head_b), &rv, 0)?;
         let (rp, op, n) = (rv.ptr(), ov.ptr(), nv as u64);
@@ -771,13 +828,20 @@ mod tests {
 
     #[test]
     fn a_picture_the_prompt_names_and_has_not_is_found() {
-        assert_eq!(unknown_picture("the fox of <Picture 1> by <Picture 2>", 2), None);
-        assert_eq!(unknown_picture("the fox of <Picture 1> by <Picture 3>", 2), Some(3));
-        assert_eq!(unknown_picture("<Picture 0>", 2), Some(0));
-        assert_eq!(unknown_picture("<Picture one> and <Picture 4", 2), None);
+        assert_eq!(
+            unknown_reference("the fox of <Picture 1> by <Picture 2>", "Picture", 2),
+            None
+        );
+        assert_eq!(
+            unknown_reference("the fox of <Picture 1> by <Picture 3>", "Picture", 2),
+            Some(3)
+        );
+        assert_eq!(unknown_reference("<Picture 0>", "Picture", 2), Some(0));
+        assert_eq!(unknown_reference("<Picture one> and <Picture 4", "Picture", 2), None);
+        assert_eq!(unknown_reference("<Picture 1> says <Audio 2>", "Audio", 1), Some(2));
     }
 
-    /// References take a unit of time each before the video and its sound begin, and a held frame counts from there.
+    /// Pictures take a unit of time each and sounds one a frame before the video and its sound begin, and a held frame counts from there.
     #[test]
     fn the_video_begins_after_its_references() {
         let s = VideoShape {
@@ -786,13 +850,15 @@ mod tests {
             w: 4,
             audio: 3,
         };
-        let pos = positions(5, [1].into_iter(), &[[2, 4], [4, 2]], &s);
+        let pos = positions(5, [1].into_iter(), &[[2, 4], [4, 2]], &[2, 1], &s);
         let time: Vec<f32> = pos.chunks(3).map(|p| p[0]).collect();
-        let held = 7.0 + 5.0 / 3.0;
+        let held = 10.0 + 5.0 / 3.0;
         let mut want = vec![0.0, 1.0, 2.0, 3.0, 4.0];
         want.extend([held; 4]);
-        want.extend([5.0, 5.0, 6.0, 6.0, 7.0, 8.0, 9.0, 7.0, 8.0, 9.0]);
-        want.extend([[7.0; 4], [held; 4]].concat());
+        want.extend([5.0, 5.0, 6.0, 6.0]);
+        want.extend([7.0, 8.0, 7.0, 8.0, 9.0, 9.0]);
+        want.extend([10.0, 11.0, 12.0, 10.0, 11.0, 12.0]);
+        want.extend([[10.0; 4], [held; 4]].concat());
         assert_eq!(time, want);
     }
 

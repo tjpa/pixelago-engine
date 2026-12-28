@@ -20,6 +20,8 @@ const NAMES: Names = Names {
 
 /// The decoder, its weights in host memory: they are small, and go to the GPU for a decode only.
 pub struct AudioVae {
+    /// its file, for the encoder (`audio_encoder`), which is loaded when a sound is to be encoded
+    pub path: std::path::PathBuf,
     mean: Vec<f32>,
     std: Vec<f32>,
     project: Conv,
@@ -41,6 +43,7 @@ impl AudioVae {
         let shape = &ck.get("decoder.conv_pre.weight")?.shape;
         ensure!(shape.len() == 3, "decoder.conv_pre.weight is {shape:?}");
         Ok(AudioVae {
+            path: ck.path.clone(),
             mean: channels(&ck, "latents_mean", 32)?,
             std: channels(&ck, "latents_std", 32)?,
             project: Conv::load(&ck, "dec_in_proj", [shape[1], 32, 1], 1, false, true)?,

@@ -3,11 +3,12 @@
 //! the recorded latent, and the sound.
 //! Usage: h3_video_check <recording dir> <video model> <video VAE> <audio VAE> [part ...]
 //! (parts: calls, sample, video, audio; all of them without any. For a recording with held frames also `frames`, their
-//! latents, and `te=<text encoder>`, what it sees of them and the prompt's states. `own` samples from these states and
+//! latents, with reference sounds `sounds`, their latents, and `te=<text encoder>`, what it sees of them and the prompt's states. `own` samples from these states and
 //! latents, not the recorded ones. `lora=<file>`: a LoRA the recording has.)
 use std::path::Path;
 use std::time::Instant;
 
+use pixelago_engine::models::minimax::audio_encoder::AudioEncoder;
 use pixelago_engine::models::minimax::audio_vae::AudioVae;
 use pixelago_engine::models::minimax::frame_encoder::FrameEncoder;
 use pixelago_engine::models::minimax::sampler::Sampler;
@@ -84,7 +85,7 @@ fn main() {
             latent: up(&read(dir, &format!("key{i}")), &[24, 1, size(i).1 / 16, size(i).0 / 16]),
         })
         .collect();
-    let mut text = pictures.gt(&0).then(|| read(dir, "cond"));
+    let mut text = (pictures > 0 || m.get("wav_rates").is_some()).then(|| read(dir, "cond"));
     if a[5..].iter().any(|p| p == "frames") {
         let enc = FrameEncoder::load(&e, &a[3]).unwrap();
         for (i, k) in held.iter_mut().enumerate() {
@@ -101,6 +102,63 @@ fn main() {
             }
         }
         peak("encoding frames");
+    }
+    let count = m.get("wav_rates").map_or(0, |r| r.as_array().unwrap().len());
+    let mut sounds: Vec<Tensor> = (0..count)
+        .map(|i| {
+            let z = read(dir, &format!("akey{i}"));
+            up(&z, &[32, 2, z.len() / 64])
+        })
+        .collect();
+    if a[5..].iter().any(|p| p == "sounds") {
+        let t = Instant::now();
+        let enc = AudioEncoder::load(&a[4]).unwrap();
+        println!("the sound encoder's file read in {:.2} s", t.elapsed().as_secs_f64());
+        for (i, z) in sounds.iter_mut().enumerate() {
+            let shape = &m["tensors"][format!("wav{i}")];
+            let n = shape[1].as_u64().unwrap() as usize;
+            let heard = pixelago_engine::video::Audio {
+                rate: m["wav_rates"][i].as_u64().unwrap() as u32,
+                channels: read(dir, &format!("wav{i}")).chunks(n).map(<[f32]>::to_vec).collect(),
+            };
+            let want = read(dir, &format!("wav{i}_32k"));
+            let t = Instant::now();
+            let [l, r] = heard.ears(32_000);
+            let taken = t.elapsed().as_secs_f64();
+            println!(
+                "sound {i} at 32 kHz: {:.3e} in {taken:.3} s",
+                error(&l, &want[..l.len()])
+            );
+            // (the recording leaves out what is not a whole latent frame, half of it at each end; the engine keeps it)
+            let (off, whole) = (l.len() % 800 / 2, l.len() / 800 * 800);
+            let [l, r] = [&l[off..][..whole], &r[off..][..whole]];
+            let t = Instant::now();
+            let own = enc.encode(&e, [l, r]).unwrap();
+            println!(
+                "sound {i}'s latent: {:.3e} in {:.2} s",
+                error(&own.to_f32().unwrap(), &read(dir, &format!("akey{i}"))),
+                t.elapsed().as_secs_f64()
+            );
+            if i == 0 {
+                // (a minute of it, for the time and memory a long one takes; and, but near its end, the same start)
+                let long: Vec<f32> = l.iter().copied().cycle().take(60 * 32_000).collect();
+                let t = Instant::now();
+                let z = enc.encode(&e, [&long, &long]).unwrap().to_f32().unwrap();
+                let whole = own.to_f32().unwrap();
+                let (n, f) = (l.len() / 800, l.len().div_ceil(800));
+                let start: Vec<f32> = (0..32).flat_map(|c| z[c * 2 * 2400..][..n - 16].to_vec()).collect();
+                let want: Vec<f32> = (0..32).flat_map(|c| whole[c * 2 * f..][..n - 16].to_vec()).collect();
+                println!(
+                    "a minute (one ear) in {:.2} s, its start {:.3e}",
+                    t.elapsed().as_secs_f64(),
+                    error(&start, &want)
+                );
+            }
+            if a[5..].iter().any(|p| p == "own") {
+                *z = own;
+            }
+        }
+        peak("encoding sounds");
     }
     if let Some(te) = a[5..].iter().find_map(|p| p.strip_prefix("te=")) {
         use pixelago_engine::models::minimax::te::TextEncoder;
@@ -152,7 +210,7 @@ fn main() {
         }
         drop(tower);
         let tok = pixelago_engine::tokenizer::Source::Qwen3.load().unwrap();
-        let ids = prompt_ids(&tok, m["prompt"].as_str().unwrap(), pictures).unwrap();
+        let ids = prompt_ids(&tok, m["prompt"].as_str().unwrap(), pictures, sounds.len()).unwrap();
         let want: Vec<i64> = m["tokens"]
             .as_array()
             .unwrap()
@@ -243,6 +301,12 @@ fn main() {
             pictures: spans,
             held,
             refs,
+            // (H3_NO_SOUNDS: without them, for how much of a call they are)
+            sounds: if std::env::var("H3_NO_SOUNDS").is_ok() {
+                vec![]
+            } else {
+                sounds
+            },
         };
         let refined = sm.refine(&e, &cond.text).unwrap();
         println!(
@@ -269,7 +333,12 @@ fn main() {
                     })
                     .collect();
                 let near = run.velocity(&e, &up(&near, &[x.len()]), s).unwrap().to_f32().unwrap();
-                println!("  its own noise: {:.3e}", error(&near, &got));
+                let nv = shape.video_values();
+                println!(
+                    "  its own noise: video {:.3e}, sound {:.3e}",
+                    error(&near[..nv], &got[..nv]),
+                    error(&near[nv..], &got[nv..])
+                );
                 let (gv, ga) = got.split_at(shape.video_values());
                 let ga: Vec<f32> = (ga.iter().zip(&xa))
                     .map(|(v, x)| (v + 3.0 * x) / (1.0 + 3.0 * sa))

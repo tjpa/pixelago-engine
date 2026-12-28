@@ -1595,10 +1595,16 @@ fn pictures_under(dir: &Path) -> Vec<String> {
     v
 }
 
+/// The sound files under a folder that Load audio reads, as `files_under` names them.
+fn sounds_under(dir: &Path) -> Vec<String> {
+    files_under(dir, dir, "wav")
+}
+
 /// The answer to `list_files`.
 fn list_files(site: &Site, folder: &str) -> ServerMsg {
     let names = match folder {
         "input" => site.input.as_ref().map(|d| pictures_under(d.path())),
+        pixelago_protocol::SOUNDS => site.input.as_ref().map(|d| sounds_under(d.path())),
         "output" => site.output.as_ref().map(Folder::path).map(|d| {
             // newest first (the gallery's order)
             let mut v: Vec<(std::time::SystemTime, String)> = pictures_under(d)
@@ -1631,7 +1637,7 @@ fn list_files(site: &Site, folder: &str) -> ServerMsg {
             return ServerMsg::Error {
                 code: Some(pixelago_protocol::code::NO_FOLDER.into()),
                 message: format!(
-                    "no folder {folder:?}: the folders are input, output, graphs, {}",
+                    "no folder {folder:?}: the folders are input, sounds, output, graphs, {}",
                     MODEL_FOLDERS.join(", ")
                 ),
             };
@@ -1942,7 +1948,7 @@ pub const MAX_UPLOAD: u64 = 64 << 20;
 /// The largest WebSocket frame (and message) taken: an upload of `MAX_UPLOAD` bytes in one frame.
 const MAX_FRAME: usize = MAX_UPLOAD as usize;
 
-/// Keeps an uploaded image under the input folder (uploads/<hash>.png); answers `uploaded` or an error.
+/// Keeps an uploaded image or sound under the input folder (uploads/<hash>.png); answers `uploaded` or an error.
 fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
     let Some(input) = site.input.as_ref() else {
         return ServerMsg::Error {
@@ -1950,13 +1956,24 @@ fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
             message: "this server has no input folder".into(),
         };
     };
-    if let Err(e) = crate::picture::read_rgba(bytes) {
+    // (by its content: the name is the client's, for its own records)
+    let sound = crate::sound::is_wav(bytes);
+    let (read, what) = if sound {
+        (crate::sound::read_wav(bytes).map(|_| ()), "a sound")
+    } else {
+        (crate::picture::read_rgba(bytes).map(|_| ()), "an image")
+    };
+    if let Err(e) = read {
         return ServerMsg::Error {
             code: Some(pixelago_protocol::code::UNREADABLE_FILE.into()),
-            message: format!("upload {name}: not an image this engine reads: {e}"),
+            message: format!("upload {name}: not {what} this engine reads: {e}"),
         };
     }
-    let ext = crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext);
+    let ext = if sound {
+        "wav"
+    } else {
+        crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext)
+    };
     let file = format!("uploads/{:016x}.{ext}", fnv64(bytes));
     let (Ok(path), Ok(tmp)) = (input.file(&file), input.file(&format!("{file}.part"))) else {
         return ServerMsg::Error {
@@ -2838,6 +2855,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sound is kept and listed as one, and a file that only has a sound's name is refused.
+    #[test]
+    fn an_uploaded_sound_is_kept_and_listed() {
+        let dir = std::env::temp_dir().join(format!("pixelago-sounds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let site = Site {
+            input: Some(Folder::new(&dir)),
+            ..Default::default()
+        };
+        let wav = crate::sound::tests::wav(1, 1, 8000, 16, &[0; 32]);
+        let ServerMsg::Uploaded { file, .. } = store_upload(&site, "a voice.wav#1".into(), &wav) else {
+            panic!("not kept");
+        };
+        assert!(file.starts_with("uploads/") && file.ends_with(".wav"), "{file}");
+        let listed = |folder: &str| match list_files(&site, folder) {
+            ServerMsg::Files { names, .. } => names,
+            m => panic!("{m:?}"),
+        };
+        assert_eq!(listed(pixelago_protocol::SOUNDS), [file]);
+        assert!(listed("input").is_empty());
+        let refused = store_upload(&site, "b.wav".into(), b"not a sound");
+        assert!(matches!(refused, ServerMsg::Error { .. }), "{refused:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A video in the output folder is shown by the picture inside it, with the video's own size; one without is
     /// refused by a code of its own.

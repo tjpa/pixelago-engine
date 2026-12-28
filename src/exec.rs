@@ -52,6 +52,7 @@ pub enum Value {
         h: u32,
     },
     Video(crate::video::Video),
+    Audio(Arc<crate::video::Audio>),
     MossTextEncoder(Arc<moss::te::TextEncoder>),
     MossDiffusion(Arc<moss::dit::Dit>),
     Flux2Vae(Arc<Flux2Vae>),
@@ -163,6 +164,7 @@ impl Value {
             | Value::Mask(_)
             | Value::Image { .. }
             | Value::Video(_)
+            | Value::Audio(_)
             | Value::VideoLatent(_)
             | Value::VideoConditioning(_)
             | Value::LtxConditioning(_)
@@ -541,6 +543,7 @@ enum Op {
     SampleMoss,
     EncodeEditMoss,
     LoadImage,
+    LoadAudio,
     ControlMOSS,
     LoraFLUX2Klein,
     LoraZimage,
@@ -669,6 +672,7 @@ const OPS: &[(&str, Op)] = &[
     ("Sample·MOSS-Image", Op::SampleMoss),
     ("EncodeEdit·MOSS-Image", Op::EncodeEditMoss),
     ("LoadImage", Op::LoadImage),
+    ("LoadAudio", Op::LoadAudio),
     ("ControlMOSS", Op::ControlMOSS),
     ("Lora·FLUX.2 Klein", Op::LoraFLUX2Klein),
     ("Lora·FLUX.2 Klein 4B", Op::LoraFLUX2Klein),
@@ -1041,7 +1045,7 @@ impl Executor {
             // a file's name (an input image's, a model's, a LoRA's) carries its modification time and size, so a
             // changed file is a new argument and nothing made from the old one is reused
             match inp.ui.folder.as_deref() {
-                Some("input") => self.intern(&input_dir.stamp(s)),
+                Some(f) if pixelago_protocol::in_input(f) => self.intern(&input_dir.stamp(s)),
                 Some(_) => self.intern(&models_dir.stamp(s)),
                 None => self.intern(s),
             }
@@ -1394,7 +1398,7 @@ impl Executor {
                     continue;
                 };
                 let name = file_name(self.text(*t)).to_string();
-                let (dir, which) = if folder == "input" {
+                let (dir, which) = if pixelago_protocol::in_input(folder) {
                     (&self.cfg.input_dir, "input")
                 } else {
                     (&self.cfg.models_dir, "models")
@@ -1872,7 +1876,7 @@ mod tests {
         for t in &cat {
             for i in &t.inputs {
                 let file = matches!(i.kind, pixelago_protocol::InputKind::Text)
-                    && matches!(i.name.as_str(), "file" | "lora" | "image");
+                    && matches!(i.name.as_str(), "file" | "lora" | "image" | "sound");
                 assert_eq!(file, i.ui.folder.is_some(), "{}: {}", t.name, i.name);
                 files += file as usize;
             }

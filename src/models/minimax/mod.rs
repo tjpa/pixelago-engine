@@ -7,6 +7,7 @@
 
 use crate::device::KernelSource;
 
+pub mod audio_encoder;
 pub mod audio_vae;
 mod bk;
 pub mod frame_encoder;

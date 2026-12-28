@@ -107,8 +107,8 @@ Inputs marked ? are optional.
 ### For one model only
 
 - **H3 references** (`EncodeH3References`): up to 9 images, 3 videos (each with its sound) and 3 sounds, which the
-  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Built for images (see
-  "Stage 6, as built"); videos and sounds need Load video and Load audio.
+  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Built for images and sounds (see
+  "Stage 6, as built"); sounds come from Load audio, and videos need Load video.
 - **LTX duration:** a small model that suggests a length for a prompt. Later.
 
 The `fl2va` and `ref2va` files cannot be told apart by their tensors. The engine cannot refuse the wrong one; the node's
@@ -198,7 +198,7 @@ Each stage ends in something that runs.
    today; the vision tower's code exists for the other Qwen3-VL sizes). Then the turbo LoRAs.
 4. **The frontend:** the `video` message, posters, playing in the browser, templates.
 5. **LTX-2.5:** Gemma 4 12B, the diffusion model, both VAEs, the latent upscaler, the second pass.
-6. **Later:** H3 references with Load video and Load audio, H3's latent upscaler, the duration model, playing inside
+6. **Later:** H3 reference videos with Load video (images and sounds are built), H3's latent upscaler, the duration model, playing inside
    the native app.
 
 ### Checks
@@ -354,7 +354,7 @@ there.
     of H3's design, so both models use `src/models/sound.rs`.
   - It must run in full f32. Its sound is 3e-6 off a run in f64; a run with tensor-core f32 convolutions is 4e-3 off.
   - 5 s of sound takes 0.13 s and 0.4 GB, 20 s takes 0.4 s and 1.4 GB, the weights' upload included.
-  - Only the decoder is built. Encoding a sound waits for Load audio (stage 6).
+  - Only the decoder is built. Encoding a sound for LTX is for later (stage 6).
 - **The latent upscaler** is built (`src/models/ltx/latent_upscaler.rs`,
   `examples/ltx_upscale_check.rs`). Its products read fp16 and sum in f32. The latent is 7.8e-4 off a run in f64; a run
   of the model in bf16, its file's type, is 9e-2 off. 960×544×121 takes 0.17 s, and 0.7 GB beside its 1 GB of weights.
@@ -417,6 +417,29 @@ small video (512 × 320, 22 frames) with two pictures, against a recording:
 
 The template (two pictures, 20 steps, 1344 × 768, 5 s) takes 297 s from a cold start on the RTX 5090, 278 s of it
 sampling (the recording: 307 s). Two pictures at 2048 pixels make 60,000 rows a call, and run with 11.5 GB free.
+
+**Load audio and H3's reference sounds.** Load audio reads a WAV file: whole numbers of 8 to 32 bits, or floats, at any
+rate. `EncodeH3References` takes up to three sounds after its pictures, which are now optional. A sound is taken to
+32 kHz (`src/sound.rs`), its first two channels are the ears (one channel is both), and the audio VAE's encoder makes
+its latent (`audio_encoder.rs`), 40 frames a second. The prompt has a label for it and the text encoder does not hear
+it. In the model its rows go between the pictures' and the video's own sound, as they are, with no noise and at the time
+of a finished sound; each takes as much time as it lasts, one after the other.
+
+The encoder's convolutions see 13 latent frames to each side, so a long sound goes through them 5 s at a time with 16
+frames on either side: the result is that of the whole, and the memory does not grow with the length. On a small video
+(512 × 320, 22 frames) with a picture and two sounds, against a recording:
+
+| | Result |
+| --- | --- |
+| The sounds at 32 kHz | 0.0005 % |
+| Their latents | 0.03 % and 0.0002 % |
+| A call of the diffusion model | 3.2–8.8 % for the picture (its own noise 2.6–7.4 %), 4.4–11.8 % for the sound (2.3–16.4 %) |
+| The same without the sounds | 8–24 % and 28–46 % |
+
+A minute of sound takes 0.5 s to encode, and the sounds above 0.45 GB. A sound whose length is not a whole number of
+latent frames is filled up with silence; the recording cuts it at both ends instead, by at most 12 ms each. With one
+prompt and seed, a low voice as the reference gives speech at 235 Hz and a high one at 464 Hz (the references: 244 and
+432 Hz).
 
 ## Not settled
 

@@ -30,7 +30,13 @@ pub struct Conv {
     /// the spacing of a convolution's taps, or a transposed one's stride (`up`)
     step: usize,
     up: bool,
+    /// how many inputs apart the outputs are (1 but in an encoder), and the zeros before the first
+    down: usize,
+    pad: usize,
 }
+
+/// The most a convolution's inputs take on the GPU at once, laid out for its product: a longer signal goes in runs.
+const UNFOLDED: usize = 512 << 20;
 
 /// An activation: each channel's alpha and beta (their logarithms), and the filters up and down.
 struct Snake {
@@ -152,52 +158,98 @@ impl Conv {
             taps,
             step,
             up,
+            down: 1,
+            // (an output as long as the input, or `step` times it)
+            pad: if up { (taps - step) / 2 } else { (taps - 1) / 2 * step },
         })
     }
 
-    /// The convolution of x ([time, i]): [time, o], or a transposed one's [step x time, o].
+    /// A convolution of 2 x `stride` taps giving one output for `stride` inputs.
+    pub fn load_down(ck: &Checkpoint, name: &str, [o, i]: [usize; 2], stride: usize) -> Result<Conv> {
+        let c = Conv::load(ck, name, [o, i, 2 * stride], 1, false, true)?;
+        Ok(Conv {
+            down: stride,
+            pad: stride.div_ceil(2),
+            ..c
+        })
+    }
+
+    /// A layer of `o` outputs over each row's `i` values, its weight [o, i].
+    pub fn linear(w: Vec<f32>, b: Option<Vec<f32>>, [o, i]: [usize; 2]) -> Result<Conv> {
+        ensure!(
+            w.len() == o * i && b.as_ref().is_none_or(|b| b.len() == o),
+            "a layer of {o} x {i}: {} values",
+            w.len()
+        );
+        Ok(Conv {
+            w,
+            b,
+            i,
+            o,
+            taps: 1,
+            step: 1,
+            up: false,
+            down: 1,
+            pad: 0,
+        })
+    }
+
+    /// The convolution of x ([time, i]): [time, o], a transposed one's [step x time, o], or [time / stride, o].
     pub fn run(&self, e: &Engine, x: &Tensor) -> Result<Tensor> {
         let (len, k) = (x.shape.0[0], self.i * self.taps);
-        let (n, pad, dil, stride) = if self.up {
-            (len * self.step, (self.taps - self.step) / 2, 1, self.step)
+        ensure!(
+            len >= self.down && x.shape.0[1] == self.i,
+            "a signal of {:?} for {} channels",
+            x.shape,
+            self.i
+        );
+        let (n, dil, stride) = if self.up {
+            (len * self.step, 1, self.step)
         } else {
-            (len, (self.taps - 1) / 2, self.step, 1)
+            (len / self.down, self.step, 1)
         };
         let w = Tensor::from_f32(&e.dev, [self.o, k], &self.w)?;
         let y = Tensor::alloc(&e.dev, DType::F32, [n, self.o])?;
-        let u = Tensor::alloc(&e.dev, DType::F32, [n, k])?;
-        let (xp, up, vals) = (x.ptr(), u.ptr(), (n * k) as u64);
+        let run = (UNFOLDED / (4 * k)).clamp(1, n);
+        let u = Tensor::alloc(&e.dev, DType::F32, [run, k])?;
+        let (xp, up) = (x.ptr(), u.ptr());
         let (lu, iu, tu) = (len as u32, self.i as u32, self.taps as u32);
-        let (pad, dil, stride) = (pad as i32, dil as i32, stride as i32);
-        go(
-            e,
-            "a_unfold",
-            n * k,
-            &mut [
-                arg(&xp),
-                arg(&up),
-                arg(&lu),
-                arg(&iu),
-                arg(&tu),
-                arg(&pad),
-                arg(&dil),
-                arg(&stride),
-                arg(&vals),
-            ],
-        )?;
-        gemm_f32_strided(
-            e,
-            true,
-            false,
-            self.o,
-            n,
-            k,
-            (&w, k, 0, 0),
-            (&u, k, 0, 0),
-            (&y, self.o, 0, 0),
-            1,
-            false,
-        )?;
+        let (pad, dil, stride, down) = (self.pad as i32, dil as i32, stride as i32, self.down as i32);
+        for at in (0..n).step_by(run) {
+            let rows = run.min(n - at);
+            let (first, vals) = (at as u64, (rows * k) as u64);
+            go(
+                e,
+                "a_unfold",
+                rows * k,
+                &mut [
+                    arg(&xp),
+                    arg(&up),
+                    arg(&lu),
+                    arg(&iu),
+                    arg(&tu),
+                    arg(&pad),
+                    arg(&dil),
+                    arg(&stride),
+                    arg(&down),
+                    arg(&first),
+                    arg(&vals),
+                ],
+            )?;
+            gemm_f32_strided(
+                e,
+                true,
+                false,
+                self.o,
+                rows,
+                k,
+                (&w, k, 0, 0),
+                (&u, k, 0, 0),
+                (&y, self.o, 0, at * self.o),
+                1,
+                false,
+            )?;
+        }
         if let Some(b) = &self.b {
             let b = Tensor::from_f32(&e.dev, [self.o], b)?;
             let (yp, bp, ch, vals) = (y.ptr(), b.ptr(), self.o as u32, (n * self.o) as u64);
@@ -249,7 +301,7 @@ pub(crate) fn go(e: &Engine, name: &str, n: usize, args: &mut [*mut std::ffi::c_
 }
 
 /// o = (o, or 0) + x f
-fn add(e: &Engine, o: &Tensor, x: &Tensor, f: f32, fresh: bool) -> Result<()> {
+pub(crate) fn add(e: &Engine, o: &Tensor, x: &Tensor, f: f32, fresh: bool) -> Result<()> {
     let (op, xp, fr, n) = (o.ptr(), x.ptr(), fresh as u32, o.numel() as u64);
     go(
         e,

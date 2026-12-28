@@ -28,6 +28,7 @@ pub mod safetensors;
 pub mod sampling;
 pub mod scale;
 pub mod server;
+pub mod sound;
 pub mod system;
 pub mod tensor;
 pub mod testing;

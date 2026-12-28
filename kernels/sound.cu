@@ -8,20 +8,20 @@ typedef unsigned long long u64;
 
 // ---- vocoders ----
 
-// the inputs of a 1D convolution as rows of a product: o[t][c][k] = x[t + (k - pad) dil][c], 0 past the ends. With
-// stride > 1, a transposed convolution's: tap k of output t reads input (t + pad - k) / stride where that is whole.
-// item = value
+// the inputs of a 1D convolution as rows of a product, from output `first` on: o[t][c][k] = x[t down + k dil - pad][c],
+// 0 past the ends. With stride > 1, a transposed convolution's: tap k of output t reads input (t + pad - k) / stride
+// where that is whole. item = value
 extern "C" __global__ void a_unfold(const float* x, float* o, u32 len, u32 ch, u32 taps, int pad, int dil, int stride,
-                                    u64 n) {
+                                    int down, u64 first, u64 n) {
   ITEM(i, n);
   int k = i % taps;
   u32 c = i / taps % ch;
-  long long t = i / taps / ch, s;
+  long long t = first + i / taps / ch, s;
   if (stride > 1) {
     long long u = t + pad - k;
     s = u >= 0 && u % stride == 0 ? u / stride : -1;
   } else {
-    s = t + (long long)(k - pad) * dil;
+    s = t * down + (long long)k * dil - pad;
   }
   o[i] = s >= 0 && s < (long long)len ? x[s * ch + c] : 0.0f;
 }
@@ -49,6 +49,25 @@ extern "C" __global__ void a_snake(const float* x, const float* alpha, const flo
     acc += fd[j] * (y + rb * (sn * sn));
   }
   o[i] = acc;
+}
+
+// a plain periodic activation: x + sin^2(a x) / a with a channel's a. item = value
+extern "C" __global__ void a_sine(float* x, const float* alpha, u32 ch, u64 n) {
+  ITEM(i, n);
+  float al = alpha[i % ch], sn = sinf(al * x[i]);
+  x[i] += sn * sn / (al + 1e-9f);
+}
+
+// rows of scores, those of row `first` on, as the shares of a causal attention: a softmax of s f over the columns up to
+// the row's own, 0 after it. s [rows, len]. thread = row
+extern "C" __global__ void a_causal(float* s, float f, u32 len, u64 first, u64 rows) {
+  ITEM(r, rows);
+  float* v = s + r * len;
+  u64 last = first + r;
+  float top = -3.4e38f, sum = 0.0f;
+  for (u64 j = 0; j <= last; j++) top = fmaxf(top, v[j] * f);
+  for (u64 j = 0; j <= last; j++) sum += v[j] = expf(v[j] * f - top);
+  for (u64 j = 0; j < len; j++) v[j] = j <= last ? v[j] / sum : 0.0f;
 }
 
 // o = (o or 0) + x * f. item = value

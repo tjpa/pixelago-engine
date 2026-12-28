@@ -1353,6 +1353,14 @@ pub const IMAGE_EXTENSIONS: [&str; 15] = [
 pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "flac", "mp3", "ogg", "opus", "m4a"];
 pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "webm", "mov", "mkv", "avi"];
 
+/// The folder an input that names a sound lists: the sounds in the input folder, which its names are of.
+pub const SOUNDS: &str = "sounds";
+
+/// Whether an input's folder (`InputUi::folder`) is the input folder, whole or by one kind of file: not a models folder.
+pub fn in_input(folder: &str) -> bool {
+    folder == "input" || folder == SOUNDS
+}
+
 /// A file's kind by its extension: "image", "audio" or "video" (none: not a kind the input and output folders list).
 pub fn file_kind(name: &str) -> Option<&'static str> {
     let (stem, ext) = name.rsplit('/').next()?.rsplit_once('.')?;

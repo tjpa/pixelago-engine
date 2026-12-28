@@ -79,6 +79,8 @@ pub const PORT_LTX_AUDIO_VAE: u32 = 57;
 pub const PORT_LTX_LATENT_UPSCALER: u32 = 58;
 /// a latent upscaler whose family is not known yet (as the "any" ports above)
 pub const PORT_ANY_LATENT_UPSCALER: u32 = 59;
+/// a sound's samples: every family's
+pub const PORT_AUDIO: u32 = 60;
 
 /// The generic loaders: (type, its file input's part, output name, unresolved port).
 pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 4] = [
@@ -903,7 +905,10 @@ pub const H3_REFERENCES: [&str; 9] = [
     "image", "image_2", "image_3", "image_4", "image_5", "image_6", "image_7", "image_8", "image_9",
 ];
 
-/// Encode H3 references: a video's prompt with the pictures it names, for MiniMax-H3's ref2va model.
+/// Encode H3 references' sounds, in the order the prompt counts them.
+pub const H3_SOUNDS: [&str; 3] = ["audio", "audio_2", "audio_3"];
+
+/// Encode H3 references: a video's prompt with the pictures and sounds it names, for MiniMax-H3's ref2va model.
 fn h3_references_node() -> Kind {
     let p = &H3V_PORTS;
     let mut inputs = vec![
@@ -915,10 +920,10 @@ fn h3_references_node() -> Kind {
         ("vae", wire(p.vae)),
         ("image_size", Spec::Enum { n: 2 }),
     ];
-    inputs.extend(H3_REFERENCES.iter().enumerate().map(|(i, name)| {
-        let port = PORT_IMAGE;
-        (*name, Spec::Wire { port, required: i == 0 })
-    }));
+    let optional = |port| Spec::Wire { port, required: false };
+    inputs.extend(H3_REFERENCES.iter().map(|name| (*name, optional(PORT_IMAGE))));
+    inputs.push(("audio_vae", optional(PORT_H3_AUDIO_VAE)));
+    inputs.extend(H3_SOUNDS.iter().map(|name| (*name, optional(PORT_AUDIO))));
     kind("EncodeH3References", inputs, vec![("conditioning", p.conditioning)])
 }
 
@@ -1220,6 +1225,12 @@ pub fn catalog() -> Vec<Kind> {
     }
     // (MiniMax-H3's references: after the rest, so their types keep their places)
     v.push(h3_references_node());
+    // (a WAV file under the input folder)
+    v.push(kind(
+        "LoadAudio",
+        vec![("sound", Spec::Text)],
+        vec![("audio", PORT_AUDIO)],
+    ));
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1501,7 +1512,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeH3References" => (
             "Encode H3 references",
             "Conditioning",
-            "A video's prompt with up to nine images it refers to: a person, a thing, a place or a style to keep. Name each in the prompt by its number, such as <Picture 1>. For MiniMax-H3's ref2va model.",
+            "A video's prompt with up to nine images and three sounds it refers to: a person, a thing, a place or a style to keep, a voice or music. Name each in the prompt by its number, such as <Picture 1> or <Audio 1>. For MiniMax-H3's ref2va model.",
         ),
         "EmptyVideoLatent" => (
             "Empty video latent",
@@ -1644,6 +1655,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Image",
             "An image from the input folder: PNG, JPEG, WebP, TIFF, QOI, GIF, BMP, TGA or PNM. Its mask is the image's transparent part, for inpainting: paint one with Paint mask.",
         ),
+        "LoadAudio" => ("Load audio", "Video", "A sound from the input folder: a WAV file."),
         "SaveImage" => (
             "Save image",
             "Image",
@@ -1776,6 +1788,7 @@ const PALETTE_ORDER: &[&str] = &[
     "SaveImage",
     "CompareImages",
     // Video
+    "LoadAudio",
     "DecodeVideo",
     "GetVideoFrame",
     "SaveVideo",
@@ -1809,7 +1822,7 @@ pub fn type_kind(name: &str) -> &'static str {
         "EmptyLatent" | "EmptyVideoLatent" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" | "UpscaleVideoLatent" => "sampling",
-        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" => "image",
+        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" | "LoadAudio" => "image",
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
         "SeedVR2Preprocess" | "SeedVR2PostProcess" | "PreserveUnchanged" => "image",
@@ -1889,6 +1902,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.folder = Some("input".into());
             u.image = true;
         }
+        ("LoadAudio", "sound") => u.folder = Some(pixelago_protocol::SOUNDS.into()),
         ("EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References", "prompt") => {
             u.multiline = true;
             if input_is_wired_twin(kind) {
@@ -1914,9 +1928,24 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             let n = H3_REFERENCES.iter().position(|i| *i == image).unwrap_or(0) + 1;
             u.label = Some(format!("picture {n}"));
             u.help = Some(match n {
-                1 => "Named <Picture 1> in the prompt.".into(),
+                1 => "Optional. Named <Picture 1> in the prompt.".into(),
                 _ => format!(
                     "Optional. Named <Picture {n}> in the prompt, when every place before it is wired: pictures are counted as they are wired."
+                ),
+            });
+        }
+        ("EncodeH3References", "audio_vae") => {
+            u.label = Some("audio VAE".into());
+            u.help = Some("Needed with a sound.".into());
+            u.needed_with = H3_SOUNDS.map(String::from).to_vec();
+        }
+        ("EncodeH3References", sound) if H3_SOUNDS.contains(&sound) => {
+            let n = H3_SOUNDS.iter().position(|i| *i == sound).unwrap_or(0) + 1;
+            u.label = Some(format!("sound {n}"));
+            u.help = Some(match n {
+                1 => "Optional. Named <Audio 1> in the prompt. It is taken whole, and a long one makes every step slower.".into(),
+                _ => format!(
+                    "Optional. Named <Audio {n}> in the prompt, when every place before it is wired: sounds are counted as they are wired."
                 ),
             });
         }
