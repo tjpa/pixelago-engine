@@ -369,6 +369,8 @@ pub struct Executor {
     resident: Vec<ModelName>,
     /// the residents held in part, and the MB of each held (the plan's `parts`)
     parts: Vec<(ModelName, u32)>,
+    /// the models held in part this job let go of when it was done with them, whatever its plan says of its end
+    let_go: Vec<ModelName>,
     /// The least a model is held in part (MiB); 0 holds none in part.
     part_floor_mb: u32,
     /// a node of the job running sent the resident models off the GPU to find memory
@@ -525,6 +527,7 @@ enum Op {
     SampleFLUX2Klein,
     EncodeTextMinimax,
     EncodeVideoMinimax,
+    EncodeH3References,
     LoraMinimaxVideo,
     EmptyLatentMinimax,
     SampleMinimax,
@@ -743,6 +746,7 @@ const OPS: &[(&str, Op)] = &[
     // (MiniMax-H3's video: its model loads as the image model does)
     ("LoadDiffusionModel·MiniMax-H3 Video", Op::LoadDiffusionModelMinimax),
     ("EncodeVideo·MiniMax-H3 Video", Op::EncodeVideoMinimax),
+    ("EncodeH3References", Op::EncodeH3References),
     ("Lora·MiniMax-H3 Video", Op::LoraMinimaxVideo),
     ("LoadVAE·MiniMax-H3 Video", Op::LoadVAEMinimaxVideo),
     ("LoadVAE·MiniMax-H3 Audio", Op::LoadVAEMinimaxAudio),
@@ -766,6 +770,11 @@ const OPS: &[(&str, Op)] = &[
 /// The least MB worth holding a model in part (the plan's `part_floor_mb`): less saves too little of each pass's
 /// streaming to be worth evicting another model for.
 const PART_FLOOR_MB: u32 = 1024;
+
+/// The families whose steps compute faster than a slow disk gives their weights, as measured on a 12 GB card with 16 GB
+/// of RAM (docs/partial-residency.md). MiniMax-H3's do not: it reads while it computes, and a part of it on the GPU takes
+/// the room its attention runs fastest in.
+const WAITS_FOR_DISK: [&str; 1] = [crate::formats::LTX];
 
 /// MB a job's room on the GPU keeps past what its nodes were measured to need (`Executor::job_room`).
 const NEED_MARGIN_MB: u64 = 512;
@@ -824,6 +833,7 @@ impl Executor {
             cache: HashMap::new(),
             resident: Vec::new(),
             parts: Vec::new(),
+            let_go: vec![],
             part_floor_mb: 0,
             shed: false,
             release_te: false,
@@ -1110,6 +1120,16 @@ impl Executor {
                 n.output = true;
             }
         }
+        // (a diffusion model that host memory cannot hold is read from disk again at every step. Of one whose steps
+        // wait for that, as much as fits stays on the GPU: `WAITS_FOR_DISK`)
+        let host_mb = self.e.weights.host_room() >> 20;
+        let outgrows = nodes.iter().any(|n| {
+            let kind = self.kinds.get(n.ty as usize);
+            kind.is_some_and(|k| crate::nodes::loader_part(k.name) == Some(crate::formats::Part::DiffusionModel))
+                && kind.is_some_and(|k| crate::nodes::family(k.name).is_some_and(|f| WAITS_FOR_DISK.contains(&f)))
+                && n.weight_mb.iter().any(|mb| *mb as u64 > host_mb)
+        });
+        let part_floor_mb = if outgrows { PART_FLOOR_MB } else { self.part_floor_mb };
         let req = Request {
             types,
             nodes,
@@ -1117,7 +1137,7 @@ impl Executor {
             resident: self.resident.clone(),
             parts: self.parts.clone(),
             budget_mb: self.cfg.budget_mb,
-            part_floor_mb: self.part_floor_mb,
+            part_floor_mb,
             need_mb: vec![],
             stream_mb: 0,
             passes: vec![],
@@ -1225,7 +1245,8 @@ impl Executor {
         }
     }
 
-    /// Whether a model too big for the room left may be held in part, the rest streamed (off by default: on a
+    /// Whether any model too big for the room left may be held in part, the rest streamed. One of
+    /// `WAITS_FOR_DISK` that host memory cannot hold always may be; for the others it is off by default (on a
     /// 12 GB card it saved about 10 % of sampling, which is mostly compute there, and evicting the text encoder for
     /// the part cost a disk read of it every job where RAM had no room to copy it back; see
     /// docs/partial-residency.md).
@@ -1427,6 +1448,7 @@ impl Executor {
         let mut live = self.resident.clone();
         self.shed = false;
         self.released.clear();
+        self.let_go.clear();
         let r = self.steps(g, req, &plan, ev, stop, &mut live);
         if r.is_err() {
             // a node cut short may have kernels still queued: the job is over only when the GPU is free
@@ -1440,7 +1462,9 @@ impl Executor {
             self.resident = live;
         }
         let released = std::mem::take(&mut self.released);
-        self.resident.retain(|n| !released.iter().any(|k| n.is_of(k)));
+        let let_go = std::mem::take(&mut self.let_go);
+        self.resident
+            .retain(|n| !released.iter().any(|k| n.is_of(k)) && !let_go.contains(n));
         let resident = &self.resident;
         self.parts.retain(|(k, _)| resident.contains(k));
         r
@@ -1578,10 +1602,10 @@ impl Executor {
                         // out of GPU memory with models resident (a card too small for the plan's 3.5 GB of a node's
                         // temporaries, as a 1024 px image's encoding needs more): they leave the GPU, to stream their
                         // layers instead, and the node runs again (the same result, slower)
-                        Err(Error::OutOfMemory(_)) if !live.is_empty() => {
+                        Err(Error::OutOfMemory(why)) if !live.is_empty() => {
                             let _ = self.e.dev.synchronize();
                             crate::elog!(
-                                "pixelago-server: node {id}: the GPU's memory was full; the {} model(s) kept on it leave it (to stream instead), and the node runs again",
+                                "pixelago-server: node {id}: the GPU's memory was full ({why}); the {} model(s) kept on it leave it (to stream instead), and the node runs again",
                                 live.len()
                             );
                             for name in std::mem::take(live) {
@@ -1618,6 +1642,29 @@ impl Executor {
                         self.cache.insert(k.clone(), v.clone());
                     }
                     outs.insert(*node, v);
+                    // a model held in part that no later step passes through, when later ones have models of their own:
+                    // it leaves the GPU to them (a video's decoder, in what a part left it, had to work out of host
+                    // memory, which a model held in part has filled already)
+                    let later = |f: &dyn Fn(&ModelName) -> bool| {
+                        plan.steps[si + 1..].iter().any(|s| match s {
+                            Step::Run { mem, .. } => (mem.keep.iter().chain(&mem.load).chain(&mem.stream))
+                                .chain(mem.part.iter().map(|p| &p.0))
+                                .any(f),
+                            _ => false,
+                        })
+                    };
+                    let done: Vec<ModelName> = (self.parts.iter().map(|p| &p.0))
+                        .filter(|k| live.contains(k) && !later(&|n| n == *k) && later(&|_| true))
+                        .cloned()
+                        .collect();
+                    for name in done {
+                        self.evict(&name)?;
+                        live.retain(|k| *k != name);
+                        self.parts.retain(|(k, _)| *k != name);
+                        self.let_go.push(name);
+                        self.e.dev.synchronize()?;
+                        crate::device::trim_pool(&self.e.dev.ctx);
+                    }
                     // text encoders this step was the last to use: released
                     let done: Vec<usize> = last_use
                         .iter()

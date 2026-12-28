@@ -765,7 +765,8 @@ fn mem_window(
     }
 }
 
-/// After a step's models: its first streamed model that is not job-local is held in part instead, if the room left
+/// After a step's models, when it passes through them more than once (a part saves a single pass nothing): its first
+/// streamed model that is not job-local is held in part instead, if the room left
 /// once the residents no step of the job uses again (this one included) are evicted, less what later steps load
 /// (`later_loads`), is at least `floor` MB (and `floor` is not 0), less than the whole model, and no smaller than
 /// those residents in all once times the step's `passes`, and with room in `host` for their copies (as for a load):
@@ -795,7 +796,11 @@ fn mem_part(
     // (as for a load, the residents evicted no bigger in all than the part times the step's passes, what it saves;
     // and a part of all of it would be a load, which that rule refused)
     let whole = step.iter().find(|m| m.k == mem.stream[at]).map_or(0, |m| m.whole);
-    if floor == 0 || room < floor || room >= whole || used_mb(&spare) > room * passes || host.need(&spare) > host.left {
+    // (a part saves a single pass nothing)
+    if floor == 0 || passes < 2 {
+        return;
+    }
+    if room < floor || room >= whole || used_mb(&spare) > room * passes || host.need(&spare) > host.left {
         return;
     }
     host.take(&spare);
@@ -1110,6 +1115,7 @@ mod tests {
             ],
         );
         r.part_floor_mb = 10;
+        r.passes = vec![1, 1, 1, 2];
         let Answer::Plan(p) = plan(&r) else { panic!("refused") };
         let mems: Vec<&MemActions> = p
             .steps
@@ -1121,6 +1127,10 @@ mod tests {
         assert_eq!(big.evict.len(), 1);
         assert_eq!(p.parts.len(), 1);
         assert_eq!(p.resident.len(), 1);
+        r.passes = vec![];
+        let Answer::Plan(p) = plan(&r) else { panic!("refused") };
+        assert!(p.parts.is_empty(), "a single pass gains nothing from a part: {p:?}");
+        r.passes = vec![1, 1, 1, 2];
         r.part_floor_mb = 0;
         let Answer::Plan(p) = plan(&r) else { panic!("refused") };
         assert!(p.parts.is_empty() && p.resident.len() == 1, "{p:?}");
@@ -1165,6 +1175,7 @@ mod tests {
             ],
         );
         r.part_floor_mb = 10;
+        r.passes = vec![1, 1, 2, 1];
         let Answer::Plan(p) = plan(&r) else { panic!("refused") };
         let mems: Vec<&MemActions> = p
             .steps

@@ -83,7 +83,7 @@ Inputs marked ? are optional.
     with its own position.
 - **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
   running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
-  node says which. H3 has none yet: its text encoder has to see the picture too.
+  node says which. H3 has none yet, though its model can hold a picture at any frame.
 - **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
   has `width` and `height` as well.
 - **Get video frame** makes a still, or the first frame of a video that carries on from this one.
@@ -107,8 +107,8 @@ Inputs marked ? are optional.
 ### For one model only
 
 - **H3 references** (`EncodeH3References`): up to 9 images, 3 videos (each with its sound) and 3 sounds, which the
-  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Later: videos and sounds
-  need Load video and Load audio.
+  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Built for images (see
+  "Stage 6, as built"); videos and sounds need Load video and Load audio.
 - **LTX duration:** a small model that suggests a length for a prompt. Later.
 
 The `fl2va` and `ref2va` files cannot be told apart by their tensors. The engine cannot refuse the wrong one; the node's
@@ -386,6 +386,37 @@ there.
 - **The downloads** are listed, and all are gated: the app links them, and the person fetches them. The repository's
   listing hides its checksums, so the ones pinned are of the files as downloaded. There are three templates: text to
   video and image to video in two passes, and first and last frame in one.
+
+**A real 12 GB card.** The templates on an RTX 4070 with 16 GB of system memory and a SATA SSD, from a cold start, with
+the whole diffusion model streamed: 323 s for text to video (first pass 202 s, second 71 s), 321 s for image to video,
+258 s for a first and a last frame in one pass. They used at most 9.0 GB of the GPU and left 1.5 GB of system memory.
+The disk gives about 0.5 GB/s, and a step waits for it. With part of the model kept on the GPU
+(docs/partial-residency.md) the same runs take:
+
+| | Streamed whole | Part kept |
+| --- | --- | --- |
+| Text to video, cold | 323 s | 224 s |
+| Text to video, a second run | | 120 s |
+| Image to video, cold | 321 s | 227 s |
+| First and last frame, cold | 258 s | 184 s |
+
+The video and its sound are the same, byte for byte. At least 1.6 GB of system memory stays free.
+
+## Stage 6, as built
+
+**H3 reference images** (`EncodeH3References`). Each picture is scaled down to the video's area, or to 2048 pixels on its
+short side, and rounded to multiples of 32. The text encoder sees it, and the VAE's latent of it goes between the text
+and the sound with the held frames' trace of noise. Each takes one unit of time, and the video begins after them. On a
+small video (512 × 320, 22 frames) with two pictures, against a recording:
+
+| | Result |
+| --- | --- |
+| A picture's latent | 0.6–1.3 % |
+| What the vision tower sees | 0.8–1.1 % |
+| A call of the diffusion model | 3.4–7.2 % for the picture, 3.0–4.0 % for the sound; its own noise is 2.8–5.9 % |
+
+The template (two pictures, 20 steps, 1344 × 768, 5 s) takes 297 s from a cold start on the RTX 5090, 278 s of it
+sampling (the recording: 307 s). Two pictures at 2048 pixels make 60,000 rows a call, and run with 11.5 GB free.
 
 ## Not settled
 

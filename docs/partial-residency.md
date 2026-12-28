@@ -1,4 +1,4 @@
-# Partial residency (design, 2026-12-10; off by default) and per-step budgets (2026-12-11)
+# Partial residency (design, 2026-12-10; on only for LTX-2.5 where host memory cannot hold it) and per-step budgets (2026-12-11)
 
 "Why" describes the engine before either; the per-step budgets, at the end, are what the engine runs now.
 
@@ -218,3 +218,27 @@ Left: Decode tiles beside the resident diffusion model (1.9 s for Ideogram 4.6 a
 takes 0.67 s and needs about 350 MB more than is free). That is also why Klein's text to image is 0.2 s slower: its
 4 steps would rather stream than pay for the tiles. Holding the diffusion model in part for the decode would give the
 whole pass.
+
+## On for LTX-2.5 where host memory cannot hold it (2026-12-28)
+
+LTX-2.5's diffusion model is 22 GB. A machine with 16 GB of RAM reads what it has no room for from disk at every step,
+while the GPU has gigabytes free. So a job whose LTX-2.5 model is bigger than the host's room (`WeightStore::host_room`)
+may hold models in part whatever `hold_in_part` says. On the RTX 4070 with 16 GB of RAM and a SATA SSD (0.5 GB/s), cold:
+
+| | Streamed whole | Held in part |
+| --- | --- | --- |
+| LTX-2.5, first pass (8 steps) | 202 s | 115 to 133 s |
+| LTX-2.5, second pass (3 steps) | 71 s | 39 to 43 s |
+| MiniMax-H3 video (21 GB), 4 steps | 176 s | 204 s |
+
+MiniMax-H3 stays streamed: its steps compute for longer than the disk reads, the two run at once, and the part takes
+room its attention needs (`WAITS_FOR_DISK`). Two rules came with it:
+
+- **A step of one pass holds no part.** It would save nothing, and a text encoder's would stand in the sampler's way.
+  This is in the plan, its laws and its mutants.
+- **A part leaves the GPU after the job's last step that uses it,** if later steps have models. LTX-2.5's video decoder,
+  beside a 4 GB part, worked out of host memory instead.
+
+That decoder used to take the least it needs of host memory even when there was none to spare, and lock it: nearly 3 GB,
+which froze the 16 GB machine. It now lets go of copies of weights that their files still hold
+(`WeightStore::make_host_room`), and does not lock what would take the system below its reserve.

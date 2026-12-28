@@ -197,6 +197,9 @@ pub(super) struct Audio {
     pub out_b: Tensor,
 }
 
+/// The most rows of text the refiner's MLP takes at once.
+const REFINED: usize = 4096;
+
 /// Cloning shares the weights, not their residency (a clone is not resident).
 #[derive(Clone)]
 pub struct Sampler {
@@ -675,11 +678,9 @@ impl Sampler {
         }
         let xr = Tensor::alloc(dev, DType::F32, [t, d])?;
         bk::bias(e, &c, &self.cond_b, &xr, d as u32, 0, tt)?;
-        // the widest rows: the MLP's (the real model's 14336)
-        let act = Tensor::alloc(dev, DType::F32, [t, f.max(d).max(ao)])?;
-        let qh = Tensor::alloc(dev, DType::F32, [heads, t, HD])?;
-        let kh = Tensor::alloc(dev, DType::F32, [heads, t, HD])?;
-        let vh = Tensor::alloc(dev, DType::F32, [heads, t, HD])?;
+        drop(c);
+        // (what a step made is freed before the next: a prompt with large pictures is 14,000 rows, 1.6 GB in the MLP)
+        let act = Tensor::alloc(dev, DType::F32, [t, d.max(ao)])?;
         let attn = AttnOpts {
             scale: 1.0 / (HD as f32).sqrt(),
             kv_group: 1,
@@ -688,56 +689,57 @@ impl Sampler {
             int8_pv: false,
             keys: None,
         };
+        // (each weight leaves as soon as it is used: a block's four together are more than the least window that
+        // streamed weights pass through, and the next would wait for ever for room)
+        let used = |w: &Weight| if refiner_streams { e.weights.drop_gpu(w) } else { Ok(()) };
         for rb in &self.refiner {
             let a_d = act.prefix([t, d])?;
             bk::norm(e, &xr, &rb.n1, &self.zeros, &self.zeros2, &a_d, d as u32, tt, EPS, tt)?;
-            let c = ops::matmul(e, &a_d, &rb.w[0], Precision::F32)?;
-            bk::qk(
-                e,
-                &c,
-                &rb.qn,
-                &self.zinvf,
-                &qh,
-                nq as u32,
-                0,
-                tt,
-                tt,
-                gw,
-                EPS,
-                pstep,
-                heads as u32,
-                tt,
-            )?;
-            bk::qk(
-                e,
-                &c,
-                &rb.kn,
-                &self.zinvf,
-                &kh,
-                nq as u32,
-                ao as u32,
-                tt,
-                tt,
-                gw,
-                EPS,
-                pstep,
-                heads as u32,
-                tt,
-            )?;
-            bk::v(e, &c, &vh, nq as u32, 2 * ao as u32, tt, heads as u32, tt)?;
-            ops::attention_into(e, &qh, &kh, &vh, &act, OutLayout::rows(heads, HD), attn)?;
-            let c = ops::matmul(e, &act.prefix([t, ao])?, &rb.w[1], Precision::F32)?;
-            bk::res(e, &xr, &c, &self.ones, d as u32, tt, tt)?;
-            bk::norm(e, &xr, &rb.n2, &self.zeros, &self.zeros2, &a_d, d as u32, tt, EPS, tt)?;
-            let c = ops::matmul(e, &a_d, &rb.w[2], Precision::F32)?;
-            bk::swiglu(e, &c, &act, f as u32, tt)?;
-            let c = ops::matmul(e, &act.prefix([t, f])?, &rb.w[3], Precision::F32)?;
-            bk::res(e, &xr, &c, &self.ones, d as u32, tt, tt)?;
-            if refiner_streams {
-                for w in &rb.w {
-                    e.weights.drop_gpu(w)?;
+            {
+                let head = || Tensor::alloc(dev, DType::F32, [heads, t, HD]);
+                let (qh, kh, vh) = (head()?, head()?, head()?);
+                let c = ops::matmul(e, &a_d, &rb.w[0], Precision::F32)?;
+                used(&rb.w[0])?;
+                for (norm, out, at) in [(&rb.qn, &qh, 0), (&rb.kn, &kh, ao as u32)] {
+                    bk::qk(
+                        e,
+                        &c,
+                        norm,
+                        &self.zinvf,
+                        out,
+                        nq as u32,
+                        at,
+                        tt,
+                        tt,
+                        gw,
+                        EPS,
+                        pstep,
+                        heads as u32,
+                        tt,
+                    )?;
                 }
+                bk::v(e, &c, &vh, nq as u32, 2 * ao as u32, tt, heads as u32, tt)?;
+                drop(c);
+                ops::attention_into(e, &qh, &kh, &vh, &act, OutLayout::rows(heads, HD), attn)?;
             }
+            {
+                let c = ops::matmul(e, &act.prefix([t, ao])?, &rb.w[1], Precision::F32)?;
+                used(&rb.w[1])?;
+                bk::res(e, &xr, &c, &self.ones, d as u32, tt, tt)?;
+            }
+            bk::norm(e, &xr, &rb.n2, &self.zeros, &self.zeros2, &a_d, d as u32, tt, EPS, tt)?;
+            for at in (0..t).step_by(REFINED) {
+                let n = REFINED.min(t - at);
+                let nn = n as u32;
+                let gated = Tensor::alloc(dev, DType::F32, [n, f])?;
+                let c = ops::matmul(e, &a_d.slice0(at, n)?, &rb.w[2], Precision::F32)?;
+                bk::swiglu(e, &c, &gated, f as u32, nn)?;
+                drop(c);
+                let c = ops::matmul(e, &gated, &rb.w[3], Precision::F32)?;
+                bk::res(e, &xr.slice0(at, n)?, &c, &self.ones, d as u32, nn, nn)?;
+            }
+            used(&rb.w[2])?;
+            used(&rb.w[3])?;
         }
         let txt = Tensor::alloc(dev, DType::F32, [t, d])?;
         bk::norm(

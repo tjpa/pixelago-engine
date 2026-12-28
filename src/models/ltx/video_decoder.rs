@@ -191,7 +191,10 @@ impl Rows {
             gpu: Tensor::alloc(&e.dev, DType::F16, [on * frame, d])?,
             frame,
             ring: on,
-            host: (on < t).then(|| Pinned::zeros(t * frame * d)),
+            host: (on < t).then(|| {
+                let n = t * frame * d;
+                Pinned::zeros_as(n, 2 * n as u64 <= e.weights.host_free())
+            }),
         })
     }
 
@@ -745,7 +748,12 @@ impl VideoDecoder {
             Some(p) => p,
             None => {
                 let free = e.dev.available_memory()?.saturating_sub(window);
-                self.plan([t, h, w], free, e.weights.host_free())
+                let plan = |e: &Engine| self.plan([t, h, w], free, e.weights.host_free());
+                if plan(e).host {
+                    // (room for all the rows, of what copies of weights take there)
+                    e.weights.make_host_room((t * frame * s.d * 2) as u64)?;
+                }
+                plan(e)
             }
         };
         if plan.host || plan.frames < t {

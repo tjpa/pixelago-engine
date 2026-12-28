@@ -55,8 +55,16 @@ fn main() {
     };
     let sync = || e.dev.synchronize().unwrap();
     let up = |v: &[f32], s: &[usize]| Tensor::from_f32(&e.dev, s.to_vec(), v).unwrap();
-    let pictures = (0..2).take_while(|i| dir.join(format!("key{i}.f32")).exists()).count();
-    let (w, h) = (num("width"), num("height"));
+    let pictures = (0..9).take_while(|i| dir.join(format!("key{i}.f32")).exists()).count();
+    // (references have sizes of their own, held frames the video's)
+    let referred = m.get("ref_sizes").is_some();
+    let size = |i: usize| match m.get("ref_sizes") {
+        Some(s) => {
+            let side = |k: usize| s[i][k].as_u64().unwrap() as usize;
+            (side(0), side(1))
+        }
+        None => (num("width"), num("height")),
+    };
     // (the tag of a picture's rows, its opening and closing tokens among them, is 0)
     let mut spans: Vec<(usize, usize)> = vec![];
     if pictures > 0 {
@@ -73,7 +81,7 @@ fn main() {
         .map(|i| Held {
             // (two are the first and last frames; one alone is taken as the first)
             frame: if i == 0 { 0 } else { frames - 1 },
-            latent: up(&read(dir, &format!("key{i}")), &[24, 1, shape.h, shape.w]),
+            latent: up(&read(dir, &format!("key{i}")), &[24, 1, size(i).1 / 16, size(i).0 / 16]),
         })
         .collect();
     let mut text = pictures.gt(&0).then(|| read(dir, "cond"));
@@ -81,6 +89,7 @@ fn main() {
         let enc = FrameEncoder::load(&e, &a[3]).unwrap();
         for (i, k) in held.iter_mut().enumerate() {
             let t = Instant::now();
+            let (w, h) = size(i);
             let own = enc.encode(&e, &read(dir, &format!("pic{i}")), w, h).unwrap();
             println!(
                 "frame {i}'s latent: {:.3e} in {:.2} s",
@@ -99,6 +108,7 @@ fn main() {
         let tower = te.vision(&e).unwrap();
         let mut seen = vec![];
         for i in 0..pictures {
+            let (w, h) = size(i);
             let s = tower
                 .see(&e, &read(dir, &format!("pic{i}")), w, h, &mut |_, _| Ok(()))
                 .unwrap();
@@ -224,10 +234,15 @@ fn main() {
         }
         e.weights.ready().unwrap();
         let text = text.unwrap_or_else(|| read(dir, "cond"));
+        let refs = match referred {
+            true => held.drain(..).map(|k| k.latent).collect(),
+            false => vec![],
+        };
         let cond = Cond {
             text: up(&text, &[text.len() / 5120, 5120]),
             pictures: spans,
             held,
+            refs,
         };
         let refined = sm.refine(&e, &cond.text).unwrap();
         println!(

@@ -898,6 +898,30 @@ fn video_nodes(names: [&'static str; 3], p: &Ports, audio_vae: u32) -> Vec<Kind>
     ]
 }
 
+/// Encode H3 references' pictures, in the order the prompt counts them.
+pub const H3_REFERENCES: [&str; 9] = [
+    "image", "image_2", "image_3", "image_4", "image_5", "image_6", "image_7", "image_8", "image_9",
+];
+
+/// Encode H3 references: a video's prompt with the pictures it names, for MiniMax-H3's ref2va model.
+fn h3_references_node() -> Kind {
+    let p = &H3V_PORTS;
+    let mut inputs = vec![
+        ("text_encoder", wire(p.text_encoder)),
+        ("prompt", Spec::Text),
+        ("prompt_text", text_wire()),
+        // (the video's size, which the pictures' follows)
+        ("latent", wire(p.latent)),
+        ("vae", wire(p.vae)),
+        ("image_size", Spec::Enum { n: 2 }),
+    ];
+    inputs.extend(H3_REFERENCES.iter().enumerate().map(|(i, name)| {
+        let port = PORT_IMAGE;
+        (*name, Spec::Wire { port, required: i == 0 })
+    }));
+    kind("EncodeH3References", inputs, vec![("conditioning", p.conditioning)])
+}
+
 /// A Load latent upscaler, named `name`, giving `port`.
 fn latent_upscaler_loader(name: &'static str, port: u32) -> Kind {
     kind(name, vec![("file", Spec::Text)], vec![("latent_upscaler", port)])
@@ -1194,6 +1218,8 @@ pub fn catalog() -> Vec<Kind> {
     for (f, p) in [(LTX, PORT_LTX_VAE), (LTX_AUDIO, PORT_LTX_AUDIO_VAE)] {
         v.push(kind(r("LoadVAE", f), vec![("file", Spec::Text)], vec![("vae", p)]));
     }
+    // (MiniMax-H3's references: after the rest, so their types keep their places)
+    v.push(h3_references_node());
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1472,6 +1498,11 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Conditioning",
             "A video's prompt as conditioning, for the text encoder's model. Describe what happens and what is heard. It can take the image the video starts from, the one it ends on, or both.",
         ),
+        "EncodeH3References" => (
+            "Encode H3 references",
+            "Conditioning",
+            "A video's prompt with up to nine images it refers to: a person, a thing, a place or a style to keep. Name each in the prompt by its number, such as <Picture 1>. For MiniMax-H3's ref2va model.",
+        ),
         "EmptyVideoLatent" => (
             "Empty video latent",
             "Sampling",
@@ -1647,7 +1678,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "The image's size: sides a multiple of 16 (FLUX.2 Klein 4B); or an image's scaled to 1 megapixel, wired in (for an edit, as Encode edit scales it)."
         }
         "LoadDiffusionModel·MiniMax-H3 Video" => {
-            "MiniMax-H3's video model. A video from a prompt takes the fl2va file; the ref2va file is for references."
+            "MiniMax-H3's video model. A video from a prompt takes the fl2va file; Encode H3 references takes the ref2va file."
         }
         "EmptyVideoLatent·MiniMax-H3 Video" => {
             "The video's size and length: sides a multiple of 32, at 24 frames a second (MiniMax-H3). The length goes up to the next one the model makes, 0.7 seconds apart. It is trained on about 5 to 15 seconds."
@@ -1722,6 +1753,7 @@ const PALETTE_ORDER: &[&str] = &[
     "EncodeText",
     "EncodeEdit",
     "EncodeVideo",
+    "EncodeH3References",
     "FrameGuide",
     "ControlMOSS",
     "SeedVR2Conditioning",
@@ -1773,7 +1805,7 @@ pub fn palette_rank(name: &str) -> usize {
 pub fn type_kind(name: &str) -> &'static str {
     match generic(name) {
         n if loader_part(n).is_some() => "loader",
-        "EncodeText" | "EncodeEdit" | "EncodeVideo" | "FrameGuide" => "conditioning",
+        "EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References" | "FrameGuide" => "conditioning",
         "EmptyLatent" | "EmptyVideoLatent" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" | "UpscaleVideoLatent" => "sampling",
@@ -1789,7 +1821,10 @@ pub fn type_kind(name: &str) -> &'static str {
 
 /// Whether `kind` has a wired twin for its prompt (Encode text does; Encode edit does not).
 fn input_is_wired_twin(kind: &str) -> bool {
-    matches!(generic(kind), "EncodeText" | "EncodeEdit" | "EncodeVideo")
+    matches!(
+        generic(kind),
+        "EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References"
+    )
 }
 
 /// An input's hints.
@@ -1854,15 +1889,36 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.folder = Some("input".into());
             u.image = true;
         }
-        ("EncodeText" | "EncodeEdit" | "EncodeVideo", "prompt") => {
+        ("EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References", "prompt") => {
             u.multiline = true;
             if input_is_wired_twin(kind) {
                 u.unused_when = Some("prompt_text".into());
             }
         }
-        ("EncodeText" | "EncodeEdit" | "EncodeVideo", "prompt_text") => {
+        ("EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References", "prompt_text") => {
             u.label = Some("prompt (wired)".into());
             u.help = Some("Optional: a text wired in (Generate text's, say) is the prompt instead.".into());
+        }
+        ("EncodeH3References", "latent") => {
+            u.help = Some("The latent the sampler takes, for the video's size.".into());
+        }
+        ("EncodeH3References", "vae") => {
+            u.label = Some("video VAE".into());
+        }
+        ("EncodeH3References", "image_size") => {
+            u.label = Some("image size".into());
+            u.choices = vec!["as the video".into(), "large".into()];
+            u.help = Some("How large the images are taken; none is enlarged. as the video: at most as many pixels as a frame of the video. large: up to 2048 pixels on the short side, which keeps more detail and makes every step slower.".into());
+        }
+        ("EncodeH3References", image) if H3_REFERENCES.contains(&image) => {
+            let n = H3_REFERENCES.iter().position(|i| *i == image).unwrap_or(0) + 1;
+            u.label = Some(format!("picture {n}"));
+            u.help = Some(match n {
+                1 => "Named <Picture 1> in the prompt.".into(),
+                _ => format!(
+                    "Optional. Named <Picture {n}> in the prompt, when every place before it is wired: pictures are counted as they are wired."
+                ),
+            });
         }
         ("EncodeVideo", "first_frame") => {
             u.label = Some("first frame".into());

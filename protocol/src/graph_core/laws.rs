@@ -294,10 +294,10 @@ fn gen_requests(count: usize, seed: u64) -> Vec<CReq> {
                     .collect()
             };
             // (each node's passes through its models: one, or a sampler's steps)
-            let passes: Vec<u32> = if rng.chance(0.5) {
+            let passes: Vec<u32> = if rng.chance(0.3) {
                 vec![]
             } else {
-                nodes.iter().map(|_| rng.pick(&[0, 1, 1, 2, 12])).collect()
+                nodes.iter().map(|_| rng.pick(&[0, 1, 2, 2, 12])).collect()
             };
             let stream = if mem {
                 rng.pick(&[0, 0, 1, 3, 8])
@@ -402,6 +402,30 @@ fn gen_requests(count: usize, seed: u64) -> Vec<CReq> {
         .collect()
 }
 
+/// A case random requests seldom make: of 20 MB, 15 are held by a model the job is done with and 14 are for one it loads
+/// later, so a part of the model between them would be 6, which two passes do not make worth evicting 15 for.
+fn a_part_not_worth_its_evictions() -> CReq {
+    CReq {
+        types: mem_types(),
+        nodes: vec![
+            node(1, 0, vec![Arg::Text(1)], vec![15, 30, 14]),
+            node(2, 1, vec![wire(1, 0)], vec![0]),
+            node(3, 2, vec![wire(1, 1), wire(1, 1), wire(2, 0)], vec![0]),
+            node(4, 2, vec![wire(1, 2), wire(1, 2), wire(3, 0)], vec![0]),
+            node(5, 4, vec![wire(4, 0)], vec![]),
+        ],
+        cache: vec![],
+        resident: vec![],
+        parts: vec![],
+        budget: 20,
+        floor: 1,
+        needs: vec![],
+        stream: 0,
+        passes: vec![1, 1, 2, 1, 1],
+        host: u32::MAX,
+    }
+}
+
 fn requests() -> &'static [CReq] {
     static R: OnceLock<Vec<CReq>> = OnceLock::new();
     R.get_or_init(|| {
@@ -409,7 +433,9 @@ fn requests() -> &'static [CReq] {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(5000);
-        (1..=4).flat_map(|seed| gen_requests(count, seed)).collect()
+        let mut all: Vec<CReq> = (1..=4).flat_map(|seed| gen_requests(count, seed)).collect();
+        all.push(a_part_not_worth_its_evictions());
+        all
     })
 }
 
@@ -748,7 +774,8 @@ impl Copies {
 /// the passes; each model
 /// kept, loaded, streamed or held in part exactly once; evictions left over only for a part.
 ///
-/// Parts, judged on the step's end against the budget less the window: at most one, of a model the step needs, at
+/// Parts, judged on the step's end against the budget less the window: only for a step of more than one pass (without
+/// which there is none, whatever the room); at most one, of a model the step needs, at
 /// least `floor` (not 0) and less than the whole, taking all the room but what later steps load (the residents and
 /// those then fill that budget), with no resident left that the step may evict and no later step needs, those
 /// evicted for it no bigger in all than it times the passes; and with no part, the first shared model streamed held
@@ -837,7 +864,7 @@ fn replay_step(
     // the part, added last (it took the room the step's other models left)
     for (k, mb) in &mem.part {
         let mb = *mb as u64;
-        ok &= !has(&cur, k) && !local(k) && floor > 0 && mb >= floor && mb < mb_of(ns, k);
+        ok &= !has(&cur, k) && !local(k) && floor > 0 && passes > 1 && mb >= floor && mb < mb_of(ns, k);
         cur.push(M {
             k: k.clone(),
             mb,
@@ -864,6 +891,7 @@ fn replay_step(
             None => true,
             Some(k) => {
                 floor == 0
+                    || passes < 2
                     || room < floor
                     || room >= mb_of(ns, k)
                     || sum(&spare) > room * passes

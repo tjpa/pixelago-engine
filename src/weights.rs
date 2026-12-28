@@ -737,6 +737,41 @@ impl WeightStore {
         self.host_room().saturating_sub(used)
     }
 
+    /// Makes `bytes` of room in host memory (`host_free`), as far as it goes, by letting go of host copies of weights
+    /// whose files hold them and that no pass has fetched: the next fetch of each reads its file.
+    pub fn make_host_room(&self, bytes: u64) -> Result<()> {
+        if self.host_free() >= bytes {
+            return Ok(());
+        }
+        // (no copy from them under way)
+        self.ready()?;
+        let copies: Vec<usize> = {
+            let st = self.sh.st.lock().unwrap();
+            let lasts = |e: &Ent| e.live && e.parked && !e.fetched && !e.host.0.is_null();
+            (0..st.tab.len())
+                .filter(|&i| lasts(&st.tab[i]) && st.tab[i].origin.as_ref().is_some_and(|o| !o.own))
+                .collect()
+        };
+        for i in copies {
+            if self.host_free() >= bytes {
+                break;
+            }
+            let mut st = self.sh.st.lock().unwrap();
+            let e = &mut st.tab[i];
+            if e.fetched || e.host.0.is_null() {
+                continue;
+            }
+            host_free(e.host, e.bytes, e.pageable);
+            let b = e.bytes;
+            e.host = HostPtr(std::ptr::null_mut());
+            e.pageable = false;
+            e.empty = false;
+            e.src = e.origin.clone();
+            st.host_used -= b;
+        }
+        Ok(())
+    }
+
     /// Holds the next model made resident (`Residence::make_resident`) in part: the first of its weights (in the
     /// order its passes use them) that fit in `bytes`, the rest still streamed. None: whole.
     pub fn limit_next_hold(&self, bytes: Option<u64>) {

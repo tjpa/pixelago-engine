@@ -440,6 +440,7 @@ impl Node<'_> {
             Op::EncodeTextMinimax => self.encode_text_minimax(),
             Op::LoraMinimaxVideo => self.lora_minimax_video(),
             Op::EncodeVideoMinimax => self.encode_video_minimax(),
+            Op::EncodeH3References => self.encode_h3_references(),
             Op::EmptyLatentMinimax => self.empty_latent_minimax(),
             Op::SampleMinimax => self.sample_minimax(),
             Op::DecodeMinimax => self.decode_minimax(),
@@ -2295,6 +2296,59 @@ impl Node<'_> {
             let (text, spans) = te.encode_pictures(e, &ids, &seen)?;
             video::Cond::with_frames(text, &spans, held)
         };
+        Ok(vec![Value::VideoConditioning(Arc::new(cond))])
+    }
+
+    /// The prompt with the pictures it refers to, each at a size of its own: seen by the text encoder's vision tower
+    /// and encoded by the video VAE.
+    fn encode_h3_references(&mut self) -> Result<Vec<Value>> {
+        use crate::models::minimax::{frame_encoder::FrameEncoder, video};
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::TextEncoder(te)), Some(Value::VideoLatent(lat)), Some(Value::VideoVae(vae))) =
+            (a.wire("text_encoder")?, a.wire("latent")?, a.wire("vae")?)
+        else {
+            return Err(bad("Encode H3 references: missing inputs".into()));
+        };
+        let prompt = a.text_or("prompt")?;
+        let s = video::VideoShape::of_latent(&lat.video, &lat.audio)?;
+        let size = match a.choice("image_size")? {
+            0 => video::RefSize::Video,
+            _ => video::RefSize::Large,
+        };
+        let mut pictures = Vec::new();
+        for name in crate::nodes::H3_REFERENCES {
+            if let Some(Value::Image { rgb, w, h, .. }) = a.wire(name)? {
+                let (pw, ph) = (*w as usize, *h as usize);
+                let (w, h) = video::reference_size(pw, ph, size, s.w * s.h * 256);
+                pictures.push((crate::resize::to_canvas(rgb, pw, ph, w, h, false), w, h));
+            }
+        }
+        if let Some(n) = video::unknown_picture(&prompt, pictures.len()) {
+            (self.ev)(Event::Notice {
+                node: self.id,
+                text: format!(
+                    "The prompt names <Picture {n}>, but {} wired in. Pictures are counted as they are wired.",
+                    match pictures.len() {
+                        1 => "only one picture is".to_string(),
+                        k => format!("only {k} pictures are"),
+                    }
+                ),
+            });
+        }
+        // (one after the other, so only one of the tower and the encoder is on the GPU at a time)
+        let refs = {
+            let enc = FrameEncoder::load(e, &vae.path)?;
+            let encode = |(px, w, h): &(Vec<f32>, usize, usize)| enc.encode(e, px, *w, *h);
+            pictures.iter().map(encode).collect::<Result<Vec<_>>>()?
+        };
+        let seen = {
+            let tower = te.vision(e)?;
+            let see = |(px, w, h): &(Vec<f32>, usize, usize)| tower.see(e, px, *w, *h, &mut |_, _| Ok(()));
+            pictures.iter().map(see).collect::<Result<Vec<_>>>()?
+        };
+        let ids = video::prompt_ids(self.tok, &prompt, seen.len())?;
+        let (text, spans) = te.encode_pictures(e, &ids, &seen)?;
+        let cond = video::Cond::with_references(text, &spans, refs);
         Ok(vec![Value::VideoConditioning(Arc::new(cond))])
     }
 

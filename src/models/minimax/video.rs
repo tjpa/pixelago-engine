@@ -114,12 +114,14 @@ fn axis(n: usize, area: f64) -> impl Fn(usize) -> f64 {
 }
 
 /// A prompt for the video model: the text encoder's states, which of their rows are pictures (each one's first row and
-/// its rows, its opening and closing tokens among them), and the frames it holds.
+/// its rows, its opening and closing tokens among them), the frames it holds, and the latents of the pictures it refers
+/// to ([24, 1, h, w], each at a size of its own).
 #[derive(Clone)]
 pub struct Cond {
     pub text: Tensor,
     pub pictures: Vec<(usize, usize)>,
     pub held: Vec<Held>,
+    pub refs: Vec<Tensor>,
 }
 
 impl Cond {
@@ -128,6 +130,7 @@ impl Cond {
             text,
             pictures: vec![],
             held: vec![],
+            refs: vec![],
         }
     }
 
@@ -138,6 +141,16 @@ impl Cond {
             text,
             pictures: spans.iter().map(|&(at, n)| (at - 1, n + 2)).collect(),
             held,
+            refs: vec![],
+        }
+    }
+
+    /// `text` with a picture's rows at each of `spans` (as `with_frames` takes them) and the pictures' latents, in the
+    /// prompt's order.
+    pub fn with_references(text: Tensor, spans: &[(usize, usize)], refs: Vec<Tensor>) -> Cond {
+        Cond {
+            refs,
+            ..Cond::with_frames(text, spans, vec![])
         }
     }
 
@@ -185,11 +198,40 @@ pub struct Held {
     pub latent: Tensor,
 }
 
-/// A prompt ready for the calls of one sampling: its text refined, and its held frames as rows ([_, 96]).
+/// How large a reference picture is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefSize {
+    /// At most the video's area
+    Video,
+    /// At most 2048 pixels on its short side: more of its detail, and many more rows in every call
+    Large,
+}
+
+/// The size a reference picture of `w` x `h` is taken at for a video of `area` pixels: its own or smaller, its shape
+/// kept, but for the sides going to the nearest multiple of 32.
+pub fn reference_size(w: usize, h: usize, size: RefSize, area: usize) -> (usize, usize) {
+    let scale = match size {
+        RefSize::Video => (area as f64 / (w * h) as f64).sqrt(),
+        RefSize::Large => 2048.0 / w.min(h) as f64,
+    };
+    let side = |n: usize| ((n as f64 * scale.min(1.0) / 32.0).round_ties_even() as usize).max(1) * 32;
+    (side(w), side(h))
+}
+
+/// The first picture `prompt` names (`<Picture n>`) that is not one of its `pictures`.
+pub fn unknown_picture(prompt: &str, pictures: usize) -> Option<usize> {
+    (prompt.split("<Picture ").skip(1))
+        .filter_map(|rest| rest.split_once('>')?.0.parse().ok())
+        .find(|n| !(1..=pictures).contains(n))
+}
+
+/// A prompt ready for the calls of one sampling: its text refined, and its held frames and its references as rows
+/// ([_, 96]; a reference with its latent's height and width).
 pub struct Prompt {
     text: Tensor,
     pictures: Vec<(usize, usize)>,
     held: Vec<(usize, Tensor)>,
+    refs: Vec<([usize; 2], Tensor)>,
 }
 
 impl Prompt {
@@ -199,45 +241,56 @@ impl Prompt {
             text,
             pictures: vec![],
             held: vec![],
+            refs: vec![],
         }
     }
 
-    /// Its rows: the text's, and the held frames'.
+    /// The rows that are given, not made: the held frames', then the references'.
+    fn given(&self) -> impl Iterator<Item = &Tensor> {
+        (self.held.iter().map(|k| &k.1)).chain(self.refs.iter().map(|r| &r.1))
+    }
+
+    /// Its rows: the text's, and those given.
     fn rows(&self) -> [usize; 2] {
-        [self.text.shape.0[0], self.held.iter().map(|(_, r)| r.shape.0[0]).sum()]
+        [self.text.shape.0[0], self.given().map(|r| r.shape.0[0]).sum()]
     }
 }
 
-/// How much of a held frame's rows is noise, which is also the sigma they are given while the video's is higher.
+/// How much of a held frame's or a reference's rows is noise, which is also the sigma they are given while the video's is higher.
 const HELD: f32 = 1e-3;
 
-/// Every row's position (time, row, column): the text's at (row, 0, 0); then, all from the text's length on, the held
-/// frames' (each where its video frame is), the sound's (a latent frame a unit of time, an ear at each edge of the
-/// picture) and the video's (5/3 a video frame, a latent frame holding 1, 4, 4, 4 and 4 of them in turn).
-fn positions(text: usize, held: impl Iterator<Item = usize>, s: &VideoShape) -> Vec<f32> {
-    let (gh, gw) = (s.h / 2, s.w / 2);
-    let area = ((s.h * s.w) as f64).sqrt();
-    let (y, x) = (axis(gh, area), axis(gw, area));
+/// Every row's position (time, row, column): the text's at (row, 0, 0); then the references', a unit of time each; then,
+/// all from there on, the sound's (a latent frame a unit of time, an ear at each edge of the picture) and the video's
+/// (5/3 a video frame, a latent frame holding 1, 4, 4, 4 and 4 of them in turn). The held frames, each where its video
+/// frame is, have their rows before the references'. `refs` are the references' latent heights and widths.
+fn positions(text: usize, held: impl Iterator<Item = usize>, refs: &[[usize; 2]], s: &VideoShape) -> Vec<f32> {
     let mut pos = Vec::with_capacity(3 * (text + 2 * s.audio + s.video_rows()));
     for r in 0..text {
         pos.extend([r as f32, 0.0, 0.0]);
     }
-    let plane = |pos: &mut Vec<f32>, t: f64| {
-        for p in 0..gh * gw {
-            pos.extend([t as f32, y(p / gw) as f32, x(p % gw) as f32]);
+    let plane = |pos: &mut Vec<f32>, t: f64, [h, w]: [usize; 2]| {
+        let area = ((h * w) as f64).sqrt();
+        let (y, x) = (axis(h / 2, area), axis(w / 2, area));
+        for p in 0..(h / 2) * (w / 2) {
+            pos.extend([t as f32, y(p / (w / 2)) as f32, x(p % (w / 2)) as f32]);
         }
     };
+    let start = (text + refs.len()) as f64;
     for frame in held {
-        plane(&mut pos, text as f64 + 5.0 / 3.0 * frame as f64);
+        plane(&mut pos, start + 5.0 / 3.0 * frame as f64, [s.h, s.w]);
     }
-    for ear in [x(0), x(gw - 1)] {
+    for (i, size) in refs.iter().enumerate() {
+        plane(&mut pos, (text + i) as f64, *size);
+    }
+    let x = axis(s.w / 2, ((s.h * s.w) as f64).sqrt());
+    for ear in [x(0), x(s.w / 2 - 1)] {
         for t in 0..s.audio {
-            pos.extend([(text + t) as f32, 0.0, ear as f32]);
+            pos.extend([(start + t as f64) as f32, 0.0, ear as f32]);
         }
     }
-    let mut t = text as f64;
+    let mut t = start;
     for f in 0..s.frames {
-        plane(&mut pos, t);
+        plane(&mut pos, t, [s.h, s.w]);
         t += 5.0 / 3.0 * if f % 5 == 0 { 1.0 } else { 4.0 };
     }
     pos
@@ -288,9 +341,17 @@ impl Sampler {
         self.audio.is_some()
     }
 
-    /// `cond` ready for calls at `shape`: its text refined, its held frames with their trace of noise (`seed`'s, the
-    /// same for each).
+    /// `cond` ready for calls at `shape`: its text refined, its held frames and references with their trace of noise
+    /// (`seed`'s, begun again for each).
     pub fn video_prompt(&self, e: &Engine, cond: &Cond, shape: &VideoShape, seed: u64) -> Result<Prompt> {
+        let given = |latent: &Tensor, h: usize, w: usize| -> Result<Tensor> {
+            let rows = patchify(e, latent, [1, h, w])?;
+            let n = rows.numel();
+            let noise = Tensor::from_f32(&e.dev, rows.shape.clone(), &crate::torch_rng::randn(seed, n))?;
+            let mixed = Tensor::alloc(&e.dev, DType::F32, rows.shape.clone())?;
+            solvers::lincomb(e, &mixed, &[((1.0 - HELD) as f64, &rows), (HELD as f64, &noise)])?;
+            Ok(mixed)
+        };
         let mut held = Vec::with_capacity(cond.held.len());
         for k in &cond.held {
             ensure!(
@@ -300,17 +361,23 @@ impl Sampler {
                 shape.h,
                 shape.w
             );
-            let rows = patchify(e, &k.latent, [1, shape.h, shape.w])?;
-            let n = rows.numel();
-            let noise = Tensor::from_f32(&e.dev, rows.shape.clone(), &crate::torch_rng::randn(seed, n))?;
-            let mixed = Tensor::alloc(&e.dev, DType::F32, rows.shape.clone())?;
-            solvers::lincomb(e, &mixed, &[((1.0 - HELD) as f64, &rows), (HELD as f64, &noise)])?;
-            held.push((k.frame, mixed));
+            held.push((k.frame, given(&k.latent, shape.h, shape.w)?));
+        }
+        let mut refs = Vec::with_capacity(cond.refs.len());
+        for r in &cond.refs {
+            let [c, frames, h, w] = r.shape.dims4("a reference")?;
+            ensure!(
+                c == 24 && frames == 1 && h.is_multiple_of(2) && w.is_multiple_of(2),
+                "a reference picture's latent is {:?}",
+                r.shape
+            );
+            refs.push(([h, w], given(r, h, w)?));
         }
         Ok(Prompt {
             text: self.refine(e, &cond.text)?,
             pictures: cond.pictures.clone(),
             held,
+            refs,
         })
     }
 
@@ -408,9 +475,10 @@ impl Sampler {
             parts.push(part(t, k, 0, 2, 0));
         }
         parts.extend([part(t + k, a, 0, 1, 12 * d), part(t + k + a, v, 0, 0, 0)]);
+        let sizes: Vec<[usize; 2]> = prompt.refs.iter().map(|r| r.0).collect();
         let rows = Rows {
             parts,
-            pos: positions(t, prompt.held.iter().map(|h| h.0), &shape),
+            pos: positions(t, prompt.held.iter().map(|h| h.0), &sizes, &shape),
             chunk,
             heads: self.dims.heads.div_ceil(parts_of_heads),
         };
@@ -446,10 +514,10 @@ impl Run<'_> {
         let (h, wd, fr, at) = (s.h as u32, s.w as u32, s.frames as u32, s.audio as u32);
         let alloc = |n: usize, k: usize| Tensor::alloc(&e.dev, DType::F32, [n, k]);
 
-        // the rows: text, held frames, sound, video
+        // the rows: text, held frames, references, sound, video
         bk::bias(e, &self.prompt.text, &m.zeros, &w.x, d as u32, 0, t as u32)?;
         let mut to = t;
-        for (_, rows) in &self.prompt.held {
+        for rows in self.prompt.given() {
             let n = rows.shape.0[0];
             Sampler::project(e, rows, [n, 96, d], (&m.patch_w, &m.patch_b), &w.x, to)?;
             to += n;
@@ -688,6 +756,44 @@ mod tests {
         assert_eq!(crate::resize::to_canvas(&rgb, 4, 2, 4, 2, false).len(), 24);
         let wide = crate::resize::to_canvas(&rgb, 4, 2, 2, 2, false);
         assert!(wide[0] < 0.2 && wide[3] > 0.4, "{wide:?}");
+    }
+
+    /// A reference picture is never enlarged, and its sides are multiples of 32.
+    #[test]
+    fn a_reference_is_its_own_size_or_smaller() {
+        let area = 1344 * 768;
+        assert_eq!(reference_size(4000, 3000, RefSize::Video, area), (1184, 864));
+        assert_eq!(reference_size(4000, 3000, RefSize::Large, area), (2720, 2048));
+        assert_eq!(reference_size(500, 300, RefSize::Video, area), (512, 288));
+        assert_eq!(reference_size(500, 300, RefSize::Large, area), (512, 288));
+        assert_eq!(reference_size(10, 9000, RefSize::Large, area), (32, 8992));
+    }
+
+    #[test]
+    fn a_picture_the_prompt_names_and_has_not_is_found() {
+        assert_eq!(unknown_picture("the fox of <Picture 1> by <Picture 2>", 2), None);
+        assert_eq!(unknown_picture("the fox of <Picture 1> by <Picture 3>", 2), Some(3));
+        assert_eq!(unknown_picture("<Picture 0>", 2), Some(0));
+        assert_eq!(unknown_picture("<Picture one> and <Picture 4", 2), None);
+    }
+
+    /// References take a unit of time each before the video and its sound begin, and a held frame counts from there.
+    #[test]
+    fn the_video_begins_after_its_references() {
+        let s = VideoShape {
+            frames: 2,
+            h: 4,
+            w: 4,
+            audio: 3,
+        };
+        let pos = positions(5, [1].into_iter(), &[[2, 4], [4, 2]], &s);
+        let time: Vec<f32> = pos.chunks(3).map(|p| p[0]).collect();
+        let held = 7.0 + 5.0 / 3.0;
+        let mut want = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+        want.extend([held; 4]);
+        want.extend([5.0, 5.0, 6.0, 6.0, 7.0, 8.0, 9.0, 7.0, 8.0, 9.0]);
+        want.extend([[7.0; 4], [held; 4]].concat());
+        assert_eq!(time, want);
     }
 
     /// The sound's schedule: the same ends as the video's, less noise between.

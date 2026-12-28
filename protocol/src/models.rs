@@ -264,13 +264,22 @@ pub const FILES: &[(&str, &str, &[Download])] = &[
     (
         "LoadDiffusionModel",
         "MiniMax-H3 Video",
-        &[same(
-            MINIMAX_VIDEO,
-            "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-            "from a prompt or frames, pruned, int8",
-            20_970_379_616,
-            "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
-        )],
+        &[
+            same(
+                MINIMAX_VIDEO,
+                "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                "from a prompt or frames, pruned, int8",
+                20_970_379_616,
+                "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
+            ),
+            same(
+                MINIMAX_VIDEO,
+                "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                "from reference images, pruned, int8",
+                20_970_379_616,
+                "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779",
+            ),
+        ],
     ),
     (
         "Lora",

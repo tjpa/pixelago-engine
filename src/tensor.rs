@@ -431,9 +431,15 @@ pub struct Pinned<T: Copy + Default = f32> {
 impl<T: Copy + Default> Pinned<T> {
     /// `n` zeros.
     pub fn zeros(n: usize) -> Pinned<T> {
+        Pinned::zeros_as(n, true)
+    }
+
+    /// `n` zeros, locked in memory only if `lock`: what is not can be swapped out, so it cannot starve the system.
+    pub fn zeros_as(n: usize, lock: bool) -> Pinned<T> {
         let mut v = vec![T::default(); n];
         let bytes = std::mem::size_of_val(&v[..]);
-        let locked = n > 0
+        let locked = lock
+            && n > 0
             && unsafe { sys::cuMemHostRegister_v2(v.as_mut_ptr() as *mut _, bytes, 0) } == sys::CUresult::CUDA_SUCCESS;
         Pinned { v, locked }
     }
