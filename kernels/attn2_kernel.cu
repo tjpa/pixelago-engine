@@ -340,13 +340,14 @@ __device__ __forceinline__ void attn_body(const float* __restrict__ q, const __h
 }
 
 extern "C" __global__ void __launch_bounds__(256) attn_h0(const float* q, const __half* k16, const signed char* k8,
-    const float* kscale, const __half* vt16, float* o, int n, int npad, int ldo, int oo, float scale_log2, int gq) {
-  attn_body<0>(q, k16, k8, kscale, vt16, o, n, npad, ldo, oo, scale_log2, gq, n);
+    const float* kscale, const __half* vt16, float* o, int n, int npad, int ldo, int oo, float scale_log2, int gq,
+    int nq) {
+  attn_body<0>(q, k16, k8, kscale, vt16, o, n, npad, ldo, oo, scale_log2, gq, nq);
 }
 extern "C" __global__ void __launch_bounds__(256) attn_i8(const float* q, const signed char* qi8, const float* qscale,
     const signed char* k8, const float* kscale, const __half* vt16, float* o, int n, int npad, int ldo, int oo,
-    float scale_log2, int gq) {
-  attn_body<3>(q, nullptr, k8, kscale, vt16, o, n, npad, ldo, oo, scale_log2, gq, n, qi8, qscale);
+    float scale_log2, int gq, int nq) {
+  attn_body<3>(q, nullptr, k8, kscale, vt16, o, n, npad, ldo, oo, scale_log2, gq, nq, qi8, qscale);
 }
 
 // attn_i8v3 runs in its place; attn_i8v stays as the reference tests/attention.rs compares it with, bit for bit

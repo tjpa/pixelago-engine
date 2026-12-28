@@ -1,7 +1,8 @@
 // Fused attention, FlashAttention-2 style, head dimension HD (128: attn_f16, 64: attn_f16_64, 256: attn_f16_256):
 //   o[(h / hpg) * gstride + row * ldo + oo + (h % hpg) * HD + d]
 //     = sum_t softmax_t(scale * q[h, row] . k[h / gq, t]) * v[h / gq, t, d]
-// over all keys t, or (causal) t <= row. q, k, v: F32, head-major ([head][row][HD], head stride n * HD); k and v have
+// over all keys t, or (causal) t <= row. q, k, v: F32, head-major ([head][row][HD]), n rows a head of q and nk of k
+// and v; k and v have
 // heads / gq heads (grouped-query attention: gq query heads share one key/value head). Heads come in groups of hpg
 // whose outputs start gstride cells apart (the VAE's tiles); hpg = heads and gstride = 0 for one plain row-major output. A block takes 128 query rows of one head (8 warps,
 // 16 rows each) and walks the keys in tiles of 64. S = Q K^T and O += P V run on tensor cores (mma.sync m16n8k16, FP16
@@ -30,16 +31,16 @@ __device__ __forceinline__ void mma(float* c, const unsigned* a, unsigned b0, un
 template <int HD, int HV, int BN>
 __device__ __forceinline__ void attn_body(const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, float* __restrict__ o, int n, int ldo, int oo, float scale_log2, int gq, int causal,
-    int hpg, long long gstride, int kv_len) {
+    int hpg, long long gstride, int kv_len, int nk, int seg, float* part) {
   constexpr int KST = HD + 8, VST = BN + 8;
   __shared__ __align__(16) __half Ks[BN * KST];    // [key][d]
   __shared__ __align__(16) __half Vt[HV * VST];    // [d][key], V transposed (this block's HV columns)
   const int h = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const long long hs = (long long)n * HD;
+  const long long hs = (long long)n * HD, hk = (long long)nk * HD;
   const float* qh = q + h * hs;
-  const float* kh = k + (h / gq) * hs;
-  const int vz = blockIdx.z * HV;                   // this block's first output column
-  const float* vh = v + (h / gq) * hs;
+  const float* kh = k + (h / gq) * hk;
+  const int vz = 0;                                 // this block's first output column
+  const float* vh = v + (h / gq) * hk;
   const int r0 = blockIdx.x * BM + w * 16 + g, r1 = r0 + 8;   // this thread's two rows
 
   unsigned qa[HD / 16][4];                          // Q as A fragments, one per 16 columns
@@ -56,14 +57,16 @@ __device__ __forceinline__ void attn_body(const float* __restrict__ q, const flo
   float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.f, l1 = 0.f;
 
   // keys past kv_len (a padded prompt's padding) are masked; causal: also keys past the block's last row
-  const int kn = min(n, kv_len);
+  const int kn = min(nk, kv_len);
   const int kend = causal ? min(kn, blockIdx.x * BM + BM) : kn;
-  for (int k0 = 0; k0 < kend; k0 += BN) {
+  // (seg: this block takes only that many keys, from blockIdx.z * seg on, and leaves its parts for attn_join)
+  const int kfrom = seg ? blockIdx.z * seg : 0, kto = seg ? min(kend, kfrom + seg) : kend;
+  for (int k0 = kfrom; k0 < kto; k0 += BN) {
     __syncthreads();
     if (HV == HD) {
       for (int i = tid; i < BN * HD / 4; i += 256) {
         int row = i / (HD / 4), c = (i % (HD / 4)) * 4;
-        bool ok = k0 + row < n;
+        bool ok = k0 + row < nk;
         float4 kv = ok ? *(const float4*)(kh + (long long)(k0 + row) * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         float4 vv = ok ? *(const float4*)(vh + (long long)(k0 + row) * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         *(unsigned*)&Ks[row * KST + c] = pack(kv.x, kv.y);
@@ -76,13 +79,13 @@ __device__ __forceinline__ void attn_body(const float* __restrict__ q, const flo
     } else {
       for (int i = tid; i < BN * HD / 4; i += 256) {
         int row = i / (HD / 4), c = (i % (HD / 4)) * 4;
-        float4 kv = k0 + row < n ? *(const float4*)(kh + (long long)(k0 + row) * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 kv = k0 + row < nk ? *(const float4*)(kh + (long long)(k0 + row) * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         *(unsigned*)&Ks[row * KST + c] = pack(kv.x, kv.y);
         *(unsigned*)&Ks[row * KST + c + 2] = pack(kv.z, kv.w);
       }
       for (int i = tid; i < BN * HV / 4; i += 256) {
         int row = i / (HV / 4), c = (i % (HV / 4)) * 4;
-        float4 vv = k0 + row < n ? *(const float4*)(vh + (long long)(k0 + row) * HD + vz + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 vv = k0 + row < nk ? *(const float4*)(vh + (long long)(k0 + row) * HD + vz + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         Vt[(c + 0) * VST + row] = __float2half_rn(vv.x);
         Vt[(c + 1) * VST + row] = __float2half_rn(vv.y);
         Vt[(c + 2) * VST + row] = __float2half_rn(vv.z);
@@ -134,6 +137,21 @@ __device__ __forceinline__ void attn_body(const float* __restrict__ q, const flo
   }
   l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
   l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+  if (seg) {
+    // [head][row][segment][2 + HD]: the running maximum and sum, the sums of values
+    float* p0 = part + (((long long)h * n + r0) * gridDim.z + blockIdx.z) * (HD + 2);
+    float* p1 = part + (((long long)h * n + r1) * gridDim.z + blockIdx.z) * (HD + 2);
+    if (lane == 4 * g) {
+      if (r0 < n) { p0[0] = m0; p0[1] = l0; }
+      if (r1 < n) { p1[0] = m1; p1[1] = l1; }
+    }
+    for (int nb = 0; nb < HV / 8; nb++) {
+      int c = 2 + nb * 8 + 2 * t;
+      if (r0 < n) { p0[c] = acc[nb][0]; p0[c + 1] = acc[nb][1]; }
+      if (r1 < n) { p1[c] = acc[nb][2]; p1[c + 1] = acc[nb][3]; }
+    }
+    return;
+  }
   float i0 = 1.f / l0, i1 = 1.f / l1;
   float* og = o + (h / hpg) * gstride;
   for (int nb = 0; nb < HV / 8; nb++) {
@@ -145,18 +163,35 @@ __device__ __forceinline__ void attn_body(const float* __restrict__ q, const flo
 
 extern "C" __global__ void __launch_bounds__(256) attn_f16(const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, float* __restrict__ o, int n, int ldo, int oo, float scale_log2, int gq, int causal,
-    int hpg, long long gstride, int kv_len) {
-  attn_body<128, 128, 64>(q, k, v, o, n, ldo, oo, scale_log2, gq, causal, hpg, gstride, kv_len);
+    int hpg, long long gstride, int kv_len, int nk, int seg, float* part) {
+  attn_body<128, 128, 64>(q, k, v, o, n, ldo, oo, scale_log2, gq, causal, hpg, gstride, kv_len, nk, seg, part);
 }
 
 extern "C" __global__ void __launch_bounds__(256) attn_f16_64(const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, float* __restrict__ o, int n, int ldo, int oo, float scale_log2, int gq, int causal,
-    int hpg, long long gstride, int kv_len) {
-  attn_body<64, 64, 64>(q, k, v, o, n, ldo, oo, scale_log2, gq, causal, hpg, gstride, kv_len);
+    int hpg, long long gstride, int kv_len, int nk, int seg, float* part) {
+  attn_body<64, 64, 64>(q, k, v, o, n, ldo, oo, scale_log2, gq, causal, hpg, gstride, kv_len, nk, seg, part);
 }
 
 extern "C" __global__ void __launch_bounds__(256) attn_f16_256(const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, float* __restrict__ o, int n, int ldo, int oo, float scale_log2, int gq, int causal,
-    int hpg, long long gstride, int kv_len) {
-  attn_body<256, 256, 32>(q, k, v, o, n, ldo, oo, scale_log2, gq, causal, hpg, gstride, kv_len);
+    int hpg, long long gstride, int kv_len, int nk, int seg, float* part) {
+  attn_body<256, 256, 32>(q, k, v, o, n, ldo, oo, scale_log2, gq, causal, hpg, gstride, kv_len, nk, seg, part);
+}
+
+// The parts the segments of keys left (attn_body's seg), joined: a block a row and head, a thread a column.
+extern "C" __global__ void attn_join(const float* __restrict__ part, float* __restrict__ o, int n, int hd, int segs,
+    int ldo, int oo, int hpg, long long gstride) {
+  const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+  if (d >= hd) return;
+  const float* p = part + ((long long)h * n + r) * segs * (hd + 2);
+  float m = NEG_INF, l = 0.f, a = 0.f;
+  for (int s = 0; s < segs; s++) m = fmaxf(m, p[(long long)s * (hd + 2)]);
+  for (int s = 0; s < segs; s++) {
+    const float* q = p + (long long)s * (hd + 2);
+    float f = exp2f(q[0] - m);
+    l += q[1] * f;
+    a += q[2 + d] * f;
+  }
+  o[(h / hpg) * gstride + (long long)r * ldo + oo + (h % hpg) * hd + d] = a / l;
 }

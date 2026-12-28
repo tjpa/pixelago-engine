@@ -124,7 +124,8 @@ it matches the model's weights.
   Apache-2.0).
 - LTX-2.5 (`src/models/ltx/`): Lightricks (github.com/Lightricks/LTX-2, code Apache-2.0; weights LTX-2.x Community
   License Agreement). Its text encoder is a Gemma 4 12B (Google; `kernels/gemma4.cu`), whose layers follow the
-  published configuration and ComfyUI's implementation of them.
+  published configuration and ComfyUI's implementation of them. What its diffusion model computes (`kernels/ltx.cu`)
+  follows the authors' code.
 
 ## The language models
 

@@ -1,7 +1,7 @@
 //! Fused attention (FlashAttention-2 style): for every head h and row r,
 //!   o[h, r] = sum_t softmax_t(scale * q[h, r] . k[h / gq, t]) * v[h / gq, t]
-//! over all keys t, or t <= r when causal. q is [heads, n, hd], k and v [heads / gq, n, hd], all F32; hd is 64, 128 or
-//! 256.
+//! over all keys t, or t <= r when causal. q is [heads, n, hd], k and v [heads / gq, nk, hd], all F32; hd is 64, 128 or
+//! 256 (nk = n when causal or at 256).
 //! Products run on tensor cores in FP16 with FP32 accumulation, the softmax online in FP32.
 
 use crate::Engine;
@@ -95,6 +95,11 @@ const I8_SMEM: u32 = 2 * (64 * 144 + 128 * 72 * 2 + 64 * 4);
 // int8 P V: two stages of a 64-key int8 K tile, a 128 x 64 int8 V^T tile (rows of 80 bytes) and the 64 key scales
 const I8V_SMEM: u32 = 2 * (64 * 144 + 128 * 80 + 64 * 4);
 
+/// Blocks that fill a GPU (attn_f16_64 and its kin run about two on each of an RTX 5090's 170 processors), and the
+/// fewest keys worth a block of their own.
+const SEGMENTED: usize = 340;
+const SEGMENT: usize = 512;
+
 /// Attention into a new [n, heads * hd] matrix.
 pub fn attention(e: &Engine, q: &Tensor, k: &Tensor, v: &Tensor, opts: AttnOpts) -> Result<Tensor> {
     let [heads, n, hd] = q.shape.dims3("attention q")?;
@@ -124,12 +129,9 @@ pub fn attention_into(
         "attention: {heads} heads do not split into groups of {gq}"
     );
     let kvh = heads / gq;
-    // keys and values may have more tokens than the queries (references attended to) in the all-int8 path
+    // keys and values may be other rows than the queries (a prompt's, references'), more of them or fewer
     let nk = k.shape.0.get(1).copied().unwrap_or(0);
-    ensure!(
-        nk == n || (opts.int8_pv && nk > n),
-        "attention: {nk} keys for {n} queries (more keys only with int8_pv)"
-    );
+    ensure!(nk >= 1, "attention: no keys");
     ensure!(
         k.shape.0 == [kvh, nk, hd],
         "attention: k is {:?}, expected [{kvh}, {nk}, {hd}]",
@@ -165,7 +167,7 @@ pub fn attention_into(
     );
     // (the kernels take these as 32-bit ints)
     ensure!(
-        [n, layout.row_stride, layout.col_offset]
+        [n, nk, layout.row_stride, layout.col_offset]
             .iter()
             .all(|&x| x <= i32::MAX as usize),
         "attention: a size past 32 bits"
@@ -177,8 +179,8 @@ pub fn attention_into(
     let one_matrix = hd == 128 && !opts.causal && hpg == heads && layout.group_stride == 0 && opts.keys.is_none();
     let dev = &e.dev;
     ensure!(
-        nk == n || one_matrix,
-        "attention: more keys than queries needs hd 128, no causal mask and one output matrix"
+        nk == n || (!opts.causal && hd != 256),
+        "attention: {nk} keys for {n} queries (another number needs heads of 64 or 128 and no causal mask)"
     );
     if hd == 256 && !opts.causal && hpg == heads && layout.group_stride == 0 && opts.keys.is_none() {
         // K and V converted to FP16 once (V transposed), then tiles of 32 keys streamed in double-buffered; int8: Q
@@ -260,8 +262,8 @@ pub fn attention_into(
     }
     if one_matrix {
         // K and V converted to FP16 once (V transposed) into scratch, then tiles streamed in double-buffered
-        let npad = n.div_ceil(64) * 64;
-        let npi = npad as i32;
+        let npad = nk.div_ceil(64) * 64;
+        let (npi, nki) = (npad as i32, nk as i32);
         let k16 = Tensor::alloc(dev, DType::F16, [kvh, npad, 128])?;
         let vt16 = Tensor::alloc(dev, DType::F16, [kvh, 128, npad])?;
         let (k16p, vt16p) = (k16.ptr(), vt16.ptr());
@@ -272,7 +274,7 @@ pub fn attention_into(
             (npad as u32 / 64, kvh as u32, 1),
             256,
             0,
-            &mut [arg(&kp), arg(&vp), arg(&k16p), arg(&vt16p), arg(&ni), arg(&npi)],
+            &mut [arg(&kp), arg(&vp), arg(&k16p), arg(&vt16p), arg(&nki), arg(&npi)],
         )?;
         if opts.int8 {
             let k8 = Tensor::alloc(dev, DType::I8, [kvh, npad, 128])?;
@@ -288,7 +290,7 @@ pub fn attention_into(
                 (kvh as u32, 1, 1),
                 256,
                 0,
-                &mut [arg(&kp), arg(&meanp), arg(&ni)],
+                &mut [arg(&kp), arg(&meanp), arg(&nki)],
             )?;
             let kprep = dev.function(&ATTN2, "prep_k8r")?;
             launch(
@@ -297,7 +299,7 @@ pub fn attention_into(
                 (npad as u32 / 64, kvh as u32, 1),
                 256,
                 0,
-                &mut [arg(&kp), arg(&meanp), arg(&k8p), arg(&ksp), arg(&ni), arg(&npi)],
+                &mut [arg(&kp), arg(&meanp), arg(&k8p), arg(&ksp), arg(&nki), arg(&npi)],
             )?;
             let qprep = dev.function(&ATTN2, "prep_q8r")?;
             launch(
@@ -324,12 +326,13 @@ pub fn attention_into(
                     arg(&ksp),
                     arg(&vt16p),
                     arg(&op),
-                    arg(&ni),
+                    arg(&nki),
                     arg(&npi),
                     arg(&ldo),
                     arg(&oo),
                     arg(&scale_log2),
                     arg(&gqi),
+                    arg(&ni),
                 ],
             )?;
         } else {
@@ -349,30 +352,47 @@ pub fn attention_into(
                     arg(&nul),
                     arg(&vt16p),
                     arg(&op),
-                    arg(&ni),
+                    arg(&nki),
                     arg(&npi),
                     arg(&ldo),
                     arg(&oo),
                     arg(&scale_log2),
                     arg(&gqi),
+                    arg(&ni),
                 ],
             )?;
         }
     } else {
-        let (name, halves) = match hd {
-            128 => ("attn_f16", 1),
-            256 => ("attn_f16_256", 1),
-            _ => ("attn_f16_64", 1),
+        let name = match hd {
+            128 => "attn_f16",
+            256 => "attn_f16_256",
+            _ => "attn_f16_64",
         };
         let f = dev.function(&ATTN, name)?;
         let causal = opts.causal as i32;
         let hpgi = hpg as i32;
         let kv_len = opts.keys.map_or(nk, |k| k.min(nk)).max(1) as i32;
-        let gstride = layout.group_stride as i64;
+        let (gstride, nki) = (layout.group_stride as i64, nk as i32);
+        // few queries over many keys: too few blocks to fill the GPU, so each takes a segment of the keys
+        let segs = if opts.causal {
+            1
+        } else {
+            (SEGMENTED / (n.div_ceil(128) * heads)).min(nk / SEGMENT).max(1)
+        };
+        let part = (segs > 1)
+            .then(|| Tensor::alloc(dev, DType::F32, [heads, n, segs, hd + 2]))
+            .transpose()?;
+        // (whole tiles of keys, 32 or 64)
+        let seg = if segs > 1 {
+            (nk.div_ceil(segs).div_ceil(64) * 64) as i32
+        } else {
+            0
+        };
+        let partp = part.as_ref().map_or(0, |t| t.ptr());
         launch(
             dev,
             &f,
-            (n.div_ceil(128) as u32, heads as u32, halves),
+            (n.div_ceil(128) as u32, heads as u32, segs as u32),
             256,
             0,
             &mut [
@@ -389,8 +409,32 @@ pub fn attention_into(
                 arg(&hpgi),
                 arg(&gstride),
                 arg(&kv_len),
+                arg(&nki),
+                arg(&seg),
+                arg(&partp),
             ],
         )?;
+        if segs > 1 {
+            let (hdi, si) = (hd as i32, segs as i32);
+            launch(
+                dev,
+                &dev.function(&ATTN, "attn_join")?,
+                (n as u32, heads as u32, 1),
+                hd as u32,
+                0,
+                &mut [
+                    arg(&partp),
+                    arg(&op),
+                    arg(&ni),
+                    arg(&hdi),
+                    arg(&si),
+                    arg(&ldo),
+                    arg(&oo),
+                    arg(&hpgi),
+                    arg(&gstride),
+                ],
+            )?;
+        }
     }
     Ok(())
 }
@@ -404,7 +448,7 @@ enum I8vKernel {
 }
 
 /// Both products in int8 (`AttnOpts::int8_pv`) into `o` at `layout` (one matrix: all heads in one group): q
-/// [heads, n, 128], k and v [heads / kv_group, nk, 128] with nk >= n (the caller has checked the shapes).
+/// [heads, n, 128], k and v [heads / kv_group, nk, 128] (the caller has checked the shapes).
 fn int8_pv(
     e: &Engine,
     [q, k, v]: [&Tensor; 3],
@@ -679,6 +723,87 @@ mod tests {
             assert!(
                 rel < bound,
                 "{heads} heads (groups of {gq}), {n} rows, causal {causal}, int8 {int8}: rel L2 {rel:.2e}"
+            );
+        }
+    }
+
+    /// Another number of keys than of queries (a prompt's, or the other stream's of LTX-2.5), at heads of 64 and 128 in
+    /// each mode: exact attention within FP16's error, or int8's. Few queries over many keys take the keys in segments
+    /// (`SEGMENTED`), joined after.
+    #[test]
+    fn keys_need_not_be_as_many_as_queries() {
+        let Some(e) = crate::testing::engine() else { return };
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move |n: usize, amp: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * amp
+                })
+                .collect()
+        };
+        for (hd, heads, n, nk, mode) in [
+            (64, 3, 130, 517, AttnMode::Fp16),
+            (64, 2, 300, 70, AttnMode::Fp16),
+            (64, 2, 9, 3000, AttnMode::Fp16),
+            (64, 3, 126, 1101, AttnMode::Fp16),
+            (128, 3, 130, 517, AttnMode::Fp16),
+            (128, 2, 300, 70, AttnMode::Fp16),
+            (128, 3, 130, 517, AttnMode::Int8Qk),
+            (128, 2, 300, 70, AttnMode::Int8Qk),
+            (128, 3, 130, 517, AttnMode::Int8),
+            (128, 2, 300, 70, AttnMode::Int8),
+        ] {
+            let (q, k, v) = (
+                rand(heads * n * hd, 1.0),
+                rand(heads * nk * hd, 1.0),
+                rand(heads * nk * hd, 1.0),
+            );
+            let scale = 1.0 / (hd as f32).sqrt();
+            let opts = mode.apply(AttnOpts {
+                scale,
+                kv_group: 1,
+                causal: false,
+                int8: false,
+                int8_pv: false,
+                keys: None,
+            });
+            let o = attention(
+                &e,
+                &Tensor::from_f32(&e.dev, [heads, n, hd], &q).unwrap(),
+                &Tensor::from_f32(&e.dev, [heads, nk, hd], &k).unwrap(),
+                &Tensor::from_f32(&e.dev, [heads, nk, hd], &v).unwrap(),
+                opts,
+            )
+            .unwrap()
+            .to_f32()
+            .unwrap();
+            let (mut err, mut norm) = (0f64, 0f64);
+            for h in 0..heads {
+                for r in 0..n {
+                    let qr = &q[(h * n + r) * hd..][..hd];
+                    let key = |t: usize| (h * nk + t) * hd;
+                    let p: Vec<f64> = (0..nk)
+                        .map(|t| {
+                            let s: f64 = (qr.iter().zip(&k[key(t)..])).map(|(a, b)| *a as f64 * *b as f64).sum();
+                            (s * scale as f64).exp()
+                        })
+                        .collect();
+                    let z: f64 = p.iter().sum();
+                    for d in 0..hd {
+                        let want = (0..nk).map(|t| p[t] * v[key(t) + d] as f64).sum::<f64>() / z;
+                        err += (o[(r * heads + h) * hd + d] as f64 - want).powi(2);
+                        norm += want.powi(2);
+                    }
+                }
+            }
+            let rel = (err / norm).sqrt();
+            let bound = if mode == AttnMode::Fp16 { 2e-3 } else { 5e-2 };
+            assert!(
+                rel < bound,
+                "hd {hd}, {n} queries, {nk} keys, {mode:?}: rel L2 {rel:.2e}"
             );
         }
     }

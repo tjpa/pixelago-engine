@@ -53,6 +53,7 @@ models!(
     minimax::video_vae::VideoVae,
     minimax::audio_vae::AudioVae,
     ltx::te::TextEncoder,
+    ltx::dit::Dit,
     moss::te::TextEncoder,
     moss::dit::Dit,
     flux2::dit::Dit,

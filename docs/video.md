@@ -317,6 +317,17 @@ there.
   Its file carries its tokenizer, so the engine builds none in. Against the same weights multiplied exactly in f32 it is
   1e-5 off after a layer and 4e-4 off in the features (`examples/ltx_te_check.rs`), for prompts of 23 and 1,369 tokens.
 - The padding the model was trained with is not run: it is masked, and RoPE only knows distances.
+- **The diffusion model** is built (`src/models/ltx/dit.rs`), not yet on a node: 48 blocks that carry a video stream and a
+  sound stream, and the two connectors that ready a prompt for them.
+  - Its two streams attend to each other from a snapshot taken before either is written, as the authors' code does.
+    Writing the video first moves the sound by about 5 %.
+  - The int8 file's velocity is 2.5e-2 to 3.4e-2 off the same file's run in f32 for the video, and 5e-3 to 8e-3 for the
+    sound, at three noise levels (`examples/ltx_dit_check.rs`). The bar against the authors' bf16 model is not measured:
+    it needs their 42 GB file.
+  - A call takes 0.32 s for 121 frames at 640×352 and 1.46 s at 1280×704, on 24 GB. With its weights streamed from host
+    memory, 1280×704 takes 1.51 s a call in 6.3 GiB. It has not been run on a smaller card.
+  - Held frames and guide pictures work. **Still to do:** a guide's strength below 1 must also weaken the attention
+    between the guide and the frames being made.
 
 ## Not settled
 
