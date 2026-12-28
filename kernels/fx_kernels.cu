@@ -210,22 +210,20 @@ extern "C" __global__ void __launch_bounds__(NT) fx_res(float* x, float* cc, flo
 }
 
 // qkv: one block of 128 threads a (row, head). q and k: dq, RMS-normalized over the head's 128 values (eps), times the
-// q / k norm weights, RoPE on dims 0..47 paired with 48..95 (positions: text rows (r, 0, 0), image rows (tt, row *
-// pstep, column * pstep) on a gw-wide grid; frequencies P[0..16)); v: dq. Head-major outputs [head][row][128].
-// p: nc, ao, s, tt, gw, eps, pstep, wsoff, qnoff, knoff, heads, f32
+// q / k norm weights, RoPE on dims 0..47 paired with 48..95 (each row's position, time, row and column, three floats at
+// xs[poff + 3 * row]; frequencies P[0..16)); v: dq. Head-major outputs [head][row][128]. The product may be of some of
+// the s rows only: cc's first is row r0 (xs is every row's); and the outputs of some of the heads: from head h0.
+// p: nc, ao, s, r0, poff, eps, h0, wsoff, qnoff, knoff, heads (made), f32
 extern "C" __global__ void __launch_bounds__(128) fx_qkv(float* cc, float* P, float* xs, float* qh, float* kh, float* vh, Px p) {
   __shared__ float y[128];
   __shared__ float red[4];
-  int r = blockIdx.x, hd = blockIdx.y, j = threadIdx.x;
-  int nc = p.v[0], ao = p.v[1], s = p.v[2], tt = p.v[3], gw = p.v[4], wsoff = p.v[7];
-  float eps = fb(p.v[5]), pstep = fb(p.v[6]), xsv = xs[r];
-  const unsigned* c = (const unsigned*)cc + (long long)r * nc;
-  long long ob = ((long long)hd * s + r) * 128;
-  bool img = r >= tt;
-  int pp = r - tt;
-  float pt = img ? (float)tt : (float)r;
-  float ph = img ? (float)(pp / gw) * pstep : 0.f;
-  float pw = img ? (float)(pp % gw) * pstep : 0.f;
+  int r = blockIdx.x + p.v[3], hd = blockIdx.y + p.v[6], j = threadIdx.x;
+  int nc = p.v[0], ao = p.v[1], s = p.v[2], wsoff = p.v[7];
+  float eps = fb(p.v[5]), xsv = xs[r];
+  const unsigned* c = (const unsigned*)cc + (long long)blockIdx.x * nc;
+  long long ob = ((long long)blockIdx.y * s + r) * 128;
+  const float* pos = xs + p.v[4] + (long long)r * 3;
+  float pt = pos[0], ph = pos[1], pw = pos[2];
   for (int w = 0; w < 2; w++) {
     int coff = w * ao, noff = w == 0 ? p.v[8] : p.v[9];
     float* o = w == 0 ? qh : kh;
@@ -311,23 +309,29 @@ extern "C" __global__ void __launch_bounds__(NT) fx_vnorm(float* x, float* P, fl
   for (int c = threadIdx.x; c < d; c += NT) out[(long long)r * d + c] = (xr[c] * inv) * P[woff + c];
 }
 
-// vqkv: one block of 64 threads a (row, head) of the VAE's attention (16 heads of 64, rows of 3,072: head h's q, k, v
+// vqkv: one block of 64 threads a (row, head) of a VAE's attention (nh heads of 64, rows of nh * 192: head h's q, k, v
 // at h * 192 + {0, 64, 128}). x = c + bias (P[boff + col]); q and k: x * inv (RMS over the head, eps), then RoPE on
-// the pairs (j, j + 16), angle 2 pi * id * invf[j mod 8] with id the token's row (j < 8) or column (j >= 8) on its
-// 16 x 16 tile grid mapped to (-1, 1), 0 for the register tokens (t >= 256); v: x. Outputs [tile * 16 + head][t][64].
-// p: eps, boff, ntok (261)
+// the pairs (j, j + 8 * axes), 8 pairs an axis, angle 2 pi * id * invf[j mod 8] with id the token's place along the
+// axis mapped to (-1, 1): its row and column on its 16 x 16 tile (an image's decoder, nt = 0: two axes), or its latent
+// frame of nt, then its row and column (a video's: three); 0 for the tokens past the grid (the registers); v: x.
+// Outputs [tile * nh + head][t][64]. p: eps, boff, ntok (tokens a tile, the registers with them), nh, nt
 extern "C" __global__ void __launch_bounds__(64) fx_vqkv(float* cc, float* P, float* invf, float* qh, float* kh, float* vh, Px p) {
   __shared__ float y[64];
   __shared__ float red[2];
-  int row = blockIdx.x, hd = blockIdx.y, j = threadIdx.x, ntok = p.v[2];
-  int tile = row / ntok, t = row % ntok;
+  int row = blockIdx.x, hd = blockIdx.y, j = threadIdx.x, ntok = p.v[2], nh = p.v[3], nt = p.v[4];
+  int tile = row / ntok, t = row % ntok, axes = nt ? 3 : 2, half = 8 * axes;
   float eps = fb(p.v[0]);
-  long long cb = (long long)row * 3072 + hd * 192;
+  long long cb = (long long)row * (nh * 192) + hd * 192;
   int bb = p.v[1] + hd * 192;
-  long long ob = (((long long)tile * 16 + hd) * ntok + t) * 64;
-  bool img = t < 256;
-  float idh = img ? (((float)(t / 16) + 0.5f) / 16.0f) * 2.0f - 1.0f : 0.f;
-  float idw = img ? (((float)(t % 16) + 0.5f) / 16.0f) * 2.0f - 1.0f : 0.f;
+  long long ob = (((long long)tile * nh + hd) * ntok + t) * 64;
+  bool img = t < (nt ? nt : 1) * 256;
+  float id = 0.f;
+  if (img && j < half) {
+    int axis = j / 8 + (nt ? 0 : 1);
+    if (axis == 0) id = (((float)(t / 256) + 0.5f) / (float)nt) * 2.0f - 1.0f;
+    else if (axis == 1) id = (((float)(t % 256 / 16) + 0.5f) / 16.0f) * 2.0f - 1.0f;
+    else id = (((float)(t % 16) + 0.5f) / 16.0f) * 2.0f - 1.0f;
+  }
   for (int part = 0; part < 2; part++) {
     float x = cc[cb + part * 64 + j] + P[bb + part * 64 + j];
     float v = x * x;
@@ -338,12 +342,12 @@ extern "C" __global__ void __launch_bounds__(64) fx_vqkv(float* cc, float* P, fl
     y[j] = x * inv;
     __syncthreads();
     float* o = part == 0 ? qh : kh;
-    if (j < 16) {
-      float ang = (6.2831855f * (j < 8 ? idh : idw)) * invf[j % 8];
-      float cs = cosf(ang), sn = sinf(ang), a = y[j], b = y[j + 16];
+    if (j < half) {
+      float ang = (6.2831855f * id) * invf[j % 8];
+      float cs = cosf(ang), sn = sinf(ang), a = y[j], b = y[j + half];
       o[ob + j] = a * cs - b * sn;
-      o[ob + j + 16] = b * cs + a * sn;
-    } else if (j >= 32) {
+      o[ob + j + half] = b * cs + a * sn;
+    } else if (j >= 2 * half) {
       o[ob + j] = y[j];
     }
     __syncthreads();
@@ -381,7 +385,7 @@ extern "C" __global__ void __launch_bounds__(NT) fx_bsw(float* cc, float* P, flo
 }
 
 // vblend (VAE): the tiles' ordered blend (a tiled decode's), all at once: one block a (channel, canvas row), each
-// pixel's value from the at most two tile rows and two tile columns over it, with the unfused operations exactly
+// pixel's value from the tile rows and tile columns over it (two at most, three on some sides), with the unfused operations exactly
 // (separate multiply and add, IEEE division), written to both band buffers (finalize reads either).
 // arrays: dt (tiles, [tile][3][256][256]), b0, b1, plan (ny, nx, ys[ny], xs[nx], yo[ny-1], xo[nx-1], in pixels)
 // p: w, h; rows: 3 * h
@@ -399,32 +403,35 @@ __device__ __forceinline__ float vb_tile(const float* dt, const unsigned* pl, in
   return d;
 }
 
-// band i's value at (y, x), given the band above's value there (used only in the vertical overlap)
+// band i's value at (y, x), given the bands' above it there (used only in its vertical overlap): the tiles over x
+// blended in order, each into those before it
 __device__ __forceinline__ float vb_band(const float* dt, const unsigned* pl, int i, int c, int y, int x, float vprev) {
   int ny = pl[0], nx = pl[1];
+  const unsigned* xs = pl + 2 + ny;
   int j = 0;
-  while (j + 1 < nx && (int)pl[2 + ny + j + 1] <= x) j++;
-  float t = vb_tile(dt, pl, i, j, c, y, x, vprev);
-  if (j > 0) {
-    int ox = pl[2 + ny + nx + (ny - 1) + j - 1], col = x - (int)pl[2 + ny + j];
+  while ((int)xs[j] + 256 <= x) j++;
+  float v = vb_tile(dt, pl, i, j, c, y, x, vprev);
+  for (j++; j < nx && (int)xs[j] <= x; j++) {
+    float t = vb_tile(dt, pl, i, j, c, y, x, vprev);
+    int ox = pl[2 + ny + nx + (ny - 1) + j - 1], col = x - (int)xs[j];
     if (col < ox) {
       float wx = __fdiv_rn((float)col, (float)ox);
-      float cv = vb_tile(dt, pl, i, j - 1, c, y, x, vprev);
-      return __fadd_rn(__fmul_rn(cv, __fsub_rn(1.0f, wx)), __fmul_rn(t, wx));
+      v = __fadd_rn(__fmul_rn(v, __fsub_rn(1.0f, wx)), __fmul_rn(t, wx));
+    } else {
+      v = t;
     }
   }
-  return t;
+  return v;
 }
 
 extern "C" __global__ void __launch_bounds__(NT) fx_vblend(float* dt, float* b0, float* b1, float* plan, float* a4, float* a5, Px p) {
   const unsigned* pl = (const unsigned*)plan;
   int w = p.v[0], h = p.v[1], c = blockIdx.x / h, y = blockIdx.x % h, ny = pl[0];
-  int i = 0;
-  while (i + 1 < ny && (int)pl[2 + i + 1] <= y) i++;
-  bool vert = i > 0 && y - (int)pl[2 + i] < (int)pl[2 + ny + pl[1] + i - 1];
+  int first = 0;
+  while ((int)pl[2 + first] + 256 <= y) first++;
   for (int x = threadIdx.x; x < w; x += NT) {
-    float vprev = vert ? vb_band(dt, pl, i - 1, c, y, x, 0.f) : 0.f;
-    float v = vb_band(dt, pl, i, c, y, x, vprev);
+    float v = vb_band(dt, pl, first, c, y, x, 0.f);
+    for (int i = first + 1; i < ny && (int)pl[2 + i] <= y; i++) v = vb_band(dt, pl, i, c, y, x, v);
     long long o = ((long long)c * h + y) * w + x;
     b0[o] = v; b1[o] = v;
   }

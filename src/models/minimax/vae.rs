@@ -35,7 +35,7 @@ const LAT_STAT_BITS: [u32; 48] = [
     0x404a6a43, 0x40120711, 0x402737dc,
 ];
 /// ImageNet's mean and std, the pixels' statistics.
-const IMG_STAT: [f32; 6] = [0.485, 0.456, 0.406, 0.229, 0.224, 0.225];
+pub(super) const IMG_STAT: [f32; 6] = [0.485, 0.456, 0.406, 0.229, 0.224, 0.225];
 
 /// The per-layer small tensors in P, for an MLP of width ff: (tag, cells, suffix after
 /// "decoder.transformer_blocks.<b>.").
@@ -358,7 +358,7 @@ impl Vae {
                 Fx::Vqkv,
                 [Some(&c), Some(p), Some(&self.invf), Some(&qh), Some(&kh), Some(&vh)],
                 ru,
-                &[eb, lo("bqkv"), ROWS_A_TILE as u32],
+                &[eb, lo("bqkv"), ROWS_A_TILE as u32, HEADS as u32, 0],
             )?;
             ops::attention_into(e, &qh, &kh, &vh, &a_d, layout, attn)?;
             let c = ops::matmul(e, &a_d, &wt[1], Precision::F32)?;

@@ -64,6 +64,11 @@ const MINIMAX: Repo = Repo {
     rev: "89c635085f539d03ad35485ed542c5a286e3c6d6",
     gated: false,
 };
+const MINIMAX_VIDEO: Repo = Repo {
+    name: "Comfy-Org/MiniMax-H3",
+    rev: "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e",
+    gated: false,
+};
 const QWEN35: Repo = Repo {
     name: "Comfy-Org/Qwen3.5",
     rev: "a3f61d217d07c6936174625ce5d06e6079e9393e",
@@ -247,6 +252,48 @@ pub const FILES: &[(&str, &str, &[Download])] = &[
             "fp16",
             1_168_505_312,
             "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af",
+        )],
+    ),
+    (
+        "LoadDiffusionModel",
+        "MiniMax-H3 Video",
+        &[same(
+            MINIMAX_VIDEO,
+            "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "from a prompt or frames, pruned, int8",
+            20_970_379_616,
+            "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
+        )],
+    ),
+    (
+        "LoadVAE",
+        "MiniMax-H3 Video",
+        &[
+            same(
+                MINIMAX_VIDEO,
+                "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                "int8",
+                2_811_065_184,
+                "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e",
+            ),
+            same(
+                MINIMAX_VIDEO,
+                "vae/minimax_h3_video_vae_fp16.safetensors",
+                "fp16",
+                5_207_808_496,
+                "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522",
+            ),
+        ],
+    ),
+    (
+        "LoadVAE",
+        "MiniMax-H3 Audio",
+        &[same(
+            MINIMAX_VIDEO,
+            "vae/minimax_h3_audio_vae_fp32.safetensors",
+            "fp32",
+            605_254_808,
+            "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
         )],
     ),
     (

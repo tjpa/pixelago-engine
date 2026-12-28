@@ -798,6 +798,11 @@ impl WeightStore {
         self.sh.st.lock().unwrap().window = bytes;
     }
 
+    /// The part of the budget kept for streamed layers.
+    pub fn window(&self) -> u64 {
+        self.sh.st.lock().unwrap().window
+    }
+
     /// GPU bytes of the budget no fetched copy holds, past the streaming window: what may still go on the GPU without
     /// crowding out the models the plan makes resident or the layers that stream.
     pub fn spare(&self) -> u64 {

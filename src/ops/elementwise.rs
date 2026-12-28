@@ -86,15 +86,24 @@ pub fn scale_cols_bf16(e: &Engine, x: &Tensor, s: &Tensor) -> Result<Tensor> {
 
 /// A dtype conversion: BF16 or F16 to F32 exactly, F32 to BF16 or F16 rounded to nearest even.
 pub fn cast(e: &Engine, a: &Tensor, to: DType) -> Result<Tensor> {
-    let kernel = match (a.dt, to) {
+    if a.dt == to {
+        return Ok(a.clone());
+    }
+    let o = Tensor::alloc(&e.dev, to, a.shape.clone())?;
+    cast_into(e, a, &o)?;
+    Ok(o)
+}
+
+/// `a` converted into `o`, as many values of another type.
+pub fn cast_into(e: &Engine, a: &Tensor, o: &Tensor) -> Result<()> {
+    ensure!(a.numel() == o.numel(), "cast: {:?} into {:?}", a.shape, o.shape);
+    let kernel = match (a.dt, o.dt) {
         (DType::BF16, DType::F32) => "bf16_to_f32",
         (DType::F32, DType::BF16) => "f32_to_bf16",
         (DType::F16, DType::F32) => "f16_to_f32",
         (DType::F32, DType::F16) => "f32_to_f16",
-        (x, y) if x == y => return Ok(a.clone()),
         (x, y) => return Err(crate::Error::Shape(format!("cast: {x:?} to {y:?} is not supported"))),
     };
-    let o = Tensor::alloc(&e.dev, to, a.shape.clone())?;
     let f = e.dev.function(&GENERIC, kernel)?;
     let (ap, op, n) = (a.ptr(), o.ptr(), a.numel() as u64);
     launch(
@@ -104,8 +113,7 @@ pub fn cast(e: &Engine, a: &Tensor, to: DType) -> Result<Tensor> {
         256,
         0,
         &mut [arg(&ap), arg(&op), arg(&n)],
-    )?;
-    Ok(o)
+    )
 }
 
 /// Copies `x` ([rows, w] F32) into columns `off`.. of `o` ([rows, wo] F32).

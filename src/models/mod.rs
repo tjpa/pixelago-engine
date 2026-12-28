@@ -49,6 +49,8 @@ models!(
     minimax::te::TextEncoder,
     minimax::sampler::Sampler,
     minimax::vae::Vae,
+    minimax::video_vae::VideoVae,
+    minimax::audio_vae::AudioVae,
     moss::te::TextEncoder,
     moss::dit::Dit,
     flux2::dit::Dit,

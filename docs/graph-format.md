@@ -128,7 +128,7 @@ Two things are not checked there:
 
 - **A number that is not whole** (2.5), or past ±2⁶³, makes the whole message unreadable: it is refused before the
   check, with a message that names no node.
-- **Rules within a node's own work** (MOSS sides a multiple of 16, MiniMax-H3 square) fail when the node runs,
+- **Rules within a node's own work** (MOSS sides a multiple of 16, MiniMax-H3 square, its video a multiple of 32) fail when the node runs,
   naming the node.
 
 How numbers reach the core: the core works on unsigned 32-bit numbers, so the host sends a range `lo..=hi` as

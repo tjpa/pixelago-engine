@@ -1,7 +1,8 @@
-# Video (design, 2026-12-27; stage 1 done)
+# Video (design, 2026-12-27; stages 1 and 2 built)
 
-Built so far: the video wire, Get video frame, Save video and protocol 25 (`src/video/`). No model makes a video yet, so
-the nodes for one family or another are not in the catalog; they come with their first model, in stage 2.
+Built so far: the video wire, Get video frame, Save video and protocol 25 (`src/video/`), and MiniMax-H3's video model
+from a prompt (`src/models/minimax/video.rs`, `video_vae.rs`, `audio_vae.rs`): Empty video latent, Encode video prompt,
+Decode video, and types of the loaders, Attention and Sample. [Stage 2](#stage-2-as-built) has the measurements.
 
 Two video models with sound, MiniMax-H3 (video) and LTX-2.5, on one set of nodes. H3 comes first. The nodes are designed
 against both, so that adding LTX-2.5 adds a family and no node a workflow has to be rebuilt around.
@@ -135,7 +136,8 @@ gets it from the video.
 
 ### Families and files
 
-- `formats.rs` refuses the H3 video model by its `audio_patch_proj`; that becomes the family `MiniMax-H3 Video`.
+- The H3 video model is told by its `audio_patch_proj`: the family `MiniMax-H3 Video`. Its audio VAE is a family of its
+  own, `MiniMax-H3 Audio`.
 - H3-Image's VAE and the *video* VAE have the same tensor names. They are told apart by width
   (`decoder.norm_out.weight`: 1024 for the image, 2048 for the video).
 - The LTX entries now listed as known but not run are for LTX-2's files. LTX-2.5's own rules wait for its files.
@@ -206,6 +208,41 @@ Each stage ends in something that runs.
   finish slowly, not fail.
 - Sound and picture together: a clip with a visible beat stays within one frame of its sound to the end.
 
+## Stage 2, as built
+
+Measured on an RTX 5090 with the int8 diffusion model and text encoder, at 1344 × 768 and 124 frames (5.17 s) unless
+said otherwise. The diffusion model is compared a call at a time with a recording of another implementation that runs
+the same int8 file.
+
+| | Result |
+| --- | --- |
+| Noise and sigmas | identical |
+| A call of the diffusion model | 1.4–1.6 % from the recording. An input changed by a thousandth moves the int8 model by 1.0 % |
+| Video VAE, fp16 file | 57.9 dB from the recording's frames |
+| Audio VAE | within 1e-5 |
+| 20 steps | 225 s (the recording: 272 s) |
+| Decoding, fp16 file | 12.6–12.9 s (the recording: 12.1–12.5 s) |
+| The template, from a cold start | 251 s: text 10 s, sampling 231 s, decoding with sound 9 s (int8 VAE), saving 0.4 s |
+
+The √2 bar is not measured: it needs the authors' bf16 file (40 GB).
+
+**Memory.** Attention's queries, keys and values are the largest buffers of a call: 4.3 GB for 5 s of video, 12.5 GB
+for 15 s. A call therefore attends the heads in as many parts as the free memory asks for (1 to 56), with the same
+result to the bit. A streamed call that still finds the GPU full runs again with more parts. With other programs holding
+the rest of the 5090's memory:
+
+| Free on the GPU | Video | Parts | A step |
+| --- | --- | --- | --- |
+| 29 GB | 5 s | 1 | 13 s |
+| 8.5 GB | 5 s | 2 | 14 s |
+| 6.9 GB | 5 s | 2, then 4 | 15 s |
+| 5.0 GB | 5 s | 14 | 24 s |
+| 11.3 GB | 15 s (362 frames) | 8 | 98 s |
+
+Each run was three steps (one at 15 s of video). The time is the whole node's over its steps, so it includes loading;
+over 20 steps the first row is 11 s. The 11.3 GB run also had its system memory held to about 12.5 GB. A real 12 GB
+card has not run it yet.
+
 ## Not settled
 
 - **LTX-2.5's files.** They are gated and have not been read here; the LTX column is from its published workflow and
@@ -215,8 +252,6 @@ Each stage ends in something that runs.
 - **LTX and still images.** Its published workflow compresses the first frame as video at a low quality before encoding
   it. NVENC would need a decoder beside it to do the same. Measure what leaving it out does, and whether JPEG does as
   well.
-- **H3's speed.** Attention over 37,000 tokens for 20 steps is far more than any image model here does. Measure in
-  stage 2, before choosing the template's default size.
 
 ## Decisions
 

@@ -440,6 +440,11 @@ impl Node<'_> {
             Op::EmptyLatentMinimax => self.empty_latent_minimax(),
             Op::SampleMinimax => self.sample_minimax(),
             Op::DecodeMinimax => self.decode_minimax(),
+            Op::LoadVAEMinimaxVideo => self.load_minimax_video_vae(),
+            Op::LoadVAEMinimaxAudio => self.load_minimax_audio_vae(),
+            Op::EmptyVideoLatentMinimax => self.empty_video_latent_minimax(),
+            Op::SampleMinimaxVideo => self.sample_minimax_video(),
+            Op::DecodeVideoMinimax => self.decode_video_minimax(),
             Op::SaveImage => self.save_image(saved),
             Op::CompareImages => self.compare_images(),
             Op::GetVideoFrame => self.get_video_frame(),
@@ -2206,6 +2211,128 @@ impl Node<'_> {
         };
         let (rgb, w, h) = vae.decode(self.e, lat)?;
         Ok(vec![image(rgb, w, h)])
+    }
+
+    // ---- MiniMax-H3's video ----
+
+    fn load_minimax_video_vae(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::VideoVae(Arc::new(
+            crate::models::minimax::video_vae::VideoVae::load(self.e, self.model_file("file")?, Residency::Park)?,
+        ))])
+    }
+
+    fn load_minimax_audio_vae(&mut self) -> Result<Vec<Value>> {
+        Ok(vec![Value::AudioVae(Arc::new(
+            crate::models::minimax::audio_vae::AudioVae::load(self.model_file("file")?)?,
+        ))])
+    }
+
+    fn empty_video_latent_minimax(&mut self) -> Result<Vec<Value>> {
+        use crate::models::minimax::video;
+        let (w, h) = (self.a.num("width")? as usize, self.a.num("height")? as usize);
+        if w % 32 != 0 || h % 32 != 0 {
+            return Err(bad(format!(
+                "Empty video latent: {w} x {h}; MiniMax-H3 takes sides that are multiples of 32"
+            )));
+        }
+        let frames = video::frames_for(self.a.num("seconds")? as usize);
+        let seconds = |n: usize| n as f64 / video::FPS as f64;
+        if !video::TRAINED.contains(&frames) {
+            (self.ev)(Event::Notice {
+                node: self.id,
+                text: format!(
+                    "MiniMax-H3 is trained on videos of about {:.0} to {:.0} seconds. This one is {:.2} seconds \
+                     ({frames} frames), so it may come out worse.",
+                    seconds(*video::TRAINED.start()),
+                    seconds(*video::TRAINED.end()),
+                    seconds(frames)
+                ),
+            });
+        }
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: format!("{frames} frames, {:.2} seconds", seconds(frames)),
+        });
+        let s = video::VideoShape::of(w, h, frames);
+        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+            video: Tensor::zeros(&self.e.dev, DType::F32, [24, s.frames, s.h, s.w])?,
+            audio: Tensor::zeros(&self.e.dev, DType::F32, [32, 2, s.audio])?,
+            frames,
+            fps: (video::FPS, 1),
+        }))])
+    }
+
+    fn sample_minimax_video(&mut self) -> Result<Vec<Value>> {
+        use crate::models::minimax::video;
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::Diffusion(dit)), Some(Value::Conditioning(pos)), Some(Value::VideoLatent(lat0))) =
+            (a.wire("diffusion_model")?, a.wire("positive")?, a.wire("latent")?)
+        else {
+            return Err(bad("Sample: missing inputs".into()));
+        };
+        let cfg = a.num("cfg")? as f32 / 100.0;
+        let neg = match a.wire("negative")? {
+            Some(Value::Conditioning(c)) if cfg != 1.0 => Some(dit.refine(e, c)?),
+            _ => None,
+        };
+        let shape = video::VideoShape::of_latent(&lat0.video, &lat0.audio)?;
+        let (kind, sig) = sampler_and_schedule(
+            a.choice("sampler")?,
+            a.choice("scheduler")?,
+            a.arg("denoise")?,
+            &video::SAMPLING,
+            Some(crate::formats::MINIMAX_VIDEO),
+            a.num("steps")? as usize,
+            0,
+        )?;
+        let seed = a.num("seed")? as u64;
+        let x = video::noise(e, &shape, seed)?;
+        if !start_latent(e, &x, &video::join(e, &lat0.video, &lat0.audio, &shape)?, &sig)? {
+            return Ok(vec![Value::VideoLatent(lat0.clone())]);
+        }
+        let g = video::Guidance {
+            cond: &dit.refine(e, pos)?,
+            uncond: neg.as_ref(),
+            cfg,
+        };
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        video::sample(e, dit, kind, &g, &shape, &x, &sig, seed, |k, of, p| {
+            step(ev, id, stop, k, of, p)
+        })?;
+        let (video, audio) = video::split(e, &x, &shape)?;
+        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+            video,
+            audio,
+            frames: lat0.frames,
+            fps: lat0.fps,
+        }))])
+    }
+
+    fn decode_video_minimax(&mut self) -> Result<Vec<Value>> {
+        let (a, e) = (&self.a, self.e);
+        let (Some(Value::VideoVae(vae)), Some(Value::VideoLatent(lat))) = (a.wire("vae")?, a.wire("latent")?) else {
+            return Err(bad("Decode video: missing inputs".into()));
+        };
+        // (the sound first: it takes seconds, so a GPU found too full for it has cost no frames)
+        let audio = match a.wire("audio_vae")? {
+            Some(Value::AudioVae(v)) => Some(Arc::new(crate::video::Audio {
+                rate: crate::models::minimax::audio_vae::RATE,
+                channels: v.decode(e, &lat.audio)?,
+            })),
+            _ => None,
+        };
+        let [_, _, h, w] = lat.video.shape.dims4("video latent")?;
+        let mut frames = crate::video::Frames::new(w as u32 * 16, h as u32 * 16);
+        let (id, stop, ev, of) = (self.id, self.stop, &mut *self.ev, lat.frames);
+        vae.decode(e, &lat.video, &mut |rgb| {
+            frames.push(rgb)?;
+            step(ev, id, stop, frames.len(), of, None)
+        })?;
+        Ok(vec![Value::Video(crate::video::Video {
+            frames: Arc::new(frames),
+            fps: lat.fps,
+            audio,
+        })])
     }
 
     // ---- MOSS-Image ----

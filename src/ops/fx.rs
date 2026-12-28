@@ -33,7 +33,7 @@ pub enum Fx {
     Sq = 3,
     /// gated residual, per-segment sums of squares: x, c, P, xs, m, ps
     Res = 4,
-    /// DiT q, k, v: dequantize, per-head RMS norm, 2D RoPE: c, P, xs, qh, kh, vh
+    /// DiT q, k, v: dequantize, per-head RMS norm, RoPE at the rows' positions: c, P, xs, qh, kh, vh
     Qkv = 5,
     /// text encoder q, k or v: dequantize, per-head norm, RoPE: c, P, xs, invf, o
     Tq = 6,
@@ -41,7 +41,7 @@ pub enum Fx {
     S2q = 7,
     /// VAE RMSNorm: x, P, out
     Vnorm = 8,
-    /// VAE q, k, v: bias, norms, 2D RoPE: c, P, invf, qh, kh, vh
+    /// VAE q, k, v: bias, norms, RoPE over the tile's grid: c, P, invf, qh, kh, vh
     Vqkv = 9,
     /// VAE bias, gated residual, optional RMSNorm: h, c, P, out
     Bresn = 10,
@@ -151,17 +151,18 @@ pub fn fx(e: &Engine, id: Fx, arrays: [Option<&Tensor>; 6], rows: u32, params: &
         Fx::Qkv => {
             need[0] = r * v[0];
             need[1] = max3(v[7] + 3 * v[1], v[8] + 128, v[9] + 128);
-            need[2] = r;
+            // (every row's scale, then the rows' positions at v[4])
+            need[2] = v[2].max(v[4] + 3 * v[2]);
             need[3] = v[10] * v[2] * 128;
             need[4] = need[3];
             need[5] = need[3];
             gy = v[10] as u32;
             block = 128;
-            if r > v[2] || v[10] * 128 > v[1] {
+            if v[3] + r > v[2] || (v[6] + v[10]) * 128 > v[1] {
                 return Err(bad("rows or heads out of range"));
             }
             // (v's columns are the third run of a row: after q's and k's)
-            if 2 * v[1] + v[10] * 128 > v[0] {
+            if 2 * v[1] + (v[6] + v[10]) * 128 > v[0] {
                 return Err(bad("the q, k and v columns do not fit a row"));
             }
         }
@@ -194,15 +195,15 @@ pub fn fx(e: &Engine, id: Fx, arrays: [Option<&Tensor>; 6], rows: u32, params: &
             need[2] = r * v[0];
         }
         Fx::Vqkv => {
-            need[0] = r * 3072;
-            need[1] = v[1] + 3072;
+            need[0] = r * v[3] * 192;
+            need[1] = v[1] + v[3] * 192;
             need[2] = 8;
-            need[3] = r * 1024;
+            need[3] = r * v[3] * 64;
             need[4] = need[3];
             need[5] = need[3];
-            gy = 16;
+            gy = v[3] as u32;
             block = 64;
-            if v[2] == 0 || !r.is_multiple_of(v[2]) {
+            if v[2] == 0 || v[3] == 0 || !r.is_multiple_of(v[2]) {
                 return Err(bad("rows not whole tiles"));
             }
         }

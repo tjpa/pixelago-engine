@@ -18,7 +18,7 @@ use crate::Engine;
 use crate::error::{Error, Result};
 use crate::graph::{Answer, Arg, Key, ModelName, Plan, Request, Step};
 use crate::models::flux2::vae::Vae as Flux2Vae;
-use crate::models::minimax::{sampler::Sampler, te::TextEncoder, vae::Vae};
+use crate::models::minimax::{audio_vae::AudioVae, sampler::Sampler, te::TextEncoder, vae::Vae, video_vae::VideoVae};
 use crate::models::{Model, moss};
 use crate::nodes::{Kind, catalog};
 use crate::tensor::Tensor;
@@ -81,6 +81,11 @@ pub enum Value {
     IdeogramDiffusion(Arc<crate::models::ideogram::dit::Dit>),
     /// Ideogram 4.6's text states (Qwen3-VL 8B's 13 tapped layers side by side), and its reference pictures' latents
     IdeogramConditioning(Arc<IdeogramCond>),
+    /// a video's latent and its sound's
+    VideoLatent(Arc<VideoLatent>),
+    /// MiniMax-H3's video VAE, and its sound's
+    VideoVae(Arc<VideoVae>),
+    AudioVae(Arc<AudioVae>),
     /// text on a wire (Generate text's answer)
     Text(Arc<String>),
     /// a language model that generates text, with its tokenizer
@@ -93,6 +98,15 @@ pub enum Value {
 pub struct Latent {
     pub t: Tensor,
     pub mask: Option<Arc<crate::mask::Mask>>,
+}
+
+/// A video's latent: the picture's and the sound's, denoised together, and the frames it decodes to with their rate.
+pub struct VideoLatent {
+    pub video: Tensor,
+    pub audio: Tensor,
+    pub frames: usize,
+    /// frames a second, as a fraction
+    pub fps: (u32, u32),
 }
 
 impl std::ops::Deref for Latent {
@@ -128,11 +142,14 @@ impl Value {
             Value::Qi21Diffusion(m) => m.as_ref(),
             Value::IdeogramDiffusion(m) => m.as_ref(),
             Value::LanguageModel(m) => &m.lm,
+            Value::VideoVae(m) => m.as_ref(),
+            Value::AudioVae(m) => m.as_ref(),
             Value::Conditioning(_)
             | Value::Latent(_)
             | Value::Mask(_)
             | Value::Image { .. }
             | Value::Video(_)
+            | Value::VideoLatent(_)
             | Value::MossConditioning(_)
             | Value::KleinConditioning(_)
             | Value::ZImageConditioning(_)
@@ -566,6 +583,11 @@ enum Op {
     EncodeEditIdeogram,
     EmptyLatentIdeogram,
     SampleIdeogram,
+    LoadVAEMinimaxVideo,
+    LoadVAEMinimaxAudio,
+    EmptyVideoLatentMinimax,
+    SampleMinimaxVideo,
+    DecodeVideoMinimax,
 }
 
 /// The node types the executor runs, by name (a family's types that run alike share an `Op`). Attention·<family>
@@ -688,6 +710,14 @@ const OPS: &[(&str, Op)] = &[
     ("EmptyLatent·Ideogram 4.6", Op::EmptyLatentIdeogram),
     ("Sample·Ideogram 4.6", Op::SampleIdeogram),
     ("PreserveUnchanged", Op::PreserveUnchanged),
+    // (MiniMax-H3's video: its model loads as the image model does, and its prompt is encoded as an image's)
+    ("LoadDiffusionModel·MiniMax-H3 Video", Op::LoadDiffusionModelMinimax),
+    ("EncodeVideo·MiniMax-H3 Video", Op::EncodeTextMinimax),
+    ("LoadVAE·MiniMax-H3 Video", Op::LoadVAEMinimaxVideo),
+    ("LoadVAE·MiniMax-H3 Audio", Op::LoadVAEMinimaxAudio),
+    ("EmptyVideoLatent·MiniMax-H3 Video", Op::EmptyVideoLatentMinimax),
+    ("Sample·MiniMax-H3 Video", Op::SampleMinimaxVideo),
+    ("DecodeVideo·MiniMax-H3 Video", Op::DecodeVideoMinimax),
 ];
 
 /// The least MB worth holding a model in part (the plan's `part_floor_mb`): less saves too little of each pass's

@@ -61,6 +61,14 @@ pub const PORT_IDEOGRAM_DIFFUSION: u32 = 44;
 pub const PORT_IDEOGRAM_CONDITIONING: u32 = 45;
 /// a decoded video, its frames and sound: every family's
 pub const PORT_VIDEO: u32 = 46;
+/// MiniMax-H3's video model (its text encoder is the image model's: PORT_TEXT_ENCODER)
+pub const PORT_H3V_DIFFUSION: u32 = 47;
+pub const PORT_H3V_CONDITIONING: u32 = 48;
+/// a video's latent and its sound's, on one wire
+pub const PORT_H3V_LATENT: u32 = 49;
+pub const PORT_H3V_VAE: u32 = 50;
+/// MiniMax-H3's audio VAE
+pub const PORT_H3_AUDIO_VAE: u32 = 51;
 
 /// The generic loaders: (type, its file input's part, output name, unresolved port).
 pub const LOADERS: [(&str, crate::formats::Part, &str, u32); 3] = [
@@ -266,6 +274,31 @@ pub const RESOLVED: &[Resolved] = &[
     Resolved::new("EncodeImageTiled·SeedVR2", "EncodeImageTiled", crate::formats::SEEDVR2),
     Resolved::new("Sample·SeedVR2", "Sample", crate::formats::SEEDVR2),
     Resolved::new("Attention·SeedVR2", "Attention", crate::formats::SEEDVR2),
+    // (video: MiniMax-H3's, whose text encoder is the image model's, and the VAE of its sound)
+    Resolved::new(
+        "LoadDiffusionModel·MiniMax-H3 Video",
+        "LoadDiffusionModel",
+        crate::formats::MINIMAX_VIDEO,
+    ),
+    Resolved::new("LoadVAE·MiniMax-H3 Video", "LoadVAE", crate::formats::MINIMAX_VIDEO),
+    Resolved::new("LoadVAE·MiniMax-H3 Audio", "LoadVAE", crate::formats::MINIMAX_AUDIO),
+    Resolved::new("Attention·MiniMax-H3 Video", "Attention", crate::formats::MINIMAX_VIDEO),
+    Resolved::new("Sample·MiniMax-H3 Video", "Sample", crate::formats::MINIMAX_VIDEO),
+    Resolved::new(
+        "EmptyVideoLatent·MiniMax-H3 Video",
+        "EmptyVideoLatent",
+        crate::formats::MINIMAX_VIDEO,
+    ),
+    Resolved::new(
+        "EncodeVideo·MiniMax-H3 Video",
+        "EncodeVideo",
+        crate::formats::MINIMAX_VIDEO,
+    ),
+    Resolved::new(
+        "DecodeVideo·MiniMax-H3 Video",
+        "DecodeVideo",
+        crate::formats::MINIMAX_VIDEO,
+    ),
 ];
 
 /// The Attention node's choices, in its order (the first its default): what each runs.
@@ -393,6 +426,13 @@ const MINIMAX_PORTS: Ports = Ports {
     vae: PORT_VAE,
     conditioning: PORT_CONDITIONING,
     latent: PORT_LATENT,
+};
+const H3V_PORTS: Ports = Ports {
+    text_encoder: PORT_TEXT_ENCODER,
+    diffusion: PORT_H3V_DIFFUSION,
+    vae: PORT_H3V_VAE,
+    conditioning: PORT_H3V_CONDITIONING,
+    latent: PORT_H3V_LATENT,
 };
 const MOSS_PORTS: Ports = Ports {
     text_encoder: PORT_MOSS_TEXT_ENCODER,
@@ -769,6 +809,42 @@ fn vae_nodes(names: [&'static str; 2], p: &Ports) -> Vec<Kind> {
     ]
 }
 
+/// A video family's own nodes, named `names`: Empty video latent, Encode video prompt and Decode video, whose sound's
+/// VAE comes in by `audio_vae`.
+fn video_nodes(names: [&'static str; 3], p: &Ports, audio_vae: u32) -> Vec<Kind> {
+    let optional = |port| Spec::Wire { port, required: false };
+    vec![
+        // (sides in pixels; the length in hundredths of a second, taken up to the model's own number of frames)
+        kind(
+            names[0],
+            vec![
+                ("width", Spec::Num { lo: 256, hi: 4096 }),
+                ("height", Spec::Num { lo: 256, hi: 4096 }),
+                ("seconds", Spec::Num { lo: 1, hi: 3000 }),
+            ],
+            vec![("latent", p.latent)],
+        ),
+        kind(
+            names[1],
+            vec![
+                ("text_encoder", wire(p.text_encoder)),
+                ("prompt", Spec::Text),
+                ("prompt_text", text_wire()),
+            ],
+            vec![("conditioning", p.conditioning)],
+        ),
+        kind(
+            names[2],
+            vec![
+                ("vae", wire(p.vae)),
+                ("latent", wire(p.latent)),
+                ("audio_vae", optional(audio_vae)),
+            ],
+            vec![("video", PORT_VIDEO)],
+        ),
+    ]
+}
+
 /// The catalog, in the order the core sees it (a node's type is its position here) and frontends list it: by
 /// palette category, in the order a workflow uses them (`palette_rank`), a generic node's resolved types after it.
 pub fn catalog() -> Vec<Kind> {
@@ -972,6 +1048,30 @@ pub fn catalog() -> Vec<Kind> {
         ],
         vec![("image", PORT_IMAGE)],
     ));
+    // (video: after the rest, so their types keep their places)
+    use crate::formats::{MINIMAX_AUDIO, MINIMAX_VIDEO};
+    let video = |f: &str| [r("EmptyVideoLatent", f), r("EncodeVideo", f), r("DecodeVideo", f)];
+    v.extend(video_nodes(
+        ["EmptyVideoLatent", "EncodeVideo", "DecodeVideo"],
+        &ANY_PORTS,
+        PORT_ANY_VAE,
+    ));
+    v.extend(model_nodes(
+        [
+            r("LoadDiffusionModel", MINIMAX_VIDEO),
+            "",
+            "",
+            "",
+            r("Sample", MINIMAX_VIDEO),
+        ],
+        &H3V_PORTS,
+        Settings::Guided,
+    ));
+    v.push(attention_node(r("Attention", MINIMAX_VIDEO), PORT_H3V_DIFFUSION));
+    v.extend(video_nodes(video(MINIMAX_VIDEO), &H3V_PORTS, PORT_H3_AUDIO_VAE));
+    for (f, p) in [(MINIMAX_VIDEO, PORT_H3V_VAE), (MINIMAX_AUDIO, PORT_H3_AUDIO_VAE)] {
+        v.push(kind(r("LoadVAE", f), vec![("file", Spec::Text)], vec![("vae", p)]));
+    }
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1218,7 +1318,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "LoadDiffusionModel" => (
             "Load diffusion model",
             "Models",
-            "The model that turns noise into an image. Wire it into Sample, or through a LoRA or Attention first.",
+            "The model that turns noise into an image or a video. Wire it into Sample, or through a LoRA or Attention first.",
         ),
         "LoadTextEncoder" => (
             "Load text encoder",
@@ -1243,7 +1343,22 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "Sample" => (
             "Sample",
             "Sampling",
-            "Noise to a latent image, guided by the prompt; its settings follow the model wired in.",
+            "Noise to a latent image or video, guided by the prompt; its settings follow the model wired in.",
+        ),
+        "EncodeVideo" => (
+            "Encode video prompt",
+            "Conditioning",
+            "A video's prompt as conditioning, for the text encoder's model. Describe what happens and what is heard.",
+        ),
+        "EmptyVideoLatent" => (
+            "Empty video latent",
+            "Sampling",
+            "The video's size and length, for the model of the sampler it feeds.",
+        ),
+        "DecodeVideo" => (
+            "Decode video",
+            "Video",
+            "A latent video to frames, with the video VAE, and its sound with the audio VAE. Without an audio VAE the video is silent.",
         ),
         "Decode" => (
             "Decode",
@@ -1394,6 +1509,15 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EmptyLatent·FLUX.2 Klein 4B" => {
             "The image's size: sides a multiple of 16 (FLUX.2 Klein 4B); or an image's scaled to 1 megapixel, wired in (for an edit, as Encode edit scales it)."
         }
+        "LoadDiffusionModel·MiniMax-H3 Video" => {
+            "MiniMax-H3's video model. A video from a prompt takes the fl2va file; the ref2va file is for references."
+        }
+        "EmptyVideoLatent·MiniMax-H3 Video" => {
+            "The video's size and length: sides a multiple of 32, at 24 frames a second (MiniMax-H3). The length goes up to the next one the model makes, 0.7 seconds apart. It is trained on about 5 to 15 seconds."
+        }
+        "Sample·MiniMax-H3 Video" => {
+            "Noise to a latent video and its sound (MiniMax-H3): 20 steps of res_multistep at CFG 1 with the simple scheduler."
+        }
         "Sample·MiniMax-H3" => "Six steps from noise to a latent image (MiniMax-H3).",
         "Sample·SeedVR2" => {
             "The image restored at its new size (SeedVR2): one step from noise, conditioned on the encoded image (SeedVR2 conditioning). Keep 1 step of euler at CFG 1 and denoise 1."
@@ -1447,10 +1571,12 @@ const PALETTE_ORDER: &[&str] = &[
     // Conditioning
     "EncodeText",
     "EncodeEdit",
+    "EncodeVideo",
     "ControlMOSS",
     "SeedVR2Conditioning",
     // Sampling
     "EmptyLatent",
+    "EmptyVideoLatent",
     "SetLatentNoiseMask",
     "Sample",
     "UpscaleLatent",
@@ -1466,6 +1592,7 @@ const PALETTE_ORDER: &[&str] = &[
     "SaveImage",
     "CompareImages",
     // Video
+    "DecodeVideo",
     "GetVideoFrame",
     "SaveVideo",
     // Upscale
@@ -1494,11 +1621,11 @@ pub fn palette_rank(name: &str) -> usize {
 pub fn type_kind(name: &str) -> &'static str {
     match generic(name) {
         n if loader_part(n).is_some() => "loader",
-        "EncodeText" | "EncodeEdit" => "conditioning",
-        "EmptyLatent" | "Sample" => "sampling",
+        "EncodeText" | "EncodeEdit" | "EncodeVideo" => "conditioning",
+        "EmptyLatent" | "EmptyVideoLatent" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" => "sampling",
-        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" => "image",
+        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" => "image",
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
         "SeedVR2Preprocess" | "SeedVR2PostProcess" | "PreserveUnchanged" => "image",
@@ -1510,7 +1637,7 @@ pub fn type_kind(name: &str) -> &'static str {
 
 /// Whether `kind` has a wired twin for its prompt (Encode text does; Encode edit does not).
 fn input_is_wired_twin(kind: &str) -> bool {
-    matches!(generic(kind), "EncodeText" | "EncodeEdit")
+    matches!(generic(kind), "EncodeText" | "EncodeEdit" | "EncodeVideo")
 }
 
 /// An input's hints.
@@ -1575,13 +1702,13 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.folder = Some("input".into());
             u.image = true;
         }
-        ("EncodeText" | "EncodeEdit", "prompt") => {
+        ("EncodeText" | "EncodeEdit" | "EncodeVideo", "prompt") => {
             u.multiline = true;
             if input_is_wired_twin(kind) {
                 u.unused_when = Some("prompt_text".into());
             }
         }
-        ("EncodeText" | "EncodeEdit", "prompt_text") => {
+        ("EncodeText" | "EncodeEdit" | "EncodeVideo", "prompt_text") => {
             u.label = Some("prompt (wired)".into());
             u.help = Some("Optional: a text wired in (Generate text's, say) is the prompt instead.".into());
         }
@@ -1763,6 +1890,20 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 u.unused_when = Some("image".into());
             }
         }
+        ("EmptyVideoLatent", "width" | "height") => {
+            u.default = num(if input == "width" { 1344 } else { 768 });
+            u.step = Some(32);
+        }
+        ("EmptyVideoLatent", "seconds") => {
+            u.default = num(500);
+            u.decimals = 2;
+            u.step = Some(50);
+        }
+        ("DecodeVideo", "vae") => u.label = Some("video VAE".into()),
+        ("DecodeVideo", "audio_vae") => {
+            u.label = Some("audio VAE".into());
+            u.help = Some("Optional: the sound's VAE. Without it the video is silent.".into());
+        }
         ("EmptyLatent", "image") => {
             u.help = Some(
                 "Optional: the size of this image instead of width and height (for an edit, the image being edited)."
@@ -1787,6 +1928,8 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 8
             } else if family == Some(crate::formats::IDEOGRAM) {
                 12
+            } else if family == Some(crate::formats::MINIMAX_VIDEO) {
+                20
             } else {
                 25
             })
@@ -1801,6 +1944,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                                 | crate::formats::KREA2
                                 | crate::formats::SEEDVR2
                                 | crate::formats::IDEOGRAM
+                                | crate::formats::MINIMAX_VIDEO
                         )
                     )
                 {
@@ -1829,8 +1973,8 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 .iter()
                 .map(|s| s.0.to_string())
                 .collect();
-            // (Z-Image: res_multistep)
-            if family == Some(crate::formats::ZIMAGE) {
+            // (Z-Image and MiniMax-H3's video: res_multistep)
+            if matches!(family, Some(crate::formats::ZIMAGE | crate::formats::MINIMAX_VIDEO)) {
                 u.default = u
                     .choices
                     .iter()

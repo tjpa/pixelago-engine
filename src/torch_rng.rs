@@ -256,8 +256,17 @@ pub fn randn(seed: u64, n: usize) -> Vec<f32> {
     randn_with(&TORCH_FUSE, seed, n)
 }
 
-fn randn_with(f: &Fuse, seed: u64, n: usize) -> Vec<f32> {
+/// Several `torch.randn` in a row, of `ns` values each, after one `torch.manual_seed(seed)`.
+pub fn randn_parts(seed: u64, ns: &[usize]) -> Vec<Vec<f32>> {
     let mut g = Mt19937::new(seed);
+    ns.iter().map(|n| randn_from(&TORCH_FUSE, &mut g, *n)).collect()
+}
+
+fn randn_with(f: &Fuse, seed: u64, n: usize) -> Vec<f32> {
+    randn_from(f, &mut Mt19937::new(seed), n)
+}
+
+fn randn_from(f: &Fuse, g: &mut Mt19937, n: usize) -> Vec<f32> {
     if n < 16 {
         let mut out = Vec::with_capacity(n);
         let mut cached: Option<f64> = None;

@@ -1,4 +1,4 @@
-//! The sampler: condition_proj and the two-block token refiner (bf16 weights widened to F32), then six Euler steps of
+//! The DiT, and the image model's sampler (the video model's calls: video.rs): condition_proj and the two-block token refiner (bf16 weights widened to F32), then six Euler steps of
 //! the diffusion transformer (50 blocks) on the PDD sigma grid, each step ending with the final norm, adaLN and the
 //! step's PDD head. A file whose blocks are all int8 convrot runs its products in int8 inside the fused kernels; one in
 //! any other format the shared linear reads (bf16, fp8, NVFP4, or a mix) runs the same kernels in their F32 mode, its
@@ -96,7 +96,7 @@ impl Dims {
     }
 
     /// the attention's output columns
-    fn ao(&self) -> usize {
+    pub(super) fn ao(&self) -> usize {
         self.heads * HD
     }
 
@@ -187,14 +187,23 @@ struct RefinerBlock {
     w: [Weight; 4],
 }
 
+/// The audio stream's projections in and out (32 channels a row).
+#[derive(Clone)]
+pub(super) struct Audio {
+    pub patch_w: Tensor,
+    pub patch_b: Tensor,
+    pub out_w: Tensor,
+    pub out_b: Tensor,
+}
+
 /// Cloning shares the weights, not their residency (a clone is not resident).
 #[derive(Clone)]
 pub struct Sampler {
-    dims: Dims,
+    pub(super) dims: Dims,
     /// the refiner's residency: parked ones are streamed every time (never made resident)
     refiner_res: Residence,
     /// the DiT blocks': streamed or resident
-    dit_res: Residence,
+    pub(super) dit_res: Residence,
     /// the attention the DiT runs (the Attention node's choice); None: S = Q K^T in int8
     attn: Option<AttnMode>,
     cond: Weight,
@@ -203,17 +212,21 @@ pub struct Sampler {
     p: Tensor,
     adw: Tensor,
     adb: Tensor,
-    table: Vec<f32>,
+    pub(super) table: Vec<f32>,
     cond_b: Tensor,
-    patch_w: Tensor,
-    patch_b: Tensor,
-    fnorm: Tensor,
-    fadw: Tensor,
-    fadb: Tensor,
-    head_w: Tensor,
-    head_b: Tensor,
+    pub(super) patch_w: Tensor,
+    pub(super) patch_b: Tensor,
+    pub(super) fnorm: Tensor,
+    pub(super) fadw: Tensor,
+    pub(super) fadb: Tensor,
+    pub(super) head_w: Tensor,
+    pub(super) head_b: Tensor,
+    /// the output heads the file stacks (the image model's six, a step's each; the video model's one)
+    pub(super) heads: usize,
+    /// the audio stream's projections (the video model's)
+    pub(super) audio: Option<Audio>,
     rfn: Tensor,
-    zeros: Tensor,
+    pub(super) zeros: Tensor,
     zeros2: Tensor,
     ones: Tensor,
     zinvf: Tensor,
@@ -225,30 +238,70 @@ fn upload(e: &Engine, ck: &Checkpoint, name: &str, n: usize) -> Result<Tensor> {
     Tensor::from_f32(&e.dev, [n], &v)
 }
 
+/// Rows of a call that share their modulation: `rows` from `start`, the first `text` of them text rows (their
+/// modulation is the block's second of three), with `set`'s modulation (one a timestep) from its value `base` on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Part {
+    pub start: usize,
+    pub rows: usize,
+    pub text: usize,
+    pub set: usize,
+    pub base: usize,
+}
+
+/// How a call's rows lie: their parts in order, every row's position (time, row, column), and how many rows a linear
+/// takes at once (its product, 4 bytes a value, is the largest buffer: 113 KB a row).
+pub(super) struct Rows {
+    pub parts: Vec<Part>,
+    pub pos: Vec<f32>,
+    /// rows a product takes at once
+    pub chunk: usize,
+    /// heads attended at once: fewer hold less memory, and the product of their queries, keys and values is made
+    /// again for each group
+    pub heads: usize,
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        self.pos.len() / 3
+    }
+
+    /// The parts of rows `from .. from + n`, each cut to them.
+    fn within(&self, from: usize, n: usize) -> Vec<Part> {
+        self.parts
+            .iter()
+            .filter_map(|p| {
+                let (a, b) = (p.start.max(from), (p.start + p.rows).min(from + n));
+                (a < b).then(|| Part {
+                    start: a,
+                    rows: b - a,
+                    text: (p.start + p.text).saturating_sub(a).min(b - a),
+                    ..*p
+                })
+            })
+            .collect()
+    }
+}
+
 /// One call's buffers (Sampler::work).
-struct Work {
-    t: usize,
-    l: usize,
-    gw: usize,
-    x: Tensor,
-    mall: Tensor,
-    q8: Tensor,
+pub(super) struct Work {
+    pub rows: Rows,
+    /// the rows [s, D]
+    pub x: Tensor,
+    /// every block's modulation, a tensor a timestep
+    malls: Vec<Tensor>,
+    /// the rows the next product takes: int8 (fused), or F32 (a shared linear's)
+    h: Tensor,
+    /// the MLP's, a chunk of rows
+    m: Tensor,
+    /// the row scales, then the rows' positions
     xs: Tensor,
     ps: Tensor,
     qh: Tensor,
     kh: Tensor,
     vh: Tensor,
-    act: Tensor,
-    pat: Tensor,
-    c_img: Tensor,
-    fsh: Tensor,
-    fsc: Tensor,
-    hw: Tensor,
-    hb: Tensor,
-    ch: Tensor,
-    hout: Tensor,
-    /// (shared linears) the rows a product takes, F32: the q8 rows' place
-    xin: Tensor,
+    /// the attention's output (and the final norm's), F32
+    pub act: Tensor,
 }
 
 /// The latent-preview map for MiniMax-H3's 24-channel latent: RGB = latent · factors + bias, in -1 .. 1.
@@ -280,26 +333,32 @@ const PREVIEW_FACTORS: [[f32; 3]; 24] = [
 ];
 const PREVIEW_BIAS: [f32; 3] = [0.057426, -0.022078, -0.071449];
 
+/// A denoised latent's `n` cells as 8-bit RGB: `at(c, p)` its channel c at cell p.
+pub(super) fn latent_rgb(n: usize, at: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(n * 3);
+    for p in 0..n {
+        let mut c = PREVIEW_BIAS;
+        for (ch, f) in PREVIEW_FACTORS.iter().enumerate() {
+            let x0 = at(ch, p);
+            for (o, w) in c.iter_mut().zip(f) {
+                *o += x0 * w;
+            }
+        }
+        rgb.extend(c.map(|v| crate::fma::to_byte((v + 1.0) / 2.0)));
+    }
+    rgb
+}
+
 /// What step `k` makes the image look like, from the latents before and after it (`[24, l, l]` each, on the host):
 /// the step's denoised estimate (an Euler step moves along the velocity v, x0 = x - sigma v), mapped to l x l 8-bit
 /// RGB (a pixel a latent cell, 1/16 of the image's sides).
 pub fn preview(before: &[f32], after: &[f32], l: usize, k: usize) -> crate::models::moss::sampler::Preview {
     let (sig, nxt) = (f32_lit(SIGMAS[k]), f32_lit(SIGMAS[k + 1]));
     let n = l * l;
-    let mut rgb = vec![0u8; n * 3];
-    for p in 0..n {
-        let mut c = PREVIEW_BIAS;
-        for (ch, f) in PREVIEW_FACTORS.iter().enumerate() {
-            let (x, y) = (before[ch * n + p], after[ch * n + p]);
-            let x0 = x - sig * (y - x) / (nxt - sig);
-            for (o, w) in c.iter_mut().zip(f) {
-                *o += x0 * w;
-            }
-        }
-        for (o, v) in rgb[p * 3..p * 3 + 3].iter_mut().zip(c) {
-            *o = crate::fma::to_byte((v + 1.0) / 2.0);
-        }
-    }
+    let rgb = latent_rgb(n, |ch, p| {
+        let (x, y) = (before[ch * n + p], after[ch * n + p]);
+        x - sig * (y - x) / (nxt - sig)
+    });
     crate::models::moss::sampler::Preview {
         w: l as u32,
         h: l as u32,
@@ -445,6 +504,21 @@ impl Sampler {
         }
         let table = ck.read_f32("adaln_t_table")?;
         ensure!(table.len() == 1025 * 8, "adaln_t_table has {} values", table.len());
+        let heads = ck.get("final_layer.video_out.weight")?.shape[0] / 96;
+        ensure!(
+            heads == 6 || heads == 1,
+            "MiniMax-H3: {heads} output heads, where the image model has 6 and the video model 1"
+        );
+        let audio = if ck.tensors.contains_key("audio_patch_proj.weight") {
+            Some(Audio {
+                patch_w: upload(e, &ck, "audio_patch_proj.weight", d * 32)?,
+                patch_b: upload(e, &ck, "audio_patch_proj.bias", d)?,
+                out_w: upload(e, &ck, "final_layer.audio_out.weight", 32 * d)?,
+                out_b: upload(e, &ck, "final_layer.audio_out.bias", 32)?,
+            })
+        } else {
+            None
+        };
         let dev = &e.dev;
         let ones = Tensor::from_f32(dev, [3 * d], &vec![1.0f32; 3 * d])?;
         Ok(Sampler {
@@ -462,8 +536,10 @@ impl Sampler {
             fnorm: upload(e, &ck, "final_layer.norm.weight", d)?,
             fadw: upload(e, &ck, "final_layer.adaln_proj.linear.weight", 2 * d * 8)?,
             fadb: upload(e, &ck, "final_layer.adaln_proj.linear.bias", 2 * d)?,
-            head_w: upload(e, &ck, "final_layer.video_out.weight", 576 * d)?,
-            head_b: upload(e, &ck, "final_layer.video_out.bias", 576)?,
+            head_w: upload(e, &ck, "final_layer.video_out.weight", heads * 96 * d)?,
+            head_b: upload(e, &ck, "final_layer.video_out.bias", heads * 96)?,
+            heads,
+            audio,
             rfn: upload(e, &ck, "token_refiner.final_norm.weight", d)?,
             zeros: Tensor::zeros(dev, DType::F32, [3 * d])?,
             zeros2: Tensor::zeros(dev, DType::F32, [3 * d])?,
@@ -602,11 +678,11 @@ impl Sampler {
         lat: &Tensor,
         mut each: impl FnMut(usize, &Tensor) -> Result<()>,
     ) -> Result<()> {
-        let w = self.work(e, txt, lat)?;
+        let (w, [t, l]) = self.image_work(e, txt, lat)?;
         for k in 0..6 {
             let (sig, nxt) = (f32_lit(SIGMAS[k]), f32_lit(SIGMAS[k + 1]));
-            self.call(e, &w, txt, lat, k)?;
-            bk::euler(e, lat, &w.hout, w.l as u32, w.gw as u32, w.t as u32, nxt - sig)?;
+            let out = self.call(e, &w, txt, lat, k)?;
+            bk::euler(e, lat, &out, l as u32, l as u32 / 2, t as u32, nxt - sig)?;
             each(k, lat)?;
         }
         Ok(())
@@ -616,24 +692,17 @@ impl Sampler {
     /// rows first; the image rows are the velocity the Euler step takes).
     pub fn velocity(&self, e: &Engine, txt: &Tensor, lat: &Tensor, k: usize) -> Result<Tensor> {
         ensure!(k < 6, "step {k}: the PDD grid has 6");
-        let w = self.work(e, txt, lat)?;
-        self.call(e, &w, txt, lat, k)?;
-        Ok(w.hout)
+        let (w, _) = self.image_work(e, txt, lat)?;
+        self.call(e, &w, txt, lat, k)
     }
 
-    /// The buffers a call uses, for `txt` and `lat`'s sizes.
-    fn work(&self, e: &Engine, txt: &Tensor, lat: &Tensor) -> Result<Work> {
-        let dims = self.dims;
-        let Dims {
-            d,
-            heads,
-            f,
-            blocks: nb,
-            ..
-        } = dims;
-        let mb = dims.mb();
-        // the widest rows quantized and held: the MLP's (the real model's 14336)
-        let wide = f.max(d).max(dims.ao());
+    /// The image model's rows for `txt` and `lat`'s sizes, and the text's rows and the latent's side: the text's rows
+    /// at (row, 0, 0), then the image's, one a 2 x 2 patch of the latent, at (T, row, column) scaled to 32 a side.
+    fn image_work(&self, e: &Engine, txt: &Tensor, lat: &Tensor) -> Result<(Work, [usize; 2])> {
+        ensure!(
+            self.heads == 6 && self.audio.is_none(),
+            "this is MiniMax-H3's video model, not its image model"
+        );
         let [t, _] = txt.shape.dims2("refined text")?;
         let [ch, l, l2] = lat.shape.dims3("latent")?;
         ensure!(
@@ -641,58 +710,43 @@ impl Sampler {
             "latent is {:?}, expected [24, L, L] with L even",
             lat.shape
         );
-        let dev = &e.dev;
         let gw = l / 2;
-        let img = gw * gw;
-        let s = t + img;
-        let x = Tensor::alloc(dev, DType::F32, [s, d])?;
-        let mall = Tensor::alloc(dev, DType::F32, [nb * mb])?;
-        let q8 = Tensor::alloc(dev, DType::I8, [s, wide])?;
-        let xs = Tensor::alloc(dev, DType::F32, [s])?;
-        let ps = Tensor::alloc(dev, DType::F32, [s * NSEG as usize])?;
-        let qh = Tensor::alloc(dev, DType::F32, [heads, s, HD])?;
-        let kh = Tensor::alloc(dev, DType::F32, [heads, s, HD])?;
-        let vh = Tensor::alloc(dev, DType::F32, [heads, s, HD])?;
-        let act = Tensor::alloc(dev, DType::F32, [s, wide])?;
-        let pat = Tensor::alloc(dev, DType::F32, [img, 96])?;
-        let c_img = Tensor::alloc(dev, DType::F32, [img, d])?;
-        let fsh = Tensor::alloc(dev, DType::F32, [d])?;
-        let fsc = Tensor::alloc(dev, DType::F32, [d])?;
-        let hw = Tensor::alloc(dev, DType::F32, [96, d])?;
-        let hb = Tensor::alloc(dev, DType::F32, [96])?;
-        let ch = Tensor::alloc(dev, DType::F32, [s, 96])?;
-        let hout = Tensor::alloc(dev, DType::F32, [s, 96])?;
-        let xin = match self.blocks {
-            Blocks::Shared(_) => Tensor::alloc(dev, DType::F32, [s, wide])?,
-            Blocks::Fused(_) => Tensor::alloc(dev, DType::F32, [1])?,
-        };
-        Ok(Work {
-            t,
-            l,
-            gw,
-            x,
-            mall,
-            q8,
-            xs,
-            ps,
-            qh,
-            kh,
-            vh,
-            act,
-            pat,
-            c_img,
-            fsh,
-            fsc,
-            hw,
-            hb,
-            ch,
-            hout,
-            xin,
-        })
+        let s = t + gw * gw;
+        let pstep = 32.0f32 / gw as f32;
+        let mut pos = Vec::with_capacity(3 * s);
+        for r in 0..t {
+            pos.extend([r as f32, 0.0, 0.0]);
+        }
+        for p in 0..gw * gw {
+            pos.extend([t as f32, (p / gw) as f32 * pstep, (p % gw) as f32 * pstep]);
+        }
+        let parts = vec![Part {
+            start: 0,
+            rows: s,
+            text: t,
+            set: 0,
+            base: 0,
+        }];
+        let w = self.work(
+            e,
+            Rows {
+                parts,
+                pos,
+                chunk: s,
+                heads: self.dims.heads,
+            },
+            1,
+        )?;
+        Ok((w, [t, l]))
     }
 
-    /// Step k's transformer call on `lat` with `txt`: every row's output into `w.hout`.
-    fn call(&self, e: &Engine, w: &Work, txt: &Tensor, lat: &Tensor, k: usize) -> Result<()> {
+    /// Whether its products are the fused int8 kernels'.
+    pub(super) fn fused(&self) -> bool {
+        matches!(self.blocks, Blocks::Fused(_))
+    }
+
+    /// The buffers a call uses for `rows` at `sets` timesteps.
+    pub(super) fn work(&self, e: &Engine, rows: Rows, sets: usize) -> Result<Work> {
         let dims = self.dims;
         let Dims {
             d,
@@ -701,38 +755,49 @@ impl Sampler {
             blocks: nb,
             ..
         } = dims;
-        let (nq, ao, mb) = (dims.nq(), dims.ao(), dims.mb());
-        let Work {
-            t,
-            l,
-            gw,
-            x,
-            mall,
-            q8,
-            xs,
-            ps,
-            qh,
-            kh,
-            vh,
-            act,
-            pat,
-            c_img,
-            fsh,
-            fsc,
-            hw,
-            hb,
-            ch,
-            hout,
-            xin,
-        } = w;
-        let (t, l, gw) = (*t, *l, *gw);
+        let (s, ao) = (rows.len(), dims.ao());
+        let dt = match self.blocks {
+            Blocks::Fused(_) => DType::I8,
+            Blocks::Shared(_) => DType::F32,
+        };
         let dev = &e.dev;
-        let img = gw * gw;
-        let s = t + img;
-        let (tt, su, gwu) = (t as u32, s as u32, gw as u32);
-        let pstep = 32.0f32 / gw as f32;
+        let alloc = |shape: [usize; 2]| Tensor::alloc(dev, DType::F32, shape);
+        let head = || Tensor::alloc(dev, DType::F32, [rows.heads.min(heads), s, HD]);
+        let mut xs = vec![0f32; s];
+        xs.extend(&rows.pos);
+        Ok(Work {
+            x: alloc([s, d])?,
+            malls: (0..sets)
+                .map(|_| Tensor::alloc(dev, DType::F32, [nb * dims.mb()]))
+                .collect::<Result<_>>()?,
+            h: Tensor::alloc(dev, dt, [s, d.max(ao)])?,
+            m: Tensor::alloc(dev, dt, [rows.chunk.min(s), f])?,
+            xs: Tensor::from_f32(dev, [4 * s], &xs)?,
+            ps: alloc([s, NSEG as usize])?,
+            qh: head()?,
+            kh: head()?,
+            vh: head()?,
+            act: alloc([s, d.max(ao)])?,
+            rows,
+        })
+    }
+
+    /// The DiT's blocks over `w.x`, its rows' timesteps' adaLN coordinates in `te`, one a modulation set.
+    pub(super) fn run_blocks(&self, e: &Engine, w: &Work, te: &[&Tensor]) -> Result<()> {
+        let dims = self.dims;
+        let Dims {
+            d,
+            heads,
+            f,
+            blocks: nb,
+            ..
+        } = dims;
+        let (nq, ao, mb, pb) = (dims.nq(), dims.ao(), dims.mb(), dims.pblock());
+        let (x, xs, p) = (&w.x, &w.xs, &self.p);
+        let s = w.rows.len();
         let eb = bits(EPS);
-        let pb = dims.pblock();
+        // (how far the text rows' modulation lies past the others': none in a part without text)
+        let ts = |q: &Part| if q.text > 0 { 6 * d as u32 } else { 0 };
         let attn = AttnOpts {
             scale: 1.0 / (HD as f32).sqrt(),
             kv_group: 1,
@@ -742,214 +807,248 @@ impl Sampler {
             keys: None,
         };
         let attn = self.attn.map_or(attn, |m| m.apply(attn));
-        let p = &self.p;
-        let sig = f32_lit(SIGMAS[k]);
-        let tv = t_emb(&self.table, sig);
-        let tb: Vec<u8> = tv.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let te = Tensor::from_bytes(dev, DType::F32, [8], &tb)?;
-        // the step's input rows: [refined text | patch projection of the latent]
-        bk::patchify(e, lat, pat, l as u32, gwu)?;
-        gemm_f32_strided(
-            e,
-            true,
-            false,
-            d,
-            img,
-            96,
-            (&self.patch_w, 96, 0, 0),
-            (pat, 96, 0, 0),
-            (c_img, d, 0, 0),
-            1,
-            false,
-        )?;
-        bk::bias(e, c_img, &self.patch_b, x, d as u32, tt, img as u32)?;
-        bk::bias(e, txt, &self.zeros, x, d as u32, 0, tt)?;
-        bk::lin8(e, &self.adw, &self.adb, &te, mall, (nb * mb) as u32)?;
+        for (mall, te) in w.malls.iter().zip(te) {
+            bk::lin8(e, &self.adw, &self.adb, te, mall, (nb * mb) as u32)?;
+        }
+        // whether the products are the shared linear's: rows go to them and come back in F32 (the kernels' last
+        // parameter), and not int8 convrot multiplied here
+        let shared = matches!(self.blocks, Blocks::Shared(_));
+        let f32s = shared as u32;
+        let all = w.rows.within(0, s);
+        let chunk = w.rows.chunk.min(s);
+        let chunks: Vec<(usize, usize)> = (0..s).step_by(chunk).map(|a| (a, chunk.min(s - a))).collect();
+        // rows a .. a + n of k values each in a buffer
+        let at = |t: &Tensor, k: usize, a: usize, n: usize| t.prefix([s, k])?.slice0(a, n);
+        let at_once = w.rows.heads.min(heads);
         let _pass = self.dit_res.stream(&e.weights, self.blocks.all())?;
         let stream = _pass.is_some();
-        if let Blocks::Shared(lins) = &self.blocks {
-            for (b, lin) in lins.iter().enumerate() {
-                let po = |tag: &str| (b * pb + PBASE + dims.pfield(tag)) as u32;
-                let mo = |c: usize| (b * mb + c * d) as u32;
-                let rows = |k: usize| xin.prefix([s, k]);
-                // the same kernels in their F32 mode (the last parameter): rows in F32 for the shared products
+        for b in 0..nb {
+            let po = |tag: &str| (b * pb + PBASE + dims.pfield(tag)) as u32;
+            let mo = |part: &Part, c: usize| (b * mb + part.base + c * d) as u32;
+            let product = |l: usize, x: &Tensor| match &self.blocks {
+                Blocks::Fused(bs) => ops::matmul(e, x, &bs[b][l], Precision::F32),
+                Blocks::Shared(bs) => bs[b][l].mm(e, x),
+            };
+            for q in &all {
                 fx(
                     e,
                     Fx::Nq,
-                    [Some(x), Some(p), Some(mall), Some(xin), Some(xs), None],
-                    su,
-                    &[d as u32, tt, eb, po("n1"), mo(1), mo(0), 6 * d as u32, 0, 1],
-                )?;
-                let c = lin[0].mm(e, &rows(d)?)?;
-                fx(
-                    e,
-                    Fx::Qkv,
-                    [Some(&c), Some(p), Some(xs), Some(qh), Some(kh), Some(vh)],
-                    su,
-                    &[
-                        nq as u32,
-                        ao as u32,
-                        su,
-                        tt,
-                        gwu,
-                        eb,
-                        bits(pstep),
-                        po("sqkv"),
-                        po("qn"),
-                        po("kn"),
-                        heads as u32,
-                        1,
+                    [
+                        Some(&at(x, d, q.start, q.rows)?),
+                        Some(p),
+                        Some(&w.malls[q.set]),
+                        Some(&at(&w.h, d, q.start, q.rows)?),
+                        Some(&xs.slice0(q.start, q.rows)?),
+                        None,
                     ],
-                )?;
-                ops::attention_into(e, qh, kh, vh, act, OutLayout::rows(heads, HD), attn)?;
-                let c = lin[1].mm(e, &act.prefix([s, ao])?)?;
-                fx(
-                    e,
-                    Fx::Rnq,
-                    [Some(x), Some(&c), Some(p), Some(xs), Some(mall), Some(xin)],
-                    su,
+                    q.rows as u32,
                     &[
                         d as u32,
-                        tt,
+                        q.text as u32,
                         eb,
-                        po("sout"),
-                        mo(2),
-                        po("n2"),
-                        mo(4),
-                        mo(3),
-                        6 * d as u32,
+                        po("n1"),
+                        mo(q, 1),
+                        mo(q, 0),
+                        ts(q),
                         0,
-                        1,
+                        f32s,
                     ],
                 )?;
-                let c = lin[2].mm(e, &rows(d)?)?;
+            }
+            for h0 in (0..heads).step_by(at_once) {
+                let hn = at_once.min(heads - h0);
+                let of = |t: &Tensor| t.prefix([hn, s, HD]);
+                let (qh, kh, vh) = (of(&w.qh)?, of(&w.kh)?, of(&w.vh)?);
+                for &(a, n) in &chunks {
+                    let c = product(0, &at(&w.h, d, a, n)?)?;
+                    fx(
+                        e,
+                        Fx::Qkv,
+                        [Some(&c), Some(p), Some(xs), Some(&qh), Some(&kh), Some(&vh)],
+                        n as u32,
+                        &[
+                            nq as u32,
+                            ao as u32,
+                            s as u32,
+                            a as u32,
+                            s as u32,
+                            eb,
+                            h0 as u32,
+                            po("sqkv"),
+                            po("qn"),
+                            po("kn"),
+                            hn as u32,
+                            f32s,
+                        ],
+                    )?;
+                }
+                let layout = OutLayout {
+                    row_stride: ao,
+                    col_offset: h0 * HD,
+                    heads_per_group: hn,
+                    group_stride: 0,
+                };
+                ops::attention_into(e, &qh, &kh, &vh, &w.act, layout, attn)?;
+            }
+            if !shared {
+                fx(
+                    e,
+                    Fx::Rq,
+                    [Some(&w.act), Some(&w.h), Some(xs), None, None, None],
+                    s as u32,
+                    &[ao as u32],
+                )?;
+            }
+            // (a chunk's new rows, D wide, go where the rows of the attention's width it read were: in the order that
+            // leaves the rows still to be read alone)
+            let mut order = chunks.clone();
+            if d > ao {
+                order.reverse();
+            }
+            for (a, n) in order {
+                let c = product(1, &at(if shared { &w.act } else { &w.h }, ao, a, n)?)?;
+                for q in w.rows.within(a, n) {
+                    fx(
+                        e,
+                        Fx::Rnq,
+                        [
+                            Some(&at(x, d, q.start, q.rows)?),
+                            Some(&c.slice0(q.start - a, q.rows)?),
+                            Some(p),
+                            Some(&xs.slice0(q.start, q.rows)?),
+                            Some(&w.malls[q.set]),
+                            Some(&at(&w.h, d, q.start, q.rows)?),
+                        ],
+                        q.rows as u32,
+                        &[
+                            d as u32,
+                            q.text as u32,
+                            eb,
+                            po("sout"),
+                            mo(&q, 2),
+                            po("n2"),
+                            mo(&q, 4),
+                            mo(&q, 3),
+                            ts(&q),
+                            0,
+                            f32s,
+                        ],
+                    )?;
+                }
+            }
+            for &(a, n) in &chunks {
+                let m = w.m.prefix([n, f])?;
+                let scales = xs.slice0(a, n)?;
+                let c = product(2, &at(&w.h, d, a, n)?)?;
                 fx(
                     e,
                     Fx::Sq,
-                    [Some(&c), Some(p), Some(xs), Some(xin), None, None],
-                    su,
-                    &[f as u32, po("sfc1"), 1],
+                    [Some(&c), Some(p), Some(&scales), Some(&m), None, None],
+                    n as u32,
+                    &[f as u32, po("sfc1"), f32s],
                 )?;
-                let c = lin[3].mm(e, &rows(f)?)?;
-                fx(
-                    e,
-                    Fx::Res,
-                    [Some(x), Some(&c), Some(p), Some(xs), Some(mall), Some(ps)],
-                    su,
-                    &[d as u32, tt, po("sfc2"), mo(5), 6 * d as u32, NSEG, 0, 1],
-                )?;
-                if stream {
-                    for wt in self.blocks.weights(b) {
-                        e.weights.drop_gpu(&wt)?;
-                    }
+                drop(c);
+                let c = product(3, &m)?;
+                for q in w.rows.within(a, n) {
+                    fx(
+                        e,
+                        Fx::Res,
+                        [
+                            Some(&at(x, d, q.start, q.rows)?),
+                            Some(&c.slice0(q.start - a, q.rows)?),
+                            Some(p),
+                            Some(&xs.slice0(q.start, q.rows)?),
+                            Some(&w.malls[q.set]),
+                            Some(&w.ps),
+                        ],
+                        q.rows as u32,
+                        &[d as u32, q.text as u32, po("sfc2"), mo(&q, 5), ts(&q), NSEG, 0, f32s],
+                    )?;
                 }
             }
-        }
-        let fused: &[[Weight; 4]] = match &self.blocks {
-            Blocks::Fused(b) => b,
-            Blocks::Shared(_) => &[],
-        };
-        for (b, w) in fused.iter().enumerate() {
-            let po = |tag: &str| (b * pb + PBASE + dims.pfield(tag)) as u32;
-            let mo = |c: usize| (b * mb + c * d) as u32;
-            let q8v = |k: usize| q8.prefix([s, k]);
-            fx(
-                e,
-                Fx::Nq,
-                [Some(x), Some(p), Some(mall), Some(q8), Some(xs), None],
-                su,
-                &[d as u32, tt, eb, po("n1"), mo(1), mo(0), 6 * d as u32],
-            )?;
-            let c = ops::matmul(e, &q8v(d)?, &w[0], Precision::F32)?;
-            fx(
-                e,
-                Fx::Qkv,
-                [Some(&c), Some(p), Some(xs), Some(qh), Some(kh), Some(vh)],
-                su,
-                &[
-                    nq as u32,
-                    ao as u32,
-                    su,
-                    tt,
-                    gwu,
-                    eb,
-                    bits(pstep),
-                    po("sqkv"),
-                    po("qn"),
-                    po("kn"),
-                    heads as u32,
-                ],
-            )?;
-            ops::attention_into(e, qh, kh, vh, act, OutLayout::rows(heads, HD), attn)?;
-            fx(
-                e,
-                Fx::Rq,
-                [Some(act), Some(q8), Some(xs), None, None, None],
-                su,
-                &[ao as u32],
-            )?;
-            let c = ops::matmul(e, &q8v(ao)?, &w[1], Precision::F32)?;
-            fx(
-                e,
-                Fx::Rnq,
-                [Some(x), Some(&c), Some(p), Some(xs), Some(mall), Some(q8)],
-                su,
-                &[
-                    d as u32,
-                    tt,
-                    eb,
-                    po("sout"),
-                    mo(2),
-                    po("n2"),
-                    mo(4),
-                    mo(3),
-                    6 * d as u32,
-                ],
-            )?;
-            let c = ops::matmul(e, &q8v(d)?, &w[2], Precision::F32)?;
-            fx(
-                e,
-                Fx::Sq,
-                [Some(&c), Some(p), Some(xs), Some(q8), None, None],
-                su,
-                &[f as u32, po("sfc1")],
-            )?;
-            let c = ops::matmul(e, &q8v(f)?, &w[3], Precision::F32)?;
-            fx(
-                e,
-                Fx::Res,
-                [Some(x), Some(&c), Some(p), Some(xs), Some(mall), Some(ps)],
-                su,
-                &[d as u32, tt, po("sfc2"), mo(5), 6 * d as u32, NSEG],
-            )?;
             if stream {
-                for wt in w {
-                    e.weights.drop_gpu(wt)?;
+                for wt in self.blocks.weights(b) {
+                    e.weights.drop_gpu(&wt)?;
                 }
             }
         }
-        // final norm with adaLN, the step's PDD head, the Euler update
-        bk::adaln(e, &self.fadw, &self.fadb, &te, fsh, 0, d as u32, 2)?;
-        bk::adaln(e, &self.fadw, &self.fadb, &te, fsc, 1, d as u32, 2)?;
-        let a_d = act.prefix([s, d])?;
-        bk::norm(e, x, &self.fnorm, fsc, fsh, &a_d, d as u32, 0, EPS, su)?;
-        bk::head(e, &self.head_w, hw, (k * 96 * d) as u32, k > 0, (96 * d) as u32)?;
-        bk::head(e, &self.head_b, hb, (k * 96) as u32, k > 0, 96)?;
+        Ok(())
+    }
+
+    /// The adaLN coordinates of `sigma` on the GPU.
+    pub(super) fn te(&self, e: &Engine, sigma: f32) -> Result<Tensor> {
+        Tensor::from_f32(&e.dev, [8], &t_emb(&self.table, sigma))
+    }
+
+    /// `n` rows of `k` values times the projection `w` ([o, k]) plus `b`, F32, into rows `at ..` of `out` ([_, o]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project(
+        e: &Engine,
+        rows: &Tensor,
+        [n, k, o]: [usize; 3],
+        (w, b): (&Tensor, &Tensor),
+        out: &Tensor,
+        at: usize,
+    ) -> Result<()> {
+        let c = Tensor::alloc(&e.dev, DType::F32, [n, o])?;
         gemm_f32_strided(
             e,
             true,
             false,
-            96,
-            s,
-            d,
-            (hw, d, 0, 0),
-            (act, d, 0, 0),
-            (ch, 96, 0, 0),
+            o,
+            n,
+            k,
+            (w, k, 0, 0),
+            (rows, k, 0, 0),
+            (&c, o, 0, 0),
             1,
             false,
         )?;
-        bk::bias(e, ch, hb, hout, 96, 0, su)?;
-        Ok(())
+        bk::bias(e, &c, b, out, o as u32, at as u32, n as u32)
+    }
+
+    /// The final norm of rows `start .. start + n` of `x`, modulated at `te`, into the start of `out`.
+    pub(super) fn final_norm(
+        &self,
+        e: &Engine,
+        w: &Work,
+        te: &Tensor,
+        start: usize,
+        n: usize,
+        out: &Tensor,
+    ) -> Result<()> {
+        let d = self.dims.d;
+        let fsh = Tensor::alloc(&e.dev, DType::F32, [d])?;
+        let fsc = Tensor::alloc(&e.dev, DType::F32, [d])?;
+        bk::adaln(e, &self.fadw, &self.fadb, te, &fsh, 0, d as u32, 2)?;
+        bk::adaln(e, &self.fadw, &self.fadb, te, &fsc, 1, d as u32, 2)?;
+        let x = w.x.slice0(start, n)?;
+        bk::norm(e, &x, &self.fnorm, &fsc, &fsh, out, d as u32, 0, EPS, n as u32)
+    }
+
+    /// Step k's transformer call on `lat` with `txt`: every row's output [s, 96].
+    fn call(&self, e: &Engine, w: &Work, txt: &Tensor, lat: &Tensor, k: usize) -> Result<Tensor> {
+        let d = self.dims.d;
+        let dev = &e.dev;
+        let (t, s) = (txt.shape.0[0], w.rows.len());
+        let img = s - t;
+        let l = lat.shape.0[1];
+        let te = self.te(e, f32_lit(SIGMAS[k]))?;
+        // the step's input rows: [refined text | patch projection of the latent]
+        let pat = Tensor::alloc(dev, DType::F32, [img, 96])?;
+        bk::patchify(e, lat, &pat, l as u32, l as u32 / 2)?;
+        Self::project(e, &pat, [img, 96, d], (&self.patch_w, &self.patch_b), &w.x, t)?;
+        bk::bias(e, txt, &self.zeros, &w.x, d as u32, 0, t as u32)?;
+        self.run_blocks(e, w, &[&te])?;
+        // final norm with adaLN, the step's PDD head
+        self.final_norm(e, w, &te, 0, s, &w.act)?;
+        let hw = Tensor::alloc(dev, DType::F32, [96, d])?;
+        let hb = Tensor::alloc(dev, DType::F32, [96])?;
+        bk::head(e, &self.head_w, &hw, (k * 96 * d) as u32, k > 0, (96 * d) as u32)?;
+        bk::head(e, &self.head_b, &hb, (k * 96) as u32, k > 0, 96)?;
+        let out = Tensor::alloc(dev, DType::F32, [s, 96])?;
+        Self::project(e, &w.act, [s, d, 96], (&hw, &hb), &out, 0)?;
+        Ok(out)
     }
 
     /// The starting latent [24, l, l] from a seed: the standard noise for it (torch.randn on the CPU after

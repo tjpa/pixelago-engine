@@ -17,6 +17,10 @@ use crate::safetensors::{Checkpoint, FileDType};
 
 pub const MOSS: &str = "MOSS-Image";
 pub const MINIMAX: &str = "MiniMax-H3";
+/// MiniMax-H3's video model (with sound) and its video VAE; its text encoder is the image model's (`MINIMAX`).
+pub const MINIMAX_VIDEO: &str = "MiniMax-H3 Video";
+/// The VAE of MiniMax-H3's sound.
+pub const MINIMAX_AUDIO: &str = "MiniMax-H3 Audio";
 pub const KLEIN: &str = "FLUX.2 Klein";
 /// FLUX.2 Klein 4B: the same design as Klein 9B, smaller, with Qwen3 4B as its text encoder (a family of its own, so the
 /// two sizes' files are not wired together).
@@ -146,7 +150,7 @@ pub fn weight(family: &str, part: Part) -> Option<Weight> {
         .map(|m| m.weight)
 }
 
-const MODELS: [Model; 32] = {
+const MODELS: [Model; 35] = {
     use FileDType::{F16, F32, I8, U8};
     [
         Model {
@@ -168,9 +172,26 @@ const MODELS: [Model; 32] = {
             family: MINIMAX,
             part: Part::DiffusionModel,
             is: &["video_patch_proj.weight", "condition_proj.weight"],
-            runs: "the image model (not the video model, which has audio)",
+            runs: "the image model",
             has: &[("blocks.0.attn.qkv_proj.weight", None)],
             not: &["audio_patch_proj.weight"],
+            width: None,
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &["blocks."],
+        },
+        Model {
+            family: MINIMAX_VIDEO,
+            part: Part::DiffusionModel,
+            // (the image model's tensors, and the sound's)
+            is: &[
+                "video_patch_proj.weight",
+                "condition_proj.weight",
+                "audio_patch_proj.weight",
+            ],
+            runs: "the video model",
+            has: &[("blocks.0.attn.qkv_proj.weight", None)],
+            not: &[],
             width: None,
             rotated: None,
             weight: Weight::File { num: 1, den: 1 },
@@ -324,6 +345,31 @@ const MODELS: [Model; 32] = {
             width: Some(("decoder.norm_out.weight", 0, 1024)),
             rotated: None,
             weight: Weight::File { num: 2, den: 1 },
+            linears: &[],
+        },
+        Model {
+            family: MINIMAX_VIDEO,
+            part: Part::Vae,
+            is: &["decoder.transformer_blocks.0.scale1", "decoder.proj_out.weight"],
+            runs: "the video VAE",
+            has: &[("decoder.transformer_blocks.0.attn.to_qkv.weight", None)],
+            not: &[],
+            width: Some(("decoder.norm_out.weight", 0, 2048)),
+            rotated: None,
+            weight: Weight::File { num: 1, den: 1 },
+            linears: &["decoder.transformer_blocks."],
+        },
+        Model {
+            family: MINIMAX_AUDIO,
+            part: Part::Vae,
+            is: &["dec_in_proj.weight", "decoder.conv_post.weight"],
+            runs: "the audio VAE in fp32",
+            has: &[("decoder.conv_pre.weight", Some(F32))],
+            not: &[],
+            width: None,
+            rotated: None,
+            // (kept in host memory, a layer at a time on the GPU)
+            weight: Weight::File { num: 0, den: 1 },
             linears: &[],
         },
         Model {
@@ -702,7 +748,7 @@ const GEMMA4: &[&str] = &[
 ];
 
 /// The first that fits a file is what it is: a size before its family's catch-all.
-const OTHERS: [Other; 10] = [
+const OTHERS: [Other; 9] = [
     // any other size, in the layout the repackaged Qwen3-VL files have (MiniMax-H3's 32B has its tower outside
     // `model.`, and runs: it is not caught here)
     Other {
@@ -759,13 +805,6 @@ const OTHERS: [Other; 10] = [
         is: &[&["model.layers.0.self_attn.q_norm.weight", "model.norm.weight"]],
         width: Some((QWEN_NORM, 1024)),
         what: "Qwen3 0.6B is not used by any model Pixelago runs",
-    },
-    Other {
-        part: Part::Vae,
-        is: &[&["decoder.transformer_blocks.0.scale1", "decoder.proj_out.weight"]],
-        width: Some((&["decoder.norm_out.weight"], 2048)),
-        what: "this is MiniMax-H3's video VAE, and Pixelago does not run its video models yet: its image VAE goes with \
-               MiniMax-H3-Image",
     },
 ];
 
@@ -915,7 +954,8 @@ pub fn recognise(part: Part, ck: &Checkpoint) -> Result<&'static str, String> {
             takes.join("; or ")
         ));
     }
-    if let Some(m) = MODELS.iter().find(|m| is(ck, m)) {
+    let known = || MODELS.iter().filter(|m| is(ck, m));
+    if let Some(m) = known().find(|m| runs(ck, m)).or_else(|| known().next()) {
         return Err(format!(
             "not a {}: this file is a {} {} (choose it on {})",
             part.what(),
@@ -1146,7 +1186,7 @@ mod tests {
                 ("audio_patch_proj.weight", "BF16"),
             ],
         );
-        assert!(says(Part::DiffusionModel, &video).is_err_and(|m| m.contains("MiniMax-H3") && m.contains("audio")));
+        assert_eq!(says(Part::DiffusionModel, &video), Ok(MINIMAX_VIDEO));
         let lora = file("lora", &[("layers.0.proj.qkv.lora_A", "BF16")]);
         assert!(says(Part::DiffusionModel, &lora).is_err_and(|m| m.contains("LoRA")));
         assert_eq!(lora_problem(&lora), None);
@@ -1197,11 +1237,17 @@ mod tests {
             ])
         };
         assert_eq!(recognise(Part::Vae, &vae(&[1024])), Ok(MINIMAX));
-        assert!(recognise(Part::Vae, &vae(&[2048])).is_err_and(|m| m.contains("video VAE")));
+        assert_eq!(recognise(Part::Vae, &vae(&[2048])), Ok(MINIMAX_VIDEO));
         assert!(
             recognise(Part::DiffusionModel, &vae(&[2048]))
-                .is_err_and(|m| m.contains("not a diffusion model") && m.contains("video VAE"))
+                .is_err_and(|m| m.contains("not a diffusion model") && m.contains("MiniMax-H3 Video VAE"))
         );
+        let sound = header(&[
+            ("dec_in_proj.weight", FileDType::F32, &[2048, 32, 1]),
+            ("decoder.conv_pre.weight", FileDType::F32, &[1024, 2048, 7]),
+            ("decoder.conv_post.weight", FileDType::F32, &[1, 8, 7]),
+        ]);
+        assert_eq!(recognise(Part::Vae, &sound), Ok(MINIMAX_AUDIO));
     }
 
     /// Qwen3's text layers in the repackaged files' layout, `w` wide, with the norm the sizes are told by.

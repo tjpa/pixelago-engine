@@ -11,8 +11,10 @@
 mod common;
 use common::*;
 
-use pixelago_engine::formats::{MINIMAX, Part, recognise};
-use pixelago_engine::models::minimax::{sampler::Sampler, te::TextEncoder, vae::Vae};
+use pixelago_engine::formats::{MINIMAX, MINIMAX_AUDIO, MINIMAX_VIDEO, Part, recognise};
+use pixelago_engine::models::minimax::video::{self, VideoShape};
+use pixelago_engine::models::minimax::video_vae::VideoVae;
+use pixelago_engine::models::minimax::{audio_vae::AudioVae, sampler::Sampler, te::TextEncoder, vae::Vae};
 use pixelago_engine::safetensors::Checkpoint;
 use pixelago_engine::{Engine, Residency, Tensor};
 
@@ -290,6 +292,11 @@ const DIT_D: usize = 1792;
 
 /// The image DiT as Comfy-Org's int8 convrot file has it: bf16 refiner, int8 blocks with f16 / bf16 adaLN, F32 head.
 fn small_dit(path: &std::path::Path) {
+    small_dit_for(path, false);
+}
+
+/// `small_dit`, or the video model's: a head for one step, and the sound's projections in and out.
+fn small_dit_for(path: &std::path::Path, video: bool) {
     // (the residual streams small: the text and latent projections and each branch's output projection a tenth of
     // the usual, so the norms' EPS (1e-5) is a visible part of their variance)
     const SM: f32 = 0.1;
@@ -347,8 +354,15 @@ fn small_dit(path: &std::path::Path) {
     g.f16("final_layer.adaln_proj.linear.weight", &[2 * d, 8], 0.1, 0.0);
     g.bf16("final_layer.adaln_proj.linear.bias", &[2 * d], 0.2, 0.0);
     g.bf16("final_layer.norm.weight", &[d], 0.2, 1.0);
-    g.f32("final_layer.video_out.weight", &[576, d], 1.0 / (d as f32).sqrt(), 0.0);
-    g.f32("final_layer.video_out.bias", &[576], 0.1, 0.0);
+    let out = if video { 96 } else { 576 };
+    g.f32("final_layer.video_out.weight", &[out, d], 1.0 / (d as f32).sqrt(), 0.0);
+    g.f32("final_layer.video_out.bias", &[out], 0.1, 0.0);
+    if video {
+        g.f32("audio_patch_proj.weight", &[d, 32], SM / 32f32.sqrt(), 0.0);
+        g.f32("audio_patch_proj.bias", &[d], 0.1 * SM, 0.0);
+        g.f32("final_layer.audio_out.weight", &[32, d], 1.0 / (d as f32).sqrt(), 0.0);
+        g.f32("final_layer.audio_out.bias", &[32], 0.1, 0.0);
+    }
     write_st(path, &g.t);
 }
 
@@ -675,4 +689,308 @@ fn a_token_refiner_weight_that_is_not_the_models_size_is_refused() {
         assert!(said.is_some_and(|s| s.contains(&name)), "{name} as {shape:?}");
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+// ---- video ----
+
+/// The video model's velocity over text, sound and video rows: pinned, the same bits whatever number of rows its linears
+/// take at once, and streamed; and a whole sampling keeps to the latents' shapes.
+#[test]
+fn video_model_pinned_in_chunks_and_streamed_alike() {
+    let path = temp("dit-video");
+    small_dit_for(&path, true);
+    let ck = Checkpoint::open(&path).unwrap();
+    assert_eq!(recognise(Part::DiffusionModel, &ck), Ok(MINIMAX_VIDEO));
+    drop(ck);
+    let Some(e) = engine() else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let mut r = Rng::new(17);
+    let text = r.vec_f32(5 * TE_D);
+    let text = Tensor::from_f32(&e.dev, [5, TE_D], &text).unwrap();
+    // 22 frames of 192 x 128: 7 x 24 video rows, and 2 x 37 of sound
+    let s = VideoShape::of(192, 128, 22);
+    assert_eq!((s.frames, s.h, s.w, s.audio), (7, 8, 12, 37));
+    let x = r.vec_f32(s.values());
+    let x = Tensor::from_f32(&e.dev, [x.len()], &x).unwrap();
+    let call = |m: &Sampler, split: (usize, usize)| {
+        let t = m.refine(&e, &text).unwrap();
+        let run = m.video_run_in(&e, &t, s, split).unwrap();
+        run.velocity(&e, &x, 0.7).unwrap().to_f32().unwrap()
+    };
+    let m = Sampler::load(&e, &path).unwrap();
+    assert!(m.is_video());
+    let want = call(&m, (8192, 1));
+    let (v, a) = want.split_at(s.video_values());
+    pin(
+        "video velocity",
+        v,
+        &[
+            16128.0,
+            -0.019413455188513912,
+            0.4630278411072978,
+            0.5800316368738481,
+            -0.8989533185958862,
+            -0.11305656284093857,
+            0.4809211790561676,
+            0.3564454913139343,
+            -0.09428897500038147,
+            0.3171910047531128,
+            -0.38942447304725647,
+            0.20639345049858093,
+        ],
+        2e-3,
+    );
+    pin(
+        "sound velocity",
+        a,
+        &[
+            2368.0,
+            -0.043205852984888105,
+            1.2805373119878602,
+            1.5812999636661675,
+            -1.0764738321304321,
+            -1.8177865743637085,
+            2.8597657680511475,
+            -0.49278461933135986,
+            0.2447187602519989,
+            -0.8761690855026245,
+            -1.8764628171920776,
+            2.426569938659668,
+        ],
+        2e-3,
+    );
+    for split in [(16, 1), (100, 2)] {
+        assert!(bits(&call(&m, split)) == bits(&want), "split {split:?}: another result");
+    }
+    let t = m.refine(&e, &text).unwrap();
+    let mut steps = vec![];
+    for (uncond, cfg) in [(None, 1.0), (Some(&t), 3.0)] {
+        // (a negative prompt that is the prompt changes nothing)
+        let y = video::noise(&e, &s, 3).unwrap();
+        let g = video::Guidance { cond: &t, uncond, cfg };
+        let kind = pixelago_engine::sampling::solvers::Sampler::ResMultistep;
+        let mut n = 0;
+        video::sample(&e, &m, kind, &g, &s, &y, &[1.0, 0.9, 0.5, 0.0], 3, |k, of, p| {
+            let p = p.expect("a preview each step");
+            assert_eq!((of, p.w, p.h, p.rgb.len()), (3, 12, 8, 3 * 96));
+            n = k;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        let (v, a) = video::split(&e, &y, &s).unwrap();
+        assert_eq!(
+            (v.shape.0.as_slice(), a.shape.0.as_slice()),
+            (&[24, 7, 8, 12][..], &[32, 2, 37][..])
+        );
+        let back = video::join(&e, &v, &a, &s).unwrap();
+        assert!(bits(&back.to_f32().unwrap()) == bits(&y.to_f32().unwrap()));
+        steps.push(y.to_f32().unwrap());
+    }
+    let d = steps[0]
+        .iter()
+        .zip(&steps[1])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(d < 1e-3, "guided by the prompt itself: {d}");
+    m.free(&e).unwrap();
+    let m = Sampler::load_as(&e, &path, Residency::Park, Residency::Park).unwrap();
+    assert!(
+        bits(&call(&m, (8192, 1))) == bits(&want),
+        "streamed, the velocity differs"
+    );
+    m.free(&e).unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The video VAE's decoder on two runs of frames and tiles three deep (480 pixels): pinned, and streamed alike.
+#[test]
+fn video_vae_pinned_and_streamed_alike() {
+    let path = temp("vae-video");
+    // (2048 wide in the file's norm alone tells it from the image VAE: this one is too, with a small MLP)
+    let (dim, ff) = (2048, 256);
+    let mut g = Gen::new(43);
+    let sd = 1.0 / (dim as f32).sqrt();
+    g.f16("latents_mean", &[24], 0.1, 0.0);
+    g.f16("latents_std", &[24], 0.1, 1.0);
+    g.f16("post_quant_conv.weight", &[24, 24, 1, 1, 1], 1.0 / 24f32.sqrt(), 0.0);
+    g.f16("post_quant_conv.bias", &[24], 0.1, 0.0);
+    g.f16("decoder.x_embedder.weight", &[dim, 24], 0.2, 0.0);
+    g.f16("decoder.x_embedder.bias", &[dim], 0.1, 0.0);
+    g.f16("decoder.register_tokens", &[1, 4, dim], 1.0, 0.0);
+    for b in 0..2 {
+        let p = format!("decoder.transformer_blocks.{b}");
+        for n in ["norm1.weight", "norm2.weight"] {
+            g.f16(&format!("{p}.{n}"), &[dim], 0.2, 1.0);
+        }
+        for n in ["scale1", "scale2"] {
+            g.f16(&format!("{p}.{n}"), &[dim], 0.1, 0.3);
+        }
+        for (n, o, i) in [
+            ("attn.to_qkv", 3 * dim, dim),
+            ("attn.to_out", dim, dim),
+            ("ff.w1", 2 * ff, dim),
+            ("ff.w2", dim, ff),
+        ] {
+            let f = if i == ff { 1.0 / (ff as f32).sqrt() } else { sd };
+            g.f16(&format!("{p}.{n}.weight"), &[o, i], f, 0.0);
+            g.f16(&format!("{p}.{n}.bias"), &[o], 0.1, 0.0);
+        }
+    }
+    g.f16("decoder.norm_out.weight", &[dim], 0.2, 1.0);
+    g.f16("decoder.norm_out.bias", &[dim], 0.1, 0.0);
+    g.f16("decoder.proj_out.weight", &[3072, dim], 1.0 * sd, 0.0);
+    g.f16("decoder.proj_out.bias", &[3072], 0.2, 0.0);
+    write_st(&path, &g.t);
+    let ck = Checkpoint::open(&path).unwrap();
+    assert_eq!(recognise(Part::Vae, &ck), Ok(MINIMAX_VIDEO));
+    drop(ck);
+    let Some(e) = engine() else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let s = VideoShape::of(256, 480, 39);
+    let mut r = Rng::new(19);
+    let lat = r.vec_f32(s.video_values());
+    let lat = Tensor::from_f32(&e.dev, [24, s.frames, s.h, s.w], &lat).unwrap();
+    let decode = |v: &VideoVae| {
+        let mut out: Vec<Vec<u8>> = vec![];
+        v.decode(&e, &lat, &mut |f| {
+            out.push(f.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        out
+    };
+    let v = VideoVae::load(&e, &path, Residency::Load).unwrap();
+    let want = decode(&v);
+    v.free(&e).unwrap();
+    assert_eq!((want.len(), want[0].len()), (s.video_frames(), 3 * 256 * 480));
+    let px: Vec<f32> = want.iter().flatten().map(|b| *b as f32).collect();
+    pin(
+        "video frames",
+        &px,
+        &[
+            14376960.0,
+            114.67213033909812,
+            114.67213033909812,
+            119.85684612843333,
+            99.0,
+            138.0,
+            208.0,
+            114.0,
+            139.0,
+            107.0,
+            185.0,
+            150.0,
+        ],
+        1e-2,
+    );
+    let v = VideoVae::load(&e, &path, Residency::Park).unwrap();
+    assert!(decode(&v) == want, "streamed, the frames differ");
+    assert_eq!(e.weights.held().1, 0);
+    v.make_resident(&e).unwrap();
+    assert!(decode(&v) == want, "resident, the frames differ");
+    // a caller that stops ends the decode
+    let mut n = 0;
+    let r = v.decode(&e, &lat, &mut |_| {
+        n += 1;
+        if n == 2 {
+            Err(pixelago_engine::error::Error::Interrupted)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(r, Err(pixelago_engine::error::Error::Interrupted)) && n == 2);
+    v.free(&e).unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The audio VAE's decoder, 800 samples a latent frame in each ear: pinned, each ear on its own.
+#[test]
+fn audio_vae_pinned() {
+    let path = temp("vae-audio");
+    let (wide, mut ch) = (64, 256);
+    let mut g = Gen::new(47);
+    let conv = |g: &mut Gen, n: &str, shape: [usize; 3], fan: usize, bias: usize| {
+        g.f32(&format!("{n}.weight"), &shape, 1.5 / (fan as f32).sqrt(), 0.0);
+        if bias > 0 {
+            g.f32(&format!("{n}.bias"), &[bias], 0.02, 0.0);
+        }
+    };
+    let snake = |g: &mut Gen, n: &str, ch: usize| {
+        g.f32(&format!("{n}.act.alpha"), &[ch], 0.3, 0.0);
+        g.f32(&format!("{n}.act.beta"), &[ch], 0.3, 0.0);
+        g.f32(&format!("{n}.upsample.filter"), &[1, 1, 12], 0.02, 1.0 / 12.0);
+        g.f32(&format!("{n}.downsample.lowpass.filter"), &[1, 1, 12], 0.02, 1.0 / 12.0);
+    };
+    g.f32("latents_mean", &[32], 0.1, 0.0);
+    g.f32("latents_std", &[32], 0.1, 1.0);
+    conv(&mut g, "dec_in_proj", [wide, 32, 1], 32, wide);
+    conv(&mut g, "decoder.conv_pre", [ch, wide, 7], 7 * wide, ch);
+    for (s, taps) in [9, 9, 4, 4, 4, 4, 4].into_iter().enumerate() {
+        conv(
+            &mut g,
+            &format!("decoder.ups.{s}.0"),
+            [ch, ch / 2, taps],
+            2 * ch,
+            ch / 2,
+        );
+        ch /= 2;
+        for (j, taps) in [3, 7, 11].into_iter().enumerate() {
+            let p = format!("decoder.resblocks.{}", 3 * s + j);
+            for l in 0..3 {
+                conv(&mut g, &format!("{p}.convs1.{l}"), [ch, ch, taps], 4 * taps * ch, ch);
+                conv(&mut g, &format!("{p}.convs2.{l}"), [ch, ch, taps], 4 * taps * ch, ch);
+            }
+            for k in 0..6 {
+                snake(&mut g, &format!("{p}.activations.{k}"), ch);
+            }
+        }
+    }
+    snake(&mut g, "decoder.activation_post", ch);
+    conv(&mut g, "decoder.conv_post", [1, ch, 7], 40 * ch, 0);
+    write_st(&path, &g.t);
+    let ck = Checkpoint::open(&path).unwrap();
+    assert_eq!(recognise(Part::Vae, &ck), Ok(MINIMAX_AUDIO));
+    drop(ck);
+    let Some(e) = engine() else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let vae = AudioVae::load(&path).unwrap();
+    let mut r = Rng::new(23);
+    let v = r.vec_f32(32 * 2 * 9);
+    let got = vae
+        .decode(&e, &Tensor::from_f32(&e.dev, [32, 2, 9], &v).unwrap())
+        .unwrap();
+    assert_eq!((got.len(), got[0].len(), got[1].len()), (2, 7200, 7200));
+    pin(
+        "sound",
+        &got.concat(),
+        &[
+            14400.0,
+            0.000887521909751538,
+            0.006604455361563548,
+            0.008508757710586498,
+            0.005503685679286718,
+            -0.004861540161073208,
+            0.00478191627189517,
+            -0.0053358739241957664,
+            -0.001843311358243227,
+            0.003667187876999378,
+            -0.002886166563257575,
+            0.0031712776981294155,
+        ],
+        2e-3,
+    );
+    // the ears swapped: the same sounds, swapped
+    let w: Vec<f32> = v.chunks(18).flat_map(|c| [&c[9..], &c[..9]].concat()).collect();
+    let back = vae
+        .decode(&e, &Tensor::from_f32(&e.dev, [32, 2, 9], &w).unwrap())
+        .unwrap();
+    assert!(bits(&back[0]) == bits(&got[1]) && bits(&back[1]) == bits(&got[0]));
+    let _ = std::fs::remove_file(&path);
 }
