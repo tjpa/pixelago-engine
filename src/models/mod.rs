@@ -57,6 +57,7 @@ models!(
     ltx::dit::Dit,
     ltx::video_decoder::VideoDecoder,
     ltx::sound_vae::SoundVae,
+    ltx::latent_upscaler::LatentUpscaler,
     moss::te::TextEncoder,
     moss::dit::Dit,
     flux2::dit::Dit,

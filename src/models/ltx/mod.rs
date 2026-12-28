@@ -1,9 +1,12 @@
 //! LTX-2.5: a video model that makes the picture and its sound together. Its text encoder is a Gemma 4 12B of its own
 //! (te.rs), its diffusion model dit.rs. Its video VAE is a decoder (video_decoder.rs) and an encoder of pictures
-//! (frame_encoder.rs); its sound VAE is sound_vae.rs.
+//! (frame_encoder.rs); its sound VAE is sound_vae.rs. A video is made at half its size (sampler.rs), upscaled as a latent
+//! (latent_upscaler.rs), and sampled again for a few steps.
 
 pub mod dit;
 pub mod frame_encoder;
+pub mod latent_upscaler;
+pub mod sampler;
 pub mod sound_vae;
 pub mod te;
 pub mod video_decoder;

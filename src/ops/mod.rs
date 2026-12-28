@@ -15,7 +15,7 @@ pub use conv::{
 };
 pub use elementwise::{add, cast, cast_into, copy_cols, mul, rms_norm, scale_cols_bf16, silu, timestep_embedding};
 pub use fx::{Fx, bits, fx};
-pub use matmul::{MatB, Precision, gemm_f32_strided, matmul, matmul_acc_bf16};
+pub use matmul::{MatB, Precision, gemm_f32_strided, gemm_half, matmul, matmul_acc_bf16};
 
 use crate::device::KernelSource;
 

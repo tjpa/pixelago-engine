@@ -83,7 +83,7 @@ fn the_check_finds_what_the_engine_rejects() {
             p(
                 Some(2),
                 Some("sampler"),
-                "not one of its choices (euler, heun, dpmpp_2m, uni_pc, uni_pc_bh2, er_sde, res_multistep)"
+                "not one of its choices (euler, heun, dpmpp_2m, uni_pc, uni_pc_bh2, er_sde, res_multistep, euler_ancestral)"
             ),
             p(Some(4), Some("vae"), "a wire from a node that is not in the workflow"),
         ]

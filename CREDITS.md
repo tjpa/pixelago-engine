@@ -42,7 +42,7 @@ Functions", Theory of Computing 8, 2012.
 `src/sampling/solvers.rs` and `src/sampling/schedule.rs` follow k-diffusion (Katherine Crowson, MIT) for how its
 samplers step through the denoised estimate and how its schedules (`get_sigmas_*`) place the sigmas, and ComfyUI
 (comfyanonymous and contributors, GPL-3.0) for the samplers and schedules a graph names there: the uni_pc, uni_pc_bh2,
-er_sde and res_multistep samplers as it writes them, its schedules (simple, normal, ddim_uniform, beta,
+er_sde, res_multistep and euler_ancestral (for flow models) samplers as it writes them, its schedules (simple, normal, ddim_uniform, beta,
 linear_quadratic, kl_optimal), and Sample's denoise as its KSampler takes it, so that a graph's sampler, scheduler and
 seed give the images they give there. The methods are their authors':
 
@@ -125,7 +125,7 @@ it matches the model's weights.
 - LTX-2.5 (`src/models/ltx/`): Lightricks (github.com/Lightricks/LTX-2, code Apache-2.0; weights LTX-2.x Community
   License Agreement). Its text encoder is a Gemma 4 12B (Google; `kernels/gemma4.cu`), whose layers follow the
   published configuration and ComfyUI's implementation of them. What its diffusion model (`kernels/ltx.cu`) and
-  its video VAE (`kernels/ltx_vae.cu`) compute follows the authors' code. The VAE's window attention is neighborhood
+  its video VAE and latent upscaler (`kernels/ltx_vae.cu`) compute follows the authors' code. The VAE's window attention is neighborhood
   attention: Ali Hassani, Steven Walton, Jiachen Li, Shen Li, Humphrey Shi, "Neighborhood Attention Transformer", 2023
   (github.com/SHI-Labs/NATTEN), whose rule for windows at the edges it keeps.
   Its sound VAE's two vocoders are of BigVGAN's design (above); both models run it from `src/models/sound.rs` and

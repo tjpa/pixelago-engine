@@ -2072,7 +2072,7 @@ mod tests {
         );
         assert_eq!(
             (a[8].clone(), a[9].clone()),
-            (Arg::Enum(7), Arg::Enum(9)),
+            (Arg::Enum(crate::sampling::solvers::SAMPLERS.len() as u32), Arg::Enum(9)),
             "an unknown choice is past the last"
         );
         assert_eq!(a[5], Arg::Num(200), "steps 0 is out of 1..=200: sent as span + 1");

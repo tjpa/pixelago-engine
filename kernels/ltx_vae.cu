@@ -350,3 +350,43 @@ extern "C" __global__ void ve_halve(const float* y, const float* x, float* o, in
   for (int j = k * run; j < (k + 1) * run; j++) sum += x[(j / p) * hw + (i64)(yy + j / s % s) * w + xx + j % s];
   o[i] = y[(k / p) * hw + (i64)(yy + k / s % s) * w + xx + k % s] + sum / (float)run;
 }
+
+// ---- the latent upscaler: grids of [channels, frames, lines, columns], F32 ----
+
+// the inputs of a convolution of 3 x 3 x 3, or of 3 x 3 in each frame (taps 27 or 9), padded by one with zeros:
+// col[c * taps + k][j] (rows `ld` apart) is what tap k (frame, line, column) of output place p0 + j reads of channel c, as BF16, F16 or
+// F32 (kind 0, 1, 2). One grid row a (channel, tap)
+extern "C" __global__ void lu_columns(const float* x, void* col, int taps, int f, int h, int w, i64 p0, int pc,
+                                      int ld, int kind) {
+  int r = blockIdx.y, k = r % taps, c = r / taps;
+  int dt = taps == 27 ? k / 9 - 1 : 0, dy = k / 3 % 3 - 1, dx = k % 3 - 1;
+  const float* xc = x + (i64)c * f * h * w;
+  i64 row = (i64)r * ld;
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < pc; j += gridDim.x * blockDim.x) {
+    unsigned p = (unsigned)(p0 + j), line = p / (unsigned)w;
+    int xx = (int)(p % (unsigned)w) + dx, y = (int)(line % (unsigned)h) + dy, t = (int)(line / (unsigned)h) + dt;
+    bool in = t >= 0 && t < f && y >= 0 && y < h && xx >= 0 && xx < w;
+    float v = in ? xc[((i64)t * h + y) * w + xx] : 0.0f;
+    if (kind == 0) ((__nv_bfloat16*)col)[row + j] = __float2bfloat16_rn(v);
+    else if (kind == 1) ((__half*)col)[row + j] = __float2half_rn(v);
+    else ((float*)col)[row + j] = v;
+  }
+}
+
+// four channels of a place as the 2 x 2 places it becomes: o[c][t][y][x] = x[4 c + 2 (y % 2) + x % 2][t][y / 2][x / 2].
+// x [4 c, f, h, w]. One thread a value of o
+extern "C" __global__ void lu_shuffle(const float* x, float* o, int f, int h, int w, i64 n) {
+  i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int xx = i % (2 * w), y = i / (2 * w) % (2 * h);
+  i64 plane = i / (2 * w) / (2 * h), t = plane % f, c = plane / f;
+  o[i] = x[(((4 * c + y % 2 * 2 + xx % 2) * f + t) * h + y / 2) * w + xx / 2];
+}
+
+// o = silu(x + y). One thread a value
+extern "C" __global__ void lu_join(const float* x, const float* y, float* o, i64 n) {
+  i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float v = x[i] + y[i];
+  o[i] = v / (1.0f + expf(-v));
+}

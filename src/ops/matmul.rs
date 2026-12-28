@@ -238,6 +238,65 @@ fn sgemm(
     }
 }
 
+/// A column-major product of half-precision values summed in F32: C(m x n) = A(m x k) . B(k x n), A and B of one type
+/// (BF16 or F16), A's columns `lda` apart and B's without gaps, C F32 from its value `oc` on with columns `ldc` apart.
+/// (An `lda` that is odd halves the rate.)
+pub fn gemm_half(
+    e: &Engine,
+    [m, n, k]: [usize; 3],
+    (a, lda): (&Tensor, usize),
+    b: &Tensor,
+    (c, ldc, oc): (&Tensor, usize, usize),
+) -> Result<()> {
+    let kind = match (a.dt, b.dt) {
+        (DType::BF16, DType::BF16) => cb::cudaDataType::CUDA_R_16BF,
+        (DType::F16, DType::F16) => cb::cudaDataType::CUDA_R_16F,
+        (x, y) => return Err(Error::Shape(format!("gemm_half: {x:?} by {y:?}"))),
+    };
+    ensure!(
+        m > 0 && n > 0 && k > 0 && lda >= m && ldc >= m && [lda, ldc, n, k].iter().all(|&x| x <= i32::MAX as usize),
+        "gemm_half: {m} x {n} x {k}, columns {ldc} apart"
+    );
+    ensure!(
+        a.numel() >= (k - 1) * lda + m
+            && b.numel() >= k * n
+            && c.dt == DType::F32
+            && c.numel() >= oc + (n - 1) * ldc + m,
+        "gemm_half: {:?} by {:?} into {:?} {:?}",
+        a.shape,
+        b.shape,
+        c.dt,
+        c.shape
+    );
+    let (one, zero) = (1f32, 0f32);
+    let blas = e.dev.blas.lock().unwrap();
+    e.dev.ctx.bind_to_thread()?;
+    let st = unsafe {
+        cb::cublasGemmEx(
+            *blas.handle(),
+            op(false),
+            op(false),
+            m as i32,
+            n as i32,
+            k as i32,
+            &one as *const f32 as *const _,
+            a.ptr() as *const _,
+            kind,
+            lda as i32,
+            b.ptr() as *const _,
+            kind,
+            k as i32,
+            &zero as *const f32 as *const _,
+            (c.ptr() + 4 * oc as u64) as *mut _,
+            cb::cudaDataType::CUDA_R_32F,
+            ldc as i32,
+            cb::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cb::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+        )
+    };
+    blas_check(st, &format!("cublasGemmEx ({:?}, {m} x {n} x {k})", a.dt))
+}
+
 /// A column-major F32 strided-batched product, exactly as torch calls it: for each batch b, C_b(m x n) = op(A_b) .
 /// op(B_b), with A, B and C starting `oa`, `ob`, `oc` values into their tensors and strides `sa`, `sb`, `sc` values
 /// between batches. `tf32` runs it on tensor cores in TF32.

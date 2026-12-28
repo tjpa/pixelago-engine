@@ -351,6 +351,24 @@ there.
   - It must run in full f32. Its sound is 3e-6 off a run in f64; a run with tensor-core f32 convolutions is 4e-3 off.
   - 5 s of sound takes 0.13 s and 0.4 GB, 20 s takes 0.4 s and 1.4 GB, the weights' upload included.
   - Only the decoder is built. Encoding a sound waits for Load audio (stage 6).
+- **The latent upscaler** is built, not yet on a node (`src/models/ltx/latent_upscaler.rs`,
+  `examples/ltx_upscale_check.rs`). Its products read fp16 and sum in f32. The latent is 7.8e-4 off a run in f64; a run
+  of the model in bf16, its file's type, is 9e-2 off. 960×544×121 takes 0.17 s, and 0.7 GB beside its 1 GB of weights.
+- **The second pass** works (`src/models/ltx/sampler.rs`, `examples/ltx_video.rs`: a prompt to an MP4). It mixes noise into
+  the upscaled latent and the first pass's sound up to sigma 0.85, and samples both for three steps more.
+  `euler_ancestral` is in Sample's list for every model.
+
+    | 1280×704, 121 frames, with sound | Weights on the GPU | Weights streamed |
+    | --- | --- | --- |
+    | Text | 1.6 s | 4.9 s |
+    | First pass, at 640×352, with the model's loading | 4.6 s | 11.4 s |
+    | Upscaling | 0.2 s | 0.4 s |
+    | Second pass | 4.4 s | 4.6 s |
+    | Frames | 3.9 s | 5.2 s |
+    | Sound | 0.4 s | 0.4 s |
+    | In all, with saving | 15.4 s | 27.2 s |
+
+- **Still to do:** the nodes, their ports and formats, and the downloads.
 
 ## Not settled
 

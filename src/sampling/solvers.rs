@@ -1,5 +1,5 @@
-//! The deterministic samplers (Euler, Heun, DPM++ 2M, UniPC with variants bh1 and bh2, res_multistep) and
-//! ER-SDE-Solver-3, written once over a model's prediction: its velocity for the prompt and the negative prompt and the
+//! The deterministic samplers (Euler, Heun, DPM++ 2M, UniPC with variants bh1 and bh2, res_multistep),
+//! ER-SDE-Solver-3 and ancestral Euler, written once over a model's prediction: its velocity for the prompt and the negative prompt and the
 //! CFG scale (`Pred`), whose denoised estimate is x - sigma v. Each family's model call (guidance, control, references)
 //! stays in its closure. Step coefficients are worked out on the CPU in f64; the tensors are combined on the GPU
 //! (kernels/sampling.cu).
@@ -40,10 +40,12 @@ pub enum Sampler {
     ResMultistep,
     /// stochastic: it adds noise each step (`noise`), the engine's own
     ErSde,
+    /// stochastic, for flow models: an Euler step past the next sigma, and noise back up to it
+    EulerAncestral,
 }
 
 /// The samplers by name, in the order Sample lists them.
-pub const SAMPLERS: [(&str, Sampler); 7] = [
+pub const SAMPLERS: [(&str, Sampler); 8] = [
     ("euler", Sampler::Euler),
     ("heun", Sampler::Heun),
     ("dpmpp_2m", Sampler::Dpmpp2m),
@@ -51,6 +53,7 @@ pub const SAMPLERS: [(&str, Sampler); 7] = [
     ("uni_pc_bh2", Sampler::UniPcBh2),
     ("er_sde", Sampler::ErSde),
     ("res_multistep", Sampler::ResMultistep),
+    ("euler_ancestral", Sampler::EulerAncestral),
 ];
 
 /// The model, at a latent and a sigma.
@@ -215,7 +218,7 @@ impl Inpaint {
 }
 
 /// Samples from `x` (the starting latent, noise times the first sigma), in place, over `sigmas` (from the largest down
-/// to 0). `model` is called at each point the sampler needs; `noise(step)` gives er_sde's noise after a step; `each(step,
+/// to 0). `model` is called at each point the sampler needs; `noise(step)` gives the noise a stochastic one adds after a step; `each(step,
 /// steps, x)` is called after every step (from 1), and an error from it ends sampling. With `inpaint` the latent is
 /// kept outside its mask (`Inpaint::call`).
 #[allow(clippy::too_many_arguments)]
@@ -248,6 +251,7 @@ pub fn sample(
         Sampler::UniPcBh2 => uni_pc(e, x, sigmas, true, model, each),
         Sampler::ResMultistep => res_multistep(e, x, sigmas, model, each),
         Sampler::ErSde => er_sde(e, ms, x, sigmas, model, noise, each),
+        Sampler::EulerAncestral => euler_ancestral(e, x, sigmas, model, noise, each),
     }
 }
 
@@ -561,6 +565,42 @@ fn uni_pc(
     lincomb(e, x, &[((1.0 + ts[steps] * ts[steps]).sqrt(), &xv)])
 }
 
+/// What one ancestral step keeps of x, takes of the denoised estimate and adds of new noise. At sigma s a flow model's
+/// latent is (1 - s) picture + s noise. The step goes to d = s' s' / s, below the next sigma s'; what it finds there is
+/// scaled so that its share of the picture is 1 - s', and new noise makes up the rest of s' (variances add).
+fn ancestral(s: f64, next: f64) -> [f64; 3] {
+    let down = next * next / s;
+    let keep = (1.0 - next) / (1.0 - down);
+    let old = down * keep;
+    [
+        down / s * keep,
+        (1.0 - down / s) * keep,
+        (next * next - old * old).max(0.0).sqrt(),
+    ]
+}
+
+fn euler_ancestral(
+    e: &Engine,
+    x: &Tensor,
+    s: &[f32],
+    model: &mut Model,
+    noise: &mut dyn FnMut(usize) -> Result<Tensor>,
+    each: &mut dyn FnMut(usize, usize, &Tensor) -> Result<()>,
+) -> Result<()> {
+    let steps = s.len() - 1;
+    for k in 0..steps {
+        let d = denoised(e, x, &model(x, s[k])?, s[k])?;
+        if s[k + 1] == 0.0 {
+            lincomb(e, x, &[(1.0, &d)])?;
+        } else {
+            let [a, b, c] = ancestral(s[k] as f64, s[k + 1] as f64);
+            lincomb(e, x, &[(a, x), (b, &d), (c, &noise(k)?)])?;
+        }
+        each(k + 1, steps, x)?;
+    }
+    Ok(())
+}
+
 /// er_sde's noise scaler: x (e^(x^0.3) + 10).
 fn er_scale(x: f64) -> f64 {
     x * (x.powf(0.3).exp() + 10.0)
@@ -663,6 +703,27 @@ mod tests {
     use super::*;
     use crate::sampling::fixture::{C, TRAJECTORIES, X0};
     use crate::sampling::schedule::schedule;
+
+    /// An ancestral step leaves a latent as the next sigma has it: 1 - s' of the picture, and noise of deviation s'.
+    #[test]
+    fn an_ancestral_step_lands_on_the_next_sigma() {
+        for (s, next) in [
+            (1.0, 0.99375),
+            (0.975, 0.909375),
+            (0.85, 0.725),
+            (0.725, 0.421875),
+            (0.4, 0.01),
+        ] {
+            let [a, b, c] = ancestral(s, next);
+            assert!(
+                (a * (1.0 - s) + b - (1.0 - next)).abs() < 1e-12,
+                "{s} to {next}: the picture"
+            );
+            assert!((a * s).hypot(c) - next < 1e-12 && c > 0.0, "{s} to {next}: the noise");
+            // (a sampler without new noise would keep all of the old)
+            assert!(a * s < next, "{s} to {next}: the old noise");
+        }
+    }
 
     /// Each sampler on the toy model D(x, sigma) = x / (1 + sigma^2) + C sigma / (1 + sigma) (its velocity
     /// (x - D) / sigma = x sigma / (1 + sigma^2) - C / (1 + sigma)) against a recorded run of it.

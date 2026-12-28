@@ -2007,7 +2007,8 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                     .map(|i| Input::Num(i as i64));
             }
             u.help = Some(
-                "The standard samplers; er_sde adds noise every step, from the engine's own random numbers.".into(),
+                "The standard samplers; er_sde and euler_ancestral add noise every step, from the engine's own random numbers."
+                    .into(),
             );
         }
         ("Sample", "scheduler") => {
