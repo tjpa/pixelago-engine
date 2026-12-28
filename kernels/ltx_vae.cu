@@ -339,16 +339,36 @@ extern "C" __global__ void ve_norm(const float* x, float* o, int c, i64 n, float
   }
 }
 
-// A halving: `st` equal frames and s x s places of a channel become channels of one place, of the convolution's y
-// [oc / (st s s), h, w], plus x [c, h, w] made so too and averaged down to oc channels in runs. o [oc, h / s, w / s]
-extern "C" __global__ void ve_halve(const float* y, const float* x, float* o, int c, int oc, int h, int w, int st, int s) {
+// A halving: `st` frames (1, or 2: y and y1, x and x1) and s x s places of a channel become channels of one place, of the
+// convolution's y [oc / (st s s), h, w], plus x [c, h, w] made so too and averaged down to oc channels in runs.
+// o [oc, h / s, w / s]
+extern "C" __global__ void ve_halve(const float* y, const float* y1, const float* x, const float* x1, float* o, int c,
+                                    int oc, int h, int w, int st, int s) {
   const int ho = h / s, wo = w / s, p = st * s * s, run = c * p / oc;
   const i64 i = (i64)blockIdx.x * 256 + threadIdx.x, hw = (i64)h * w;
   if (i >= (i64)oc * ho * wo) return;
   const int k = (int)(i / ((i64)ho * wo)), yy = (int)(i / wo % ho) * s, xx = (int)(i % wo) * s;
   float sum = 0.f;
-  for (int j = k * run; j < (k + 1) * run; j++) sum += x[(j / p) * hw + (i64)(yy + j / s % s) * w + xx + j % s];
-  o[i] = y[(k / p) * hw + (i64)(yy + k / s % s) * w + xx + k % s] + sum / (float)run;
+  for (int j = k * run; j < (k + 1) * run; j++)
+    sum += (j / (s * s) % st ? x1 : x)[(j / p) * hw + (i64)(yy + j / s % s) * w + xx + j % s];
+  o[i] = (k / (s * s) % st ? y1 : y)[(k / p) * hw + (i64)(yy + k / s % s) * w + xx + k % s] + sum / (float)run;
+}
+
+// the inputs of a convolution of three frames x0, x1, x2 [channels, h, w] (each 3 x 3 places, padded by one with zeros) to
+// one: col[(t * channels + c) * 9 + k][j] (rows `ld` apart) is what tap k (line, column) of output place p0 + j reads of
+// channel c of frame t. One grid row a tap of 32 channels of a frame, one thread a place
+extern "C" __global__ void ve_columns(const float* x0, const float* x1, const float* x2, __half* col, int channels, int h,
+                                      int w, i64 p0, int pc, int ld) {
+  const int j = blockIdx.x * 256 + threadIdx.x;
+  if (j >= pc) return;
+  const int sets = (channels + 31) / 32, k = blockIdx.y % 9, set = blockIdx.y / 9 % sets, t = blockIdx.y / 9 / sets;
+  const int c0 = set * 32, c1 = c0 + 32 < channels ? c0 + 32 : channels, p = (int)(p0 + j);
+  const int xx = p % w + k % 3 - 1, y = p / w + k / 3 - 1;
+  const bool in = y >= 0 && y < h && xx >= 0 && xx < w;
+  const float* x = (t == 0 ? x0 : t == 1 ? x1 : x2) + (i64)y * w + xx;
+  const i64 hw = (i64)h * w;
+  for (int c = c0; c < c1; c++)
+    col[(((i64)t * channels + c) * 9 + k) * ld + j] = __float2half_rn(in ? x[c * hw] : 0.f);
 }
 
 // ---- the latent upscaler: grids of [channels, frames, lines, columns], F32 ----

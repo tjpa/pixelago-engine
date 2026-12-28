@@ -4,6 +4,8 @@
 //!
 //! A frame held at strength s keeps s of its picture: it is sampled at 1 - s of the video's sigma. The video's first
 //! latent frame is one picture, so one held there takes its place; any other follows the video's own frames as a guide.
+//! A clip begins and ends with latent frames of the video and takes their place. (Held as guides instead, its frames came
+//! out 0.3 to 1.3 dB further from it, and every one of them made the calls longer.)
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -76,12 +78,44 @@ pub fn noise(e: &Engine, v: &Video, seed: u64) -> Result<Tensor> {
     Tensor::from_f32(&e.dev, [n.len()], &n)
 }
 
-/// A picture the video shows: at which of its frames, its latent ([128, 1, h, w]), and how much of it is kept.
+/// A picture or a clip the video shows: from which of its frames on and how many of them, its latent ([128, n, h, w]),
+/// and how much of it is kept.
 #[derive(Clone)]
 pub struct Held {
     pub frame: usize,
+    pub frames: usize,
     pub latent: Tensor,
     pub strength: f32,
+}
+
+impl Held {
+    fn span(&self) -> Range<usize> {
+        self.frame..self.frame + self.frames
+    }
+
+    /// Its size in latent cells: height and width.
+    fn size(&self) -> &[usize] {
+        &self.latent.shape.0[2..]
+    }
+
+    /// The first of the video's latent frames whose place it takes (None: it follows them as a guide).
+    fn place(&self) -> Option<usize> {
+        (self.frame == 0 || self.frames > 1).then(|| self.frame.div_ceil(FRAMES))
+    }
+}
+
+/// The frames taken of a clip of `len` at `clip_fps`, held in a video of `frames` at `fps` from frame `at` on, and the frame
+/// they begin at: 8 k + 1 of them at the video's beginning, and 8 k from within it, where they begin with one of its latent
+/// frames (8 j + 1, the one at or before `at`). None when fewer than 9, or 8, are left.
+pub fn clip_frames(len: usize, clip_fps: f64, at: usize, frames: usize, fps: f64) -> Option<(usize, Vec<usize>)> {
+    let (at, one) = match at {
+        0 => (0, 1),
+        at => ((at - 1) / FRAMES * FRAMES + 1, 0),
+    };
+    let shown = |i: usize| (i as f64 * clip_fps / fps + 1e-6) as usize;
+    let n = (0..frames.saturating_sub(at)).take_while(|i| shown(*i) < len).count();
+    let n = n.checked_sub(one)? / FRAMES * FRAMES;
+    (n > 0).then(|| (at, (0..n + one).map(shown).collect()))
 }
 
 /// A sound the video has, kept as it is: at which of the sound's latent frames it begins, and its latent ([8, n, 16]).
@@ -106,7 +140,7 @@ impl HeldSound {
     }
 }
 
-/// Whether two sounds can both be held: one ends before the other begins, or just as it does.
+/// Whether two sounds, or two pictures or clips, can both be held: one ends before the other begins, or just as it does.
 fn apart(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.end <= b.start || b.end <= a.start
 }
@@ -120,10 +154,9 @@ pub struct Cond {
 }
 
 impl Cond {
-    /// This with `new` held too, and the frames that gave way to it: one already at its place, and those of another
-    /// size.
+    /// This with `new` held too, and the frames of what gave way to it: what is at its place, and what is of another size.
     pub fn hold(&self, new: Held) -> (Cond, Vec<usize>) {
-        let stays = |k: &Held| k.frame != new.frame && k.latent.shape == new.latent.shape;
+        let stays = |k: &Held| apart(&k.span(), &new.span()) && k.size() == new.size();
         let (mut held, gone): (Vec<_>, Vec<_>) = self.held.iter().cloned().partition(stays);
         held.push(new);
         (Cond { held, ..self.clone() }, gone.iter().map(|k| k.frame).collect())
@@ -149,18 +182,22 @@ impl Cond {
                 seconds(v.sound)
             ));
         }
-        let last = (v.frames - 1) * FRAMES;
-        let off = (self.held.iter()).find(|k| k.latent.shape.0 != [CH, 1, v.h, v.w] || k.frame > last)?;
+        let frames = (v.frames - 1) * FRAMES + 1;
+        let off = (self.held.iter()).find(|k| k.size() != [v.h, v.w] || k.span().end > frames)?;
         let [_, _, h, w] = off.latent.shape.dims4("a held frame").ok()?;
         Some(format!(
-            "the conditioning holds frame {} of a video of {} x {}, and the latent is {} x {} with {} frames. Put a Frame \
-             guide between them, with this latent, to hold the frame at its size",
-            off.frame,
+            "the conditioning holds {} of a video of {} x {}, and the latent is {} x {} with {} frames. Put a Frame \
+             guide between them, with this latent, to hold {} at its size",
+            match off.frames {
+                1 => format!("frame {}", off.frame),
+                n => format!("a clip at frames {} to {}", off.frame, off.frame + n - 1),
+            },
             w * PIXELS,
             h * PIXELS,
             v.w * PIXELS,
             v.h * PIXELS,
-            last + 1
+            frames,
+            if off.frames == 1 { "the frame" } else { "the clip" }
         ))
     }
 }
@@ -203,28 +240,27 @@ impl Start {
             video.shape,
             sound.shape
         );
-        let (first, guides): (Vec<&Held>, Vec<&Held>) = held.iter().partition(|k| k.frame == 0);
+        let (placed, guides): (Vec<&Held>, Vec<&Held>) = held.iter().partition(|k| k.place().is_some());
         let mut v = v.clone();
         v.guides = guides.iter().map(|k| k.frame).collect();
         let (nv, ns) = (v.video_values(), v.sound_values());
         let latents = Tensor::alloc(&e.dev, DType::F32, [nv + ns])?;
         let all = latents
             .slice0(0, nv)?
-            .reshape([CH, v.frames + guides.len(), v.h, v.w])?;
+            .reshape([CH, v.frames + v.guides.len(), v.h, v.w])?;
         put(e, &all, video, 0)?;
-        let mut anew = vec![1.0; v.frames + guides.len()];
-        for (at, k) in first
-            .iter()
-            .map(|k| (0, k))
-            .chain(guides.iter().enumerate().map(|(i, k)| (v.frames + i, k)))
-        {
+        let mut anew = vec![1.0; v.frames + v.guides.len()];
+        let placed = placed.iter().map(|k| (k.place().unwrap_or(0), v.frames, k));
+        let guides = guides.iter().enumerate().map(|(i, k)| (v.frames + i, anew.len(), k));
+        for (at, end, k) in placed.chain(guides).collect::<Vec<_>>() {
+            let n = k.latent.shape.0.get(1).copied().unwrap_or(0);
             ensure!(
-                k.latent.shape.0 == [CH, 1, v.h, v.w],
-                "a held frame of {:?}",
+                k.latent.shape.0 == [CH, n, v.h, v.w] && at + n <= end,
+                "held frames of {:?} at {at} of {end}",
                 k.latent.shape
             );
             put(e, &all, &k.latent, at)?;
-            anew[at] = (1.0 - k.strength).clamp(0.0, 1.0);
+            anew[at..at + n].fill((1.0 - k.strength).clamp(0.0, 1.0));
         }
         lincomb(e, &latents.slice0(nv, ns)?, &[(1.0, &sound.reshape([ns])?)])?;
         let mut sound_anew = vec![1.0; v.sound];
@@ -410,6 +446,24 @@ mod tests {
         assert_eq!(frames_for(501, 24), 129);
         assert_eq!(frames_for(1, 24), 9);
         assert_eq!(frames_for(500, 25), 129);
+    }
+
+    /// A clip is taken at the video's rate, in the lengths its latent frames make, and begins with one of the video's.
+    #[test]
+    fn a_clip_begins_and_ends_with_latent_frames() {
+        // (a clip of 30 at the video's own rate)
+        let of = |at| clip_frames(30, 24.0, at, 49, 24.0).map(|(at, f)| (at, f.len(), f[f.len() - 1]));
+        assert_eq!(of(0), Some((0, 25, 24)));
+        assert_eq!(of(1), Some((1, 24, 23)));
+        assert_eq!(of(24), Some((17, 24, 23)));
+        assert_eq!(of(30), Some((25, 24, 23)));
+        assert_eq!(of(48), Some((41, 8, 7)), "as much as fits");
+        // (at half and twice the rate)
+        assert_eq!(clip_frames(9, 12.0, 0, 49, 24.0).unwrap().1[..5], [0, 0, 1, 1, 2]);
+        assert_eq!(clip_frames(9, 48.0, 0, 49, 24.0), None);
+        assert_eq!(clip_frames(8, 24.0, 0, 49, 24.0), None);
+        assert_eq!(clip_frames(7, 24.0, 9, 49, 24.0), None);
+        assert_eq!(clip_frames(100, 24.0, 0, 49, 24.0).unwrap().1.len(), 49);
     }
 
     /// Sounds that follow each other are both held; one that overlaps another, or lies within it, is not.

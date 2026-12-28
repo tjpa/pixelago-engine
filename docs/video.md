@@ -65,7 +65,7 @@ Inputs marked ? are optional.
 | --- | --- | --- |
 | `EmptyVideoLatent` | `width`, `height`, `seconds` (hundredths; default 5.00), `fps` (LTX only; default 24) | `latent` |
 | `EncodeVideo` (Encode video prompt) | `text_encoder`, `prompt`, `prompt_text`?, `latent`?, `vae`?, `first_frame`?, `last_frame`?, `strength` (LTX only) | `conditioning` |
-| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only), `video`? (H3 only), `audio`?, `audio_vae`? (`image` is optional too) | `conditioning` |
+| `FrameGuide` | `conditioning`, `latent`, `vae`, `image`, `frame` (negative: from the end), `strength` (LTX only), `video`?, `audio`?, `audio_vae`? (`image` is optional too) | `conditioning` |
 | `UpscaleVideoLatent` | `latent_upscaler`, `latent`, `vae` (H3 does not need it), `width`, `height` (H3 only) | `latent` |
 | `LoadLatentUpscaler` | `file`, from `latent_upscale_models` | `latent_upscaler` |
 | `DecodeVideo` | `vae`, `latent`, `audio_vae`? (without it: no sound) | `video` |
@@ -83,8 +83,7 @@ Inputs marked ? are optional.
     with its own position.
 - **Frame guide** holds an image at any frame. It is also how the second pass gets its frames at the new size without
   running the text encoder again. A guide already at that frame, or at another size than `latent`, is dropped, and the
-  node says which. The image is cut to the video's shape. It also holds a sound that
-  begins at the frame, and H3's a clip.
+  node says which. The image is cut to the video's shape. It also holds a clip or a sound that begins at the frame.
 - **Upscale video latent** passes the audio through. LTX's upscaler is a fixed 2×. H3's takes any size, so its type
   has `width` and `height` as well.
 - **Get video frame** makes a still, or the first frame of a video that carries on from this one.
@@ -541,6 +540,28 @@ Against recordings, the model's at 512 × 320 and 49 frames with the whole sound
 
 Tried with a voice at 1280 × 704 and 121 frames in two passes: held at frame 0, and at frame 48, where the speaker keeps
 quiet until the voice starts. The sound that comes out correlates 0.97 with the one held, over the spectrum and time.
+
+**Clips held in LTX's video.** Its Frame guide takes a clip instead of the image, at the video's own frame rate, with its
+own sound when the audio VAE is wired in. A clip begins and ends with latent frames of the video: 8 k + 1 frames from frame
+0, or 8 k from frame 1, 9, 17... on. Another frame asked for goes back to the one before it, and the node says so. Its
+latent takes the place of the video's own there.
+
+A clip that begins later can also be added as frames beside the video's own. Both ways were tried in four pairs of videos:
+in place, the held frames came out 0.3 to 1.3 dB nearer to the clip, the seams were alike, and the calls were no longer.
+
+The encoder (`src/models/ltx/frame_encoder.rs`) takes a clip a frame at a time, so its length costs no memory. Its products
+read fp16 and sum in f32.
+
+| | Result |
+| --- | --- |
+| The latent of 25 frames at 512 × 320 | 2.7e-4 off a run in f32 |
+| A call of the diffusion model with a clip held at frame 0, against f32 | 2.1–2.7e-2 for the picture, 5.3e-3–7.2e-2 for the sound |
+| Encoding 25 / 121 frames at 1280 × 704 | 0.63 / 3.0 s (the recording: 0.48 / 2.1 s) |
+| Memory for it | 1.4 GB (the recording: 9.5 / 11.8 GB) |
+
+Tried over two passes at 1280 × 704 and 121 frames. A clip's last second at frame 0 comes out at 31.6 dB and carries on:
+the picture changes no more at the seam than between other frames. A clip held from frame 49 comes out at 30.9 dB. The
+picture before it can be almost still, whichever way it is held.
 
 **LTX's duration model** (`src/models/ltx/duration.rs`, `examples/ltx_duration_check.rs`). It reads the prompt as the
 diffusion model's blocks see it, after the connectors, and gives seconds. With its one learnt query a head's score of a

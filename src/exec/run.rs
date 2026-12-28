@@ -2830,7 +2830,7 @@ impl Node<'_> {
                 ));
             };
             let strength = a.num("strength")? as f32 / 100.0;
-            let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?)?;
+            let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?, false)?;
             for (image, frame) in frames {
                 if let Some(image) = image {
                     let held = held_frame(e, &enc, lat, image, frame, strength)?;
@@ -2841,40 +2841,105 @@ impl Node<'_> {
         Ok(vec![Value::LtxConditioning(Arc::new(cond))])
     }
 
-    /// An image or a sound held from a frame of the video on, beside what the conditioning holds already.
+    /// An image, a clip or a sound held from a frame of the video on, beside what the conditioning holds already.
     fn frame_guide_ltx(&mut self) -> Result<Vec<Value>> {
+        use ltx::sampler as ls;
         let (a, e) = (&self.a, self.e);
         let (Some(Value::LtxConditioning(cond)), Some(Value::VideoLatent(lat)), Some(Value::LtxVideoVae(vae))) =
             (a.wire("conditioning")?, a.wire("latent")?, a.wire("vae")?)
         else {
             return Err(bad("Frame guide: missing inputs".into()));
         };
-        let (image, sound) = (a.wire("image")?, a.wire("audio")?);
-        if image.is_none() && sound.is_none() {
-            return Err(bad("Frame guide: wire in an image or a sound to hold".into()));
+        let (image, clip, sound) = (a.wire("image")?, a.wire("video")?, a.wire("audio")?);
+        if image.is_some() && clip.is_some() {
+            return Err(bad(ONE_OF_THEM.into()));
         }
+        if image.is_none() && clip.is_none() && sound.is_none() {
+            return Err(bad("Frame guide: wire in an image, a clip or a sound to hold".into()));
+        }
+        let audio_vae = match a.wire("audio_vae")? {
+            Some(Value::LtxAudioVae(vae)) => Some(vae),
+            _ => None,
+        };
+        let v = ltx_video(lat)?;
+        let fps = v.fps as f64;
         let mut cond = (**cond).clone();
-        let mut said = vec![];
+        let (mut said, mut silent) = (vec![], false);
+        // (the sound to hold, the frame it begins at and how many it lasts at most)
+        let mut to_hear = match sound {
+            Some(Value::Audio(sound)) => {
+                let at = frame_of(a.num("frame")?, lat.frames)?;
+                Some((sound.clone(), at, lat.frames - at))
+            }
+            _ => None,
+        };
+        if to_hear.is_some() && audio_vae.is_none() {
+            return Err(bad("Frame guide: a sound needs the audio VAE".into()));
+        }
         if let Some(image) = image {
-            let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?)?;
+            let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?, false)?;
             let strength = a.num("strength")? as f32 / 100.0;
             let gone;
             (cond, gone) = cond.hold(held_frame(e, &enc, lat, image, a.num("frame")?, strength)?);
-            said.extend(gave_way(["the image", "the images"], &gone));
+            said.extend(gave_way(["what was"; 2], &gone));
         }
-        if let Some(Value::Audio(sound)) = sound {
-            use ltx::sound_encoder::{RATE, SoundEncoder};
-            let Some(Value::LtxAudioVae(vae)) = a.wire("audio_vae")? else {
-                return Err(bad("Frame guide: a sound needs the audio VAE".into()));
+        if let Some(Value::Video(clip)) = clip {
+            let asked = frame_of(a.num("frame")?, lat.frames)?;
+            let Some((at, taken)) = ls::clip_frames(clip.frames.len(), clip.fps(), asked, lat.frames, fps) else {
+                return Err(bad(format!(
+                    "Frame guide: the clip is too short. It has to last 9 frames at the video's {fps} a second, or 8 where \
+                     it does not begin the video."
+                )));
             };
-            let v = ltx_video(lat)?;
-            let at = frame_of(a.num("frame")?, lat.frames)?;
-            let start = (at as f64 / v.fps as f64 * RATE as f64).round() as usize;
-            // (as much of it as the video lasts, and a second more for what the encoder hears ahead)
-            let sound = beginning(sound, lat.frames as f64 / v.fps as f64 + 1.0);
+            let n = taken.len();
+            match (&clip.audio, audio_vae) {
+                (Some(own), Some(_)) if to_hear.is_none() => to_hear = Some((own.clone(), at, n)),
+                (Some(_), None) => silent = true,
+                _ => {}
+            }
+            said.push(format!(
+                "{:.1} of the clip's {:.1} seconds held, frames {at} to {}",
+                n as f64 / fps,
+                clip.frames.len() as f64 / clip.fps(),
+                at + n - 1
+            ));
+            if at != asked {
+                said.push(format!(
+                    "A clip begins at frame 0, 1, 9, 17... (8 apart): {at}, not {asked}"
+                ));
+            }
+            let (w, h) = (v.w * ltx::dit::PIXELS, v.h * ltx::dit::PIXELS);
+            let (pw, ph) = clip.frames.size();
+            let mut frame = |i: usize| {
+                let rgb = clip.frames.get(taken[i])?;
+                Ok(crate::resize::to_canvas(&rgb, pw as usize, ph as usize, w, h, true))
+            };
+            let strength = a.num("strength")? as f32 / 100.0;
+            let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+            let enc = ltx::frame_encoder::FrameEncoder::load(e, &Checkpoint::open(&vae.path)?, true)?;
+            let latent = enc.encode_clip(e, n, at > 0, &mut frame, (w, h), &mut |k, of| {
+                step(ev, id, stop, k, of, None)
+            })?;
+            let gone;
+            (cond, gone) = cond.hold(ls::Held {
+                frame: at,
+                frames: n,
+                latent,
+                strength,
+            });
+            said.extend(gave_way(["what was"; 2], &gone));
+        }
+        // (a track may be empty)
+        let to_hear = to_hear.filter(|(s, ..)| s.channels.first().is_some_and(|c| !c.is_empty()));
+        if let (Some((sound, at, n)), Some(vae)) = (to_hear, audio_vae) {
+            use ltx::sound_encoder::{RATE, SoundEncoder};
+            let start = (at as f64 / fps * RATE as f64).round() as usize;
+            // (as much of it as is held, and a second more for what the encoder hears ahead)
+            let sound = beginning(&sound, n as f64 / fps + 1.0);
             let ears = sound.ears(RATE);
             let enc = SoundEncoder::load(&Checkpoint::open(&vae.path)?)?;
-            let Some((at, latent)) = enc.encode_at(e, [&ears[0], &ears[1]], start, v.sound)? else {
+            let end = ((at + n) as f64 / fps * ltx::dit::SOUND_RATE as f64).round() as usize;
+            let Some((at, latent)) = enc.encode_at(e, [&ears[0], &ears[1]], start, end.min(v.sound))? else {
                 return Err(bad(format!("Frame guide: no sound is left from frame {at} on")));
             };
             said.push(format!(
@@ -2882,7 +2947,7 @@ impl Node<'_> {
                 latent.shape.0[1] as f64 / ltx::dit::SOUND_RATE as f64
             ));
             let gone;
-            (cond, gone) = cond.hold_sound(ltx::sampler::HeldSound { at, latent });
+            (cond, gone) = cond.hold_sound(ls::HeldSound { at, latent });
             for k in gone {
                 said.push(format!("In place of the sound held before at {:.1} seconds", k.from()));
             }
@@ -2891,6 +2956,12 @@ impl Node<'_> {
             (self.ev)(Event::Text {
                 node: self.id,
                 text: said.join("\n"),
+            });
+        }
+        if silent {
+            (self.ev)(Event::Notice {
+                node: self.id,
+                text: SILENT_CLIP.into(),
             });
         }
         Ok(vec![Value::LtxConditioning(Arc::new(cond))])
@@ -2915,9 +2986,7 @@ impl Node<'_> {
             _ => None,
         };
         if image.is_some() && clip.is_some() {
-            return Err(bad(
-                "Frame guide: it holds an image or a clip, not both. Use one Frame guide for each.".into(),
-            ));
+            return Err(bad(ONE_OF_THEM.into()));
         }
         if image.is_none() && clip.is_none() && sound.is_none() {
             return Err(bad("Frame guide: wire in an image, a clip or a sound to hold".into()));
@@ -3006,7 +3075,7 @@ impl Node<'_> {
         if silent {
             (self.ev)(Event::Notice {
                 node: self.id,
-                text: "The clip's sound is left out. Wire in the audio VAE to hold it.".into(),
+                text: SILENT_CLIP.into(),
             });
         }
         Ok(vec![Value::VideoConditioning(Arc::new(cond))])
@@ -3815,10 +3884,15 @@ fn held_frame(
     let (frame, px) = (frame_of(frame, lat.frames)?, cut_to(image, (w, h))?);
     Ok(ltx::sampler::Held {
         frame,
+        frames: 1,
         latent: enc.encode(e, &px, w, h)?,
         strength,
     })
 }
+
+/// What a Frame guide says to an image and a clip at once, and of a clip whose sound it cannot encode.
+const ONE_OF_THEM: &str = "Frame guide: it holds an image or a clip, not both. Use one Frame guide for each.";
+const SILENT_CLIP: &str = "The clip's sound is left out. Wire in the audio VAE to hold it.";
 
 /// The latent frames of a held sound that are encoded past those there is room for: more than its encoder sees ahead.
 const SOUND_PAST: usize = 16;

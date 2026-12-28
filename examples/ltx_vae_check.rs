@@ -1,5 +1,7 @@
 //! LTX-2.5's video VAE against recorded values, or its times.
 //! Usage: ltx_vae_check <vae file> <ref dir> [park] [<slab>,<gpu|host>,<frames at once>]...
+//!        ltx_vae_check <vae file> <ref dir> clip <pixels>   (a recording of ref/ltx_dit_ref.py with a clip held)
+//!        ltx_vae_check <vae file> <ref dir> cliptime <width>x<height>x<frames>...   (encoding a clip)
 //!        ltx_vae_check <vae file> <ref dir> [park] time <width>x<height>x<frames>... [plans]   (the latent repeated to the size)
 use std::time::Instant;
 
@@ -34,6 +36,42 @@ fn main() {
     let e = Engine::new(0).unwrap();
     let m: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(format!("{dir}/manifest.json")).unwrap()).unwrap();
+    if a.get(3).is_some_and(|v| v == "cliptime") {
+        let t = Instant::now();
+        let enc = FrameEncoder::load(&e, &Checkpoint::open(&a[1]).unwrap(), true).unwrap();
+        println!("encoder for clips loaded in {:.2} s", t.elapsed().as_secs_f64());
+        for size in &a[4..] {
+            let d: Vec<usize> = size.split('x').map(|v| v.parse().unwrap()).collect();
+            let rgb: Vec<f32> = (0..3 * d[0] * d[1]).map(|i| (i * 7919 % 256) as f32 / 255.0).collect();
+            for _ in 0..2 {
+                let base = e.dev.free_memory().unwrap();
+                let mut least = base;
+                let t = Instant::now();
+                let mut step = |_, _| {
+                    least = least.min(e.dev.free_memory()?);
+                    Ok(())
+                };
+                enc.encode_clip(&e, d[2], false, &mut |_| Ok(rgb.clone()), (d[0], d[1]), &mut step)
+                    .unwrap();
+                let (s, gb) = (t.elapsed().as_secs_f64(), (base - least) as f64 / 1e9);
+                println!("{size}: {s:.2} s, {gb:.2} GB more");
+            }
+        }
+        return;
+    }
+    if a.get(3).is_some_and(|v| v == "clip") {
+        let num = |k: &str| m[k].as_u64().unwrap() as usize;
+        let (w, h, px) = (num("width"), num("height"), read(&a[4]));
+        let within = m["clip_guides"].is_array();
+        let enc = FrameEncoder::load(&e, &Checkpoint::open(&a[1]).unwrap(), true).unwrap();
+        let mut frame = |k: usize| Ok(px[k * 3 * w * h..][..3 * w * h].to_vec());
+        let n = px.len() / (3 * w * h);
+        let got = enc.encode_clip(&e, n, within, &mut frame, (w, h), &mut |_, _| Ok(()));
+        let got = got.unwrap();
+        let off = rel(&got.to_f32().unwrap(), &read(&format!("{dir}/held_clip.f32")));
+        println!("the held clip's latent {:?}: {off:.2e} off", got.shape.0);
+        return;
+    }
     let dims = |n: &str| -> Vec<usize> {
         let l = m["tensors"][n].as_array().unwrap_or_else(|| panic!("no {n}"));
         l.iter().map(|v| v.as_u64().unwrap() as usize).collect()
@@ -102,8 +140,37 @@ fn main() {
         let rgb: Vec<f32> = (0..3 * h * w)
             .map(|i| px[i % 3 * f * h * w + i / 3] * 0.5 + 0.5)
             .collect();
+        let one = |k: usize| -> Vec<f32> {
+            (0..3 * h * w)
+                .map(|i| px[(i % 3 * f + k) * h * w + i / 3] * 0.5 + 0.5)
+                .collect()
+        };
+        // (all of them as a clip, and what a picture's latent is by the same convolutions)
+        {
+            let t = Instant::now();
+            let enc = FrameEncoder::load(&e, &ck, true).unwrap();
+            println!("encoder for clips loaded in {:.2} s", t.elapsed().as_secs_f64());
+            for _ in 0..2 {
+                let t = Instant::now();
+                let got = enc
+                    .encode_clip(&e, f, false, &mut |k| Ok(one(k)), (w, h), &mut |_, _| Ok(()))
+                    .unwrap();
+                println!(
+                    "a clip's latent {:?}: {:.2e} off, {:.3} s",
+                    got.shape.0,
+                    rel(&got.to_f32().unwrap(), &read(&format!("{dir}/encoded.f32"))),
+                    t.elapsed().as_secs_f64()
+                );
+            }
+            let got = enc.encode(&e, &rgb, w, h).unwrap().to_f32().unwrap();
+            let want = read(&format!("{dir}/encoded_first.f32"));
+            println!(
+                "a picture's latent, as a clip's first frame: {:.2e} off",
+                rel(&got, &want)
+            );
+        }
         let t = Instant::now();
-        let enc = FrameEncoder::load(&e, &ck).unwrap();
+        let enc = FrameEncoder::load(&e, &ck, false).unwrap();
         println!("encoder loaded in {:.2} s", t.elapsed().as_secs_f64());
         for _ in 0..2 {
             let t = Instant::now();
