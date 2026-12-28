@@ -1671,6 +1671,8 @@ mod tests {
                 "LoadTextEncoder" => Part::TextEncoder,
                 "LoadVAE" => Part::Vae,
                 "LoadLatentUpscaler" => Part::LatentUpscaler,
+                // (read whole as its node runs)
+                "SuggestLength" => continue,
                 _ => {
                     for d in *files {
                         let p = dir.join(d.file);

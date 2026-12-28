@@ -1278,6 +1278,19 @@ pub fn catalog() -> Vec<Kind> {
         ],
         vec![("video", PORT_VIDEO)],
     ));
+    // (LTX-2.5's duration model, its file on the node; the lengths in hundredths of a second)
+    v.push(kind(
+        "SuggestLength",
+        vec![
+            ("diffusion_model", wire(PORT_LTX_DIFFUSION)),
+            ("conditioning", wire(PORT_LTX_CONDITIONING)),
+            ("latent", wire(PORT_LTX_LATENT)),
+            ("file", Spec::Text),
+            ("shortest", Spec::Num { lo: 10, hi: 12_000 }),
+            ("longest", Spec::Num { lo: 10, hi: 12_000 }),
+        ],
+        vec![("latent", PORT_LTX_LATENT)],
+    ));
     // (MiniMax-H3's latent upscaler, which takes the size to go to)
     v.push(latent_upscaler_loader(
         r("LoadLatentUpscaler", MINIMAX_VIDEO),
@@ -1602,6 +1615,11 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Sampling",
             "The video's size and length, for the model of the sampler it feeds.",
         ),
+        "SuggestLength" => (
+            "Suggest video length",
+            "Sampling",
+            "An empty latent video as long as the prompt's video would naturally be (LTX-2.5), at the size and frame rate of the one wired in. It reads the prompt and makes no video. Wire its latent into Sample in place of the one it takes. To hold a last frame, use a Frame guide after this node, as the frame's place depends on the length.",
+        ),
         "FrameGuide" => (
             "Frame guide",
             "Conditioning",
@@ -1873,6 +1891,7 @@ const PALETTE_ORDER: &[&str] = &[
     // Sampling
     "EmptyLatent",
     "EmptyVideoLatent",
+    "SuggestLength",
     "SetLatentNoiseMask",
     "Sample",
     "UpscaleLatent",
@@ -1921,7 +1940,7 @@ pub fn type_kind(name: &str) -> &'static str {
     match generic(name) {
         n if loader_part(n).is_some() => "loader",
         "EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References" | "FrameGuide" => "conditioning",
-        "EmptyLatent" | "EmptyVideoLatent" | "Sample" => "sampling",
+        "EmptyLatent" | "EmptyVideoLatent" | "SuggestLength" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" | "UpscaleVideoLatent" => "sampling",
         "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" | "LoadAudio" | "LoadVideo" => "image",
@@ -2355,6 +2374,20 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.default = num(500);
             u.decimals = 2;
             u.step = Some(50);
+        }
+        ("SuggestLength", "latent") => {
+            u.help = Some("An Empty video latent, for the size and the frame rate. Its length is not used.".into());
+        }
+        ("SuggestLength", "file") => {
+            u.label = Some("duration model".into());
+            u.folder = Some("model_patches".into());
+            u.default = text("model_patches/ltx-2.5-duration-head-bf16.safetensors");
+        }
+        ("SuggestLength", "shortest" | "longest") => {
+            u.default = num(if input == "shortest" { 100 } else { 2000 });
+            u.decimals = 2;
+            u.step = Some(50);
+            u.help = Some("In seconds.".into());
         }
         ("EmptyVideoLatent", "fps") => {
             u.label = Some("frames a second".into());

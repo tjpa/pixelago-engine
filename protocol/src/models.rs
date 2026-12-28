@@ -647,6 +647,17 @@ pub const FILES: &[(&str, &str, &[Download])] = &[
             "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8",
         )],
     ),
+    (
+        "SuggestLength",
+        "LTX-2.5",
+        &[same(
+            LTX,
+            "model_patches/ltx-2.5-duration-head-bf16.safetensors",
+            "duration, bf16",
+            3_843_690,
+            "2ec71e4206ed365d015f00c05a48caccfb0ee862986809d06ae376c09f5d9190",
+        )],
+    ),
 ];
 
 /// The files that can stand in for the listed file at `file`, itself among them (none: not a listed file).
@@ -690,6 +701,7 @@ mod tests {
                 "LoadVAE" => "vae/",
                 "Lora" => "loras/",
                 "LoadLatentUpscaler" => "latent_upscale_models/",
+                "SuggestLength" => "model_patches/",
                 k => panic!("{k} loads no file"),
             };
             for d in *files {

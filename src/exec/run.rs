@@ -457,6 +457,7 @@ impl Node<'_> {
             Op::LoadLatentUpscalerMinimax => self.load_minimax_latent_upscaler(),
             Op::LoraLtx => self.lora_ltx(),
             Op::EmptyVideoLatentLtx => self.empty_video_latent_ltx(),
+            Op::SuggestLength => self.suggest_length(),
             Op::EncodeVideoLtx => self.encode_video_ltx(),
             Op::FrameGuideLtx => self.frame_guide_ltx(),
             Op::FrameGuideMinimax => self.frame_guide_minimax(),
@@ -2759,8 +2760,13 @@ impl Node<'_> {
             node: self.id,
             text: format!("{frames} frames, {seconds:.2} seconds"),
         });
-        let v = ltx::dit::Video::of(w, h, frames, fps as f32);
-        Ok(vec![Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
+        Ok(vec![self.empty_ltx(w, h, frames, (fps as u32, 1))?])
+    }
+
+    /// A latent video with nothing in it yet.
+    fn empty_ltx(&self, w: usize, h: usize, frames: usize, fps: (u32, u32)) -> Result<Value> {
+        let v = ltx::dit::Video::of(w, h, frames, fps.0 as f32 / fps.1 as f32);
+        Ok(Value::VideoLatent(Arc::new(crate::exec::VideoLatent {
             video: Tensor::zeros(&self.e.dev, DType::F32, [ltx::dit::CH, v.frames, v.h, v.w])?,
             audio: Tensor::zeros(
                 &self.e.dev,
@@ -2768,8 +2774,40 @@ impl Node<'_> {
                 [ltx::dit::SOUND_CH, v.sound, ltx::dit::SOUND_BINS],
             )?,
             frames,
-            fps: (fps as u32, 1),
-        }))])
+            fps,
+        })))
+    }
+
+    /// The latent's size and frame rate at the length the duration model gives the prompt.
+    fn suggest_length(&mut self) -> Result<Vec<Value>> {
+        use ltx::duration::{Duration, frames_within};
+        let a = &self.a;
+        let (Some(Value::LtxDiffusion(dit)), Some(Value::LtxConditioning(cond)), Some(Value::VideoLatent(lat))) =
+            (a.wire("diffusion_model")?, a.wire("conditioning")?, a.wire("latent")?)
+        else {
+            return Err(bad("Suggest video length: missing inputs".into()));
+        };
+        let (least, most) = (a.num("shortest")? as f64 / 100.0, a.num("longest")? as f64 / 100.0);
+        if least > most {
+            return Err(bad(format!(
+                "Suggest video length: the shortest, {least} seconds, is over the longest, {most}"
+            )));
+        }
+        let model = Duration::load(&Checkpoint::open(self.model_file("file")?)?)?;
+        let prompt = dit.prompt(self.e, &cond.text)?;
+        let seconds = model.seconds(&prompt.video.to_f32()?, &prompt.sound.to_f32()?)?;
+        let fps = lat.fps.0 as f64 / lat.fps.1 as f64;
+        let frames = frames_within(seconds, fps, least, most);
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: format!(
+                "{seconds:.2} seconds suggested\n{frames} frames, {:.2} seconds",
+                frames as f64 / fps
+            ),
+        });
+        let v = ltx_video(lat)?;
+        let size = |n: usize| n * ltx::dit::PIXELS;
+        Ok(vec![self.empty_ltx(size(v.w), size(v.h), frames, lat.fps)?])
     }
 
     /// The prompt, and the frames held, which the text encoder does not see.

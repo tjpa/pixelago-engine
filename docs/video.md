@@ -110,7 +110,8 @@ Inputs marked ? are optional.
 - **H3 references** (`EncodeH3References`): up to 9 images, 3 videos (each with its sound) and 3 sounds, which the
   prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Built (see "Stage 6, as
   built"); sounds come from Load audio and videos from Load video.
-- **LTX duration:** a small model that suggests a length for a prompt. Later.
+- **LTX duration** (`SuggestLength`): a small model that suggests a length for a prompt. The node takes an empty latent
+  and gives one of the suggested length, so no number has to be wired. Built (see "Stage 6, as built").
 
 The `fl2va` and `ref2va` files cannot be told apart by their tensors. The engine cannot refuse the wrong one; the node's
 help and the templates name the right one.
@@ -199,8 +200,8 @@ Each stage ends in something that runs.
    today; the vision tower's code exists for the other Qwen3-VL sizes). Then the turbo LoRAs.
 4. **The frontend:** the `video` message, posters, playing in the browser, templates.
 5. **LTX-2.5:** Gemma 4 12B, the diffusion model, both VAEs, the latent upscaler, the second pass.
-6. **Later:** H3's references with Load audio and Load video, and its latent upscaler (built); the duration model, playing
-   inside the native app.
+6. **Later:** H3's references with Load audio and Load video, and its latent upscaler, and LTX's duration model (built);
+   playing inside the native app.
 
 ### Checks
 
@@ -540,6 +541,24 @@ Against recordings, the model's at 512 × 320 and 49 frames with the whole sound
 
 Tried with a voice at 1280 × 704 and 121 frames in two passes: held at frame 0, and at frame 48, where the speaker keeps
 quiet until the voice starts. The sound that comes out correlates 0.97 with the one held, over the spectrum and time.
+
+**LTX's duration model** (`src/models/ltx/duration.rs`, `examples/ltx_duration_check.rs`). It reads the prompt as the
+diffusion model's blocks see it, after the connectors, and gives seconds. With its one learnt query a head's score of a
+row is one dot product, so it runs on the processor: 7 ms to load, 20 to 33 ms a prompt, and no GPU memory. The node
+**Suggest video length** (`SuggestLength`) takes an empty latent and gives one of that length, at the same size and frame
+rate, kept between a shortest and a longest (1 and 20 seconds at first).
+
+From the recorded rows it is 6e-9 off a run in f64, with the same number of frames. Through our own connectors it is 1 to
+3e-3 off, which is a few hundredths of a second. Some of what it suggests:
+
+| Prompt | Seconds |
+| --- | --- |
+| A match struck in the dark | 4.8 |
+| A dog running along a beach | 5.1 |
+| A cook's work from the onion to the plate, step by step | 10.7 |
+| A speech of five sentences | 24.4 |
+
+A last frame's place depends on the length. So hold it with a Frame guide after this node, not with Encode video prompt.
 
 ## Not settled
 
