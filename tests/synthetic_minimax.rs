@@ -956,7 +956,8 @@ const LORA: &[f64] = &[
     0.3394445776939392,
 ];
 
-/// The video VAE's encoder on one frame of three tiles, two of them overlapping: pinned.
+/// The video VAE's encoder on one frame of three tiles, two of them overlapping, and on a clip: pinned. A clip begins as a
+/// picture of its first frame does, and each 17 frames of it are encoded as if they were alone.
 #[test]
 fn frame_encoder_pinned() {
     let Some(e) = engine() else { return };
@@ -1001,7 +1002,7 @@ fn frame_encoder_pinned() {
     conv(&mut g, "encoder.conv_out", 48, ch, 3);
     conv(&mut g, "quant_conv", 48, 48, 1);
     write_st(&path, &g.t);
-    let enc = FrameEncoder::load(&e, &path).unwrap();
+    let enc = FrameEncoder::load(&e, &path, false).unwrap();
     // (smooth, as pictures are)
     let (w, h) = (416, 256);
     let rgb: Vec<f32> = (0..w * h * 3)
@@ -1014,9 +1015,66 @@ fn frame_encoder_pinned() {
     assert_eq!(lat.shape.0, [24, 1, 16, 26]);
     pin("a frame's latent", &lat.to_f32().unwrap(), FRAME, 2e-3);
     assert!(enc.encode(&e, &rgb, w - 1, h).is_err());
+
+    let shot = |t: usize| -> Vec<f32> { rgb.iter().map(|v| v * (1.0 - 0.02 * t as f32)).collect() };
+    let whole = FrameEncoder::load(&e, &path, true).unwrap();
+    let clip = |from: usize, n: usize| {
+        let mut done = vec![];
+        let z = whole
+            .encode_clip(&e, n, &mut |i| Ok(shot(from + i)), (w, h), &mut |k, of| {
+                done.push((k, of));
+                Ok(())
+            })
+            .unwrap();
+        let tiles = 2 * n.div_ceil(17);
+        assert_eq!(done, (1..=tiles).map(|k| (k, tiles)).collect::<Vec<_>>());
+        z
+    };
+    let (all, last) = (clip(0, 22), clip(17, 5));
+    assert_eq!(
+        (all.shape.0.clone(), last.shape.0.clone()),
+        (vec![24, 7, 16, 26], vec![24, 2, 16, 26])
+    );
+    let (all, last, lat) = (all.to_f32().unwrap(), last.to_f32().unwrap(), lat.to_f32().unwrap());
+    pin("a clip's latent", &all, CLIP, 2e-3);
+    let plane = 16 * 26;
+    for c in 0..24 {
+        let of = |v: &[f32], frames: usize, f: usize| v[(c * frames + f) * plane..][..plane].to_vec();
+        let near = |a: Vec<f32>, b: Vec<f32>| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 0.01);
+        assert!(near(of(&all, 7, 0), of(&lat, 1, 0)), "channel {c} of the first frame");
+        for f in 0..2 {
+            assert!(
+                near(of(&all, 7, 5 + f), of(&last, 2, f)),
+                "channel {c} of the second run"
+            );
+        }
+    }
+    assert!(
+        whole
+            .encode_clip(&e, 18, &mut |i| Ok(shot(i)), (w, h), &mut |_, _| Ok(()))
+            .is_err()
+    );
+    assert!(
+        enc.encode_clip(&e, 5, &mut |i| Ok(shot(i)), (w, h), &mut |_, _| Ok(()))
+            .is_err()
+    );
     let _ = std::fs::remove_file(&path);
 }
 
+const CLIP: &[f64] = &[
+    69888.0,
+    -0.006056038749019582,
+    0.21969539188885653,
+    0.2841456020148499,
+    -0.6165875196456909,
+    0.14017270505428314,
+    -0.19378285109996796,
+    0.49336206912994385,
+    0.1559750884771347,
+    -0.3920818269252777,
+    -0.02488509565591812,
+    0.12369735538959503,
+];
 const FRAME: &[f64] = &[
     9984.0,
     0.001545761272401099,

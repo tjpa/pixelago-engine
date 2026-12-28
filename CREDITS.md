@@ -149,6 +149,8 @@ it matches the model's weights.
 
 - `src/video/nvenc.rs` calls the video encoder in NVIDIA's driver by the structures' layouts, identifiers and values in
   NVIDIA's nvEncodeAPI.h (Video Codec SDK 13.0; its licence: `licences/nvEncodeAPI.txt`).
+- `src/video/nvdec.rs` calls the video decoder in NVIDIA's driver in the same way, after NVIDIA's nvcuvid.h and
+  cuviddec.h (under the same licence).
 - Sound is encoded by the `oxideav-aac` crate (Karpelès Lab, MIT).
 - MP3, FLAC, Ogg Vorbis and AAC files are read by the `symphonia` crates (Philip Deljanov and contributors, MPL-2.0;
   github.com/pdeljanov/Symphonia).

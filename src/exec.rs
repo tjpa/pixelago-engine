@@ -544,6 +544,7 @@ enum Op {
     EncodeEditMoss,
     LoadImage,
     LoadAudio,
+    LoadVideo,
     ControlMOSS,
     LoraFLUX2Klein,
     LoraZimage,
@@ -673,6 +674,7 @@ const OPS: &[(&str, Op)] = &[
     ("EncodeEdit·MOSS-Image", Op::EncodeEditMoss),
     ("LoadImage", Op::LoadImage),
     ("LoadAudio", Op::LoadAudio),
+    ("LoadVideo", Op::LoadVideo),
     ("ControlMOSS", Op::ControlMOSS),
     ("Lora·FLUX.2 Klein", Op::LoraFLUX2Klein),
     ("Lora·FLUX.2 Klein 4B", Op::LoraFLUX2Klein),
@@ -1876,7 +1878,7 @@ mod tests {
         for t in &cat {
             for i in &t.inputs {
                 let file = matches!(i.kind, pixelago_protocol::InputKind::Text)
-                    && matches!(i.name.as_str(), "file" | "lora" | "image" | "sound");
+                    && matches!(i.name.as_str(), "file" | "lora" | "image" | "sound" | "video");
                 assert_eq!(file, i.ui.folder.is_some(), "{}: {}", t.name, i.name);
                 files += file as usize;
             }

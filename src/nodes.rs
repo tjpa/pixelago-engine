@@ -908,7 +908,10 @@ pub const H3_REFERENCES: [&str; 9] = [
 /// Encode H3 references' sounds, in the order the prompt counts them.
 pub const H3_SOUNDS: [&str; 3] = ["audio", "audio_2", "audio_3"];
 
-/// Encode H3 references: a video's prompt with the pictures and sounds it names, for MiniMax-H3's ref2va model.
+/// Encode H3 references' clips, in the order the prompt counts them.
+pub const H3_VIDEOS: [&str; 3] = ["video", "video_2", "video_3"];
+
+/// Encode H3 references: a video's prompt with the pictures, clips and sounds it names, for MiniMax-H3's ref2va model.
 fn h3_references_node() -> Kind {
     let p = &H3V_PORTS;
     let mut inputs = vec![
@@ -924,6 +927,7 @@ fn h3_references_node() -> Kind {
     inputs.extend(H3_REFERENCES.iter().map(|name| (*name, optional(PORT_IMAGE))));
     inputs.push(("audio_vae", optional(PORT_H3_AUDIO_VAE)));
     inputs.extend(H3_SOUNDS.iter().map(|name| (*name, optional(PORT_AUDIO))));
+    inputs.extend(H3_VIDEOS.iter().map(|name| (*name, optional(PORT_VIDEO))));
     kind("EncodeH3References", inputs, vec![("conditioning", p.conditioning)])
 }
 
@@ -1231,6 +1235,17 @@ pub fn catalog() -> Vec<Kind> {
         vec![("sound", Spec::Text)],
         vec![("audio", PORT_AUDIO)],
     ));
+    // (a video file under the input folder; the start and length in tenths of a second, 0 its whole length)
+    v.push(kind(
+        "LoadVideo",
+        vec![
+            ("video", Spec::Text),
+            ("start", Spec::Num { lo: 0, hi: 360_000 }),
+            ("length", Spec::Num { lo: 0, hi: 36_000 }),
+            ("sound", Spec::Enum { n: 2 }),
+        ],
+        vec![("video", PORT_VIDEO)],
+    ));
     // (the palette's order, as the catalogue lists it: a stable sort, so a generic node's resolved types stay after
     // it, in their own order)
     v.sort_by_key(|k| palette_rank(k.name));
@@ -1512,7 +1527,7 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
         "EncodeH3References" => (
             "Encode H3 references",
             "Conditioning",
-            "A video's prompt with up to nine images and three sounds it refers to: a person, a thing, a place or a style to keep, a voice or music. Name each in the prompt by its number, such as <Picture 1> or <Audio 1>. For MiniMax-H3's ref2va model.",
+            "A video's prompt with up to nine images, three clips and three sounds it refers to: a person, a thing, a place, a movement or a style to keep, a voice or music. Name each in the prompt by its number, such as <Picture 1>, <Video 1> or <Audio 1>. For MiniMax-H3's ref2va model.",
         ),
         "EmptyVideoLatent" => (
             "Empty video latent",
@@ -1660,6 +1675,11 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Video",
             "A sound from the input folder: a WAV, MP3, FLAC, Ogg Vorbis or M4A file, or the sound of an MP4 or MOV video.",
         ),
+        "LoadVideo" => (
+            "Load video",
+            "Video",
+            "A video from the input folder: an MP4 or MOV of H.264, H.265 (HEVC), VP9 or AV1, decoded on the graphics card. A phone's HDR video is brought to ordinary colours.",
+        ),
         "SaveImage" => (
             "Save image",
             "Image",
@@ -1792,6 +1812,7 @@ const PALETTE_ORDER: &[&str] = &[
     "SaveImage",
     "CompareImages",
     // Video
+    "LoadVideo",
     "LoadAudio",
     "DecodeVideo",
     "GetVideoFrame",
@@ -1826,7 +1847,7 @@ pub fn type_kind(name: &str) -> &'static str {
         "EmptyLatent" | "EmptyVideoLatent" | "Sample" => "sampling",
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" | "UpscaleVideoLatent" => "sampling",
-        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" | "LoadAudio" => "image",
+        "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" | "LoadAudio" | "LoadVideo" => "image",
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
         "SeedVR2Preprocess" | "SeedVR2PostProcess" | "PreserveUnchanged" => "image",
@@ -1907,6 +1928,23 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
             u.image = true;
         }
         ("LoadAudio", "sound") => u.folder = Some(pixelago_protocol::SOUNDS.into()),
+        ("LoadVideo", "video") => u.folder = Some(pixelago_protocol::VIDEOS.into()),
+        ("LoadVideo", "start") => {
+            u.default = num(0);
+            u.decimals = 1;
+            u.step = Some(5);
+            u.help = Some("Where to start, in seconds.".into());
+        }
+        ("LoadVideo", "length") => {
+            u.default = num(0);
+            u.decimals = 1;
+            u.step = Some(5);
+            u.help = Some("How much to take, in seconds. 0 takes everything after the start.".into());
+        }
+        ("LoadVideo", "sound") => {
+            u.choices = vec!["keep".into(), "leave out".into()];
+            u.help = Some("What to do with the video's own sound.".into());
+        }
         ("EncodeText" | "EncodeEdit" | "EncodeVideo" | "EncodeH3References", "prompt") => {
             u.multiline = true;
             if input_is_wired_twin(kind) {
@@ -1926,7 +1964,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("EncodeH3References", "image_size") => {
             u.label = Some("image size".into());
             u.choices = vec!["as the video".into(), "large".into()];
-            u.help = Some("How large the images are taken; none is enlarged. as the video: at most as many pixels as a frame of the video. large: up to 2048 pixels on the short side, which keeps more detail and makes every step slower.".into());
+            u.help = Some("How large the images and clips are taken; none is enlarged. as the video: at most as many pixels as a frame of the video. large: up to 2048 pixels on an image's short side and 768 on a clip's, which keeps more detail and makes every step slower.".into());
         }
         ("EncodeH3References", image) if H3_REFERENCES.contains(&image) => {
             let n = H3_REFERENCES.iter().position(|i| *i == image).unwrap_or(0) + 1;
@@ -1940,7 +1978,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         }
         ("EncodeH3References", "audio_vae") => {
             u.label = Some("audio VAE".into());
-            u.help = Some("Needed with a sound.".into());
+            u.help = Some("Needed with a sound, and for a clip's own sound to be used.".into());
             u.needed_with = H3_SOUNDS.map(String::from).to_vec();
         }
         ("EncodeH3References", sound) if H3_SOUNDS.contains(&sound) => {
@@ -1950,6 +1988,16 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 1 => "Optional. Named <Audio 1> in the prompt. It is taken whole, and a long one makes every step slower.".into(),
                 _ => format!(
                     "Optional. Named <Audio {n}> in the prompt, when every place before it is wired: sounds are counted as they are wired."
+                ),
+            });
+        }
+        ("EncodeH3References", clip) if H3_VIDEOS.contains(&clip) => {
+            let n = H3_VIDEOS.iter().position(|i| *i == clip).unwrap_or(0) + 1;
+            u.label = Some(format!("clip {n}"));
+            u.help = Some(match n {
+                1 => "Optional. Named <Video 1> in the prompt. It is taken from its start, for as long as the video lasts at most, and makes every step slower. Its own sound goes with it when the audio VAE is wired in, and is counted before the other sounds: it is <Audio 1>.".into(),
+                _ => format!(
+                    "Optional. Named <Video {n}> in the prompt, when every place before it is wired: clips are counted as they are wired."
                 ),
             });
         }

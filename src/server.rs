@@ -1595,12 +1595,9 @@ fn pictures_under(dir: &Path) -> Vec<String> {
     v
 }
 
-/// The sound files under a folder that Load audio reads, as `files_under` names them.
-fn sounds_under(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = pixelago_protocol::SOUND_FILES
-        .iter()
-        .flat_map(|ext| files_under(dir, dir, ext))
-        .collect();
+/// The files under a folder that end as one of `kinds`, as `files_under` names them.
+fn kinds_under(dir: &Path, kinds: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = kinds.iter().flat_map(|ext| files_under(dir, dir, ext)).collect();
     v.sort();
     v
 }
@@ -1609,7 +1606,12 @@ fn sounds_under(dir: &Path) -> Vec<String> {
 fn list_files(site: &Site, folder: &str) -> ServerMsg {
     let names = match folder {
         "input" => site.input.as_ref().map(|d| pictures_under(d.path())),
-        pixelago_protocol::SOUNDS => site.input.as_ref().map(|d| sounds_under(d.path())),
+        pixelago_protocol::SOUNDS => {
+            (site.input.as_ref()).map(|d| kinds_under(d.path(), &pixelago_protocol::SOUND_FILES))
+        }
+        pixelago_protocol::VIDEOS => {
+            (site.input.as_ref()).map(|d| kinds_under(d.path(), &pixelago_protocol::VIDEO_FILES))
+        }
         "output" => site.output.as_ref().map(Folder::path).map(|d| {
             // newest first (the gallery's order)
             let mut v: Vec<(std::time::SystemTime, String)> = pictures_under(d)
@@ -1642,7 +1644,7 @@ fn list_files(site: &Site, folder: &str) -> ServerMsg {
             return ServerMsg::Error {
                 code: Some(pixelago_protocol::code::NO_FOLDER.into()),
                 message: format!(
-                    "no folder {folder:?}: the folders are input, sounds, output, graphs, {}",
+                    "no folder {folder:?}: the folders are input, sounds, videos, output, graphs, {}",
                     MODEL_FOLDERS.join(", ")
                 ),
             };
@@ -1953,7 +1955,7 @@ pub const MAX_UPLOAD: u64 = 64 << 20;
 /// The largest WebSocket frame (and message) taken: an upload of `MAX_UPLOAD` bytes in one frame.
 const MAX_FRAME: usize = MAX_UPLOAD as usize;
 
-/// Keeps an uploaded image or sound under the input folder (uploads/<hash>.png); answers `uploaded` or an error.
+/// Keeps an uploaded image, sound or video under the input folder (uploads/<hash>.png); answers `uploaded` or an error.
 fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
     let Some(input) = site.input.as_ref() else {
         return ServerMsg::Error {
@@ -1963,7 +1965,12 @@ fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
     };
     // (by its content: the name is the client's, for its own records)
     let sound = crate::sound::kind(bytes);
-    let (read, what) = if sound.is_some() {
+    let (read, what) = if sound == Some("mp4") {
+        // (there for its pictures or its sound: the node that takes it says what it lacks)
+        let pictures = crate::video::demux::track(&mut std::io::Cursor::new(bytes)).map(|_| ());
+        let read = pictures.or_else(|why| crate::sound::check(bytes.to_vec()).map_err(|_| Error::Shape(why)));
+        (read, "a video")
+    } else if sound.is_some() {
         (crate::sound::check(bytes.to_vec()), "a sound")
     } else {
         (crate::picture::read_rgba(bytes).map(|_| ()), "an image")
@@ -2876,7 +2883,13 @@ mod tests {
             m => panic!("{m:?}"),
         };
         assert_eq!(listed(pixelago_protocol::SOUNDS), [file]);
-        assert!(listed("input").is_empty());
+        assert!(listed("input").is_empty() && listed(pixelago_protocol::VIDEOS).is_empty());
+        // (a silent video)
+        let ServerMsg::Uploaded { file, .. } = store_upload(&site, "a.mov#1".into(), &crate::video::test_file(b""))
+        else {
+            panic!("not kept");
+        };
+        assert_eq!(listed(pixelago_protocol::VIDEOS), [file]);
         let refused = store_upload(&site, "b.wav".into(), b"not a sound");
         assert!(matches!(refused, ServerMsg::Error { .. }), "{refused:?}");
         std::fs::remove_dir_all(&dir).unwrap();

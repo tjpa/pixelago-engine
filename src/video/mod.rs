@@ -11,11 +11,16 @@ use crate::Engine;
 use crate::error::{Error, Result};
 
 mod aac;
+pub mod demux;
+mod load;
 mod mp4;
+pub(crate) mod nvdec;
 mod nvenc;
 
+pub use load::{Loaded, load};
 #[cfg(test)]
 pub(crate) use mp4::tests::file as test_file;
+pub(crate) use mp4::{other_tracks, told_length};
 pub use mp4::{read_poster, read_text, sound_span};
 
 /// A decoded video: its frames, how fast they are shown, and its sound.

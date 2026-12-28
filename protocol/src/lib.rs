@@ -1364,9 +1364,20 @@ pub fn is_sound_file(name: &str) -> bool {
     (name.rsplit_once('.')).is_some_and(|(_, ext)| SOUND_FILES.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
+/// The folder an input that names a video lists: the videos in the input folder, which its names are of.
+pub const VIDEOS: &str = "videos";
+
+/// The extensions of the files Load video reads.
+pub const VIDEO_FILES: [&str; 2] = ["mp4", "mov"];
+
+/// Whether Load video reads a file of this name.
+pub fn is_video_file(name: &str) -> bool {
+    (name.rsplit_once('.')).is_some_and(|(_, ext)| VIDEO_FILES.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
 /// Whether an input's folder (`InputUi::folder`) is the input folder, whole or by one kind of file: not a models folder.
 pub fn in_input(folder: &str) -> bool {
-    folder == "input" || folder == SOUNDS
+    folder == "input" || folder == SOUNDS || folder == VIDEOS
 }
 
 /// A file's kind by its extension: "image", "audio" or "video" (none: not a kind the input and output folders list).

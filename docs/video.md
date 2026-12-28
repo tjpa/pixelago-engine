@@ -107,8 +107,8 @@ Inputs marked ? are optional.
 ### For one model only
 
 - **H3 references** (`EncodeH3References`): up to 9 images, 3 videos (each with its sound) and 3 sounds, which the
-  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Built for images and sounds (see
-  "Stage 6, as built"); sounds come from Load audio, and videos need Load video.
+  prompt names as `<Picture 1>`, `<Video 1>`, `<Audio 1>`. Its order and labels are H3's own. Built (see "Stage 6, as
+  built"); sounds come from Load audio and videos from Load video.
 - **LTX duration:** a small model that suggests a length for a prompt. Later.
 
 The `fl2va` and `ref2va` files cannot be told apart by their tensors. The engine cannot refuse the wrong one; the node's
@@ -198,8 +198,8 @@ Each stage ends in something that runs.
    today; the vision tower's code exists for the other Qwen3-VL sizes). Then the turbo LoRAs.
 4. **The frontend:** the `video` message, posters, playing in the browser, templates.
 5. **LTX-2.5:** Gemma 4 12B, the diffusion model, both VAEs, the latent upscaler, the second pass.
-6. **Later:** H3 reference videos with Load video (images and sounds are built), H3's latent upscaler, the duration model, playing inside
-   the native app.
+6. **Later:** H3's references with Load audio and Load video (built), H3's latent upscaler, the duration model, playing
+   inside the native app.
 
 ### Checks
 
@@ -443,6 +443,34 @@ A minute of sound takes 0.5 s to encode, and the sounds above 0.45 GB. A sound w
 latent frames is filled up with silence; the recording cuts it at both ends instead, by at most 12 ms each. With one
 prompt and seed, a low voice as the reference gives speech at 235 Hz and a high one at 464 Hz (the references: 244 and
 432 Hz).
+
+**Load video.** It reads the H.264, H.265, VP9 and AV1 in an MP4 or MOV: the file by our own code (`src/video/demux.rs`),
+the frames by the graphics card's decoder (`nvdec.rs`), their colours by a kernel (`video.cu`), and the sound as Load
+audio does. Rotated phone videos come out upright, HDR ones (PQ and HLG) are brought to the ordinary range, and an uneven
+frame rate is made even. It can take a part of a video, and leave its sound out. H.264 with full colour (4:4:4) is beyond
+the decoder; ProRes and fragmented MP4 are refused with a message that says so. Against another decoder the colours are
+at most 1 of 255 off. 90 frames of 642 × 362 take 0.07 to 0.11 s, and 360 of 3840 × 2160 take 4.3 s.
+
+**H3's reference clips.** Up to three, each with its own sound when the audio VAE is wired in. The frames are taken at 24 a
+second, for as long as the video lasts at most, down to a length the model makes (17 k + 5). `image_size` sets their
+size: at most the video's area, or 768 × 1344 at most for *large*, which is what the recording takes. The text encoder
+sees two frames a second in pairs, each pair after the time it shows. The VAE's encoder takes a clip a frame at a time and
+carries only what each frame adds to the next two outputs (`frame_encoder.rs`), so its memory does not grow with the
+length. In the model a clip and its sound begin together and take the longer's time.
+
+On a small video (512 × 320, 39 frames) with a picture and two clips with sound, against a recording:
+
+| | Result |
+| --- | --- |
+| The clips' latents | 0.7 % |
+| What the vision tower sees of them | 1.0–3.7 % |
+| The prompt's tokens and rows | the same |
+| A call of the diffusion model | 1.5–6.1 % for the picture (its own noise 1.0–5.7 %), 3.6–7.1 % for the sound (2.1–12.1 %) |
+| Encoding 39 frames of 1344 × 768 | 9.9 s (the recording: 12.2 s), in 2.2 GB with the encoder |
+
+A clip shorter than the video may be played again at its start before the scene the prompt asks for; the recording does
+the same with the same prompt and seed. A clip of 5.2 s at 1344 × 768 makes 81,577 rows a call for a video of that size and
+length, and ran with 7 GB of the GPU free.
 
 ## Not settled
 

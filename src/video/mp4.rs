@@ -475,7 +475,12 @@ fn metadata(o: &mut Out, text: &str, poster: &[u8]) {
 const INDEX_MOST: u64 = 256 << 20;
 
 /// A file's index (its `moov` box).
-fn index(f: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+pub(super) fn index(f: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+    index_at(f).map(|i| i.0)
+}
+
+/// A file's index, and where in the file it is.
+fn index_at(f: &mut (impl Read + Seek)) -> Option<(Vec<u8>, u64)> {
     let mut at = 0;
     loop {
         f.seek(SeekFrom::Start(at)).ok()?;
@@ -491,7 +496,7 @@ fn index(f: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
             let mut b = Vec::new();
             f.seek(SeekFrom::Start(at + 8)).ok()?;
             f.take(n).read_to_end(&mut b).ok()?;
-            return (b.len() as u64 == n).then_some(b);
+            return (b.len() as u64 == n).then_some((b, at + 8));
         }
         at = at.checked_add(size.max(8))?;
     }
@@ -519,6 +524,41 @@ pub fn read_poster(f: &mut (impl Read + Seek)) -> Option<(Vec<u8>, [u32; 2])> {
     let size = child(stsd.get(8..)?, b"avc1")?.get(24..28)?;
     let side = |k: usize| u16::from_be_bytes([size[k], size[k + 1]]) as u32;
     Some((jpeg, [side(0), side(2)]))
+}
+
+/// How long a file's boxes say it is, where that is more than it has: it was cut short.
+pub fn told_length(f: &mut (impl Read + Seek)) -> Option<u64> {
+    let has = f.seek(SeekFrom::End(0)).ok()?;
+    let mut at = 0u64;
+    while at < has {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h).ok()?;
+        at = at.checked_add(match u32::from_be_bytes(h[..4].try_into().ok()?) {
+            // (to the end of the file)
+            0 => return None,
+            1 => u64::from_be_bytes(h[8..].try_into().ok()?).max(16),
+            n => n.max(8) as u64,
+        })?;
+    }
+    (at > has && at < i64::MAX as u64).then_some(at)
+}
+
+/// Where in a file the names are of its tracks (`trak` boxes) that are not sound.
+pub fn other_tracks(f: &mut (impl Read + Seek)) -> Vec<u64> {
+    let Some((moov, start)) = index_at(f) else {
+        return vec![];
+    };
+    let mut at = start;
+    let mut out = Vec::new();
+    for (name, inside) in boxes(&moov) {
+        let handler = child(inside, b"mdia").and_then(|m| child(m, b"hdlr"));
+        if &name == b"trak" && handler.and_then(|h| h.get(8..12)) != Some(b"soun") {
+            out.push(at + 4);
+        }
+        at += inside.len() as u64 + 8;
+    }
+    out
 }
 
 /// Where a file's sound begins in what its first sound track decodes to, and how long it lasts, in seconds: what its edit
@@ -554,7 +594,7 @@ pub fn sound_span(f: &mut (impl Read + Seek)) -> Option<(f64, Option<f64>)> {
 }
 
 /// The boxes laid one after another in `b`: each one's name and contents.
-fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+pub(super) fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     std::iter::from_fn(move || {
         let size = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
         let name = b.get(4..8)?.try_into().ok()?;
@@ -564,7 +604,7 @@ fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
-fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+pub(super) fn child<'a>(b: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(b).find(|(n, _)| n == name).map(|(_, b)| b)
 }
 

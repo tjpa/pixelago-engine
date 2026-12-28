@@ -581,6 +581,7 @@ mod tests {
             &ltx::te::GEMMA4,
             &ltx::dit::LTX,
             &ltx::video_decoder::LTX_VAE,
+            &crate::video::nvdec::VIDEO,
         ];
         for arch in ["sm_86", "sm_89"] {
             for k in all {

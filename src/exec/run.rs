@@ -471,6 +471,7 @@ impl Node<'_> {
             Op::EncodeEditMoss => self.encode_edit_moss(),
             Op::LoadImage => self.load_image(),
             Op::LoadAudio => self.load_audio(),
+            Op::LoadVideo => self.load_video(),
             Op::ControlMOSS => self.control_moss(),
             Op::LoraFLUX2Klein => self.lora_klein(),
             Op::LoraZimage => self.lora_zimage(),
@@ -907,6 +908,45 @@ impl Node<'_> {
             ),
         });
         Ok(vec![Value::Audio(Arc::new(sound))])
+    }
+
+    fn load_video(&mut self) -> Result<Vec<Value>> {
+        let name = self.a.text("video")?;
+        let path = self.cfg.input_dir.stamped_file(&name)?;
+        let start = self.a.num("start")? as f64 / 10.0;
+        let length = Some(self.a.num("length")? as f64 / 10.0).filter(|l| *l > 0.0);
+        let sound = self.a.choice("sound")? == 0;
+        let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+        let l = crate::video::load(self.e, &path, start, length, sound, &mut |k, of| {
+            step(ev, id, stop, k, of, None)
+        })?;
+        let v = &l.video;
+        let (w, h) = v.frames.size();
+        let fps = format!("{:.3}", v.fps());
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: format!(
+                "{w} x {h}, {} frames, {:.1} seconds at {} a second{}",
+                v.frames.len(),
+                v.frames.len() as f64 / v.fps(),
+                fps.trim_end_matches('0').trim_end_matches('.'),
+                if v.audio.is_some() { ", with sound" } else { "" }
+            ),
+        });
+        let mut notes = Vec::new();
+        if l.damaged > 0 {
+            notes.push(format!(
+                "{} of the video's frames are damaged. The frame before is shown in the place of each.",
+                l.damaged
+            ));
+        }
+        if let Some(why) = &l.no_sound {
+            notes.push(format!("The video's sound is left out: {why}."));
+        }
+        for text in notes {
+            (self.ev)(Event::Notice { node: self.id, text });
+        }
+        Ok(vec![Value::Video(l.video)])
     }
 
     // ---- inpainting ----
@@ -2196,7 +2236,7 @@ impl Node<'_> {
         let Some(Value::TextEncoder(te)) = self.a.wire("text_encoder")? else {
             return Err(bad("Encode text: no text encoder".into()));
         };
-        let ids = crate::models::minimax::video::prompt_ids(self.tok, &self.a.text_or("prompt")?, 0, 0)?;
+        let ids = crate::models::minimax::video::prompt_ids(self.tok, &self.a.text_or("prompt")?, &[])?;
         Ok(vec![Value::Conditioning(te.encode(self.e, &ids)?)])
     }
 
@@ -2278,7 +2318,7 @@ impl Node<'_> {
         let prompt = a.text_or("prompt")?;
         let (first, last) = (a.wire("first_frame")?, a.wire("last_frame")?);
         let cond = if first.is_none() && last.is_none() {
-            video::Cond::text(te.encode(e, &video::prompt_ids(self.tok, &prompt, 0, 0)?)?)
+            video::Cond::text(te.encode(e, &video::prompt_ids(self.tok, &prompt, &[])?)?)
         } else {
             let (Some(Value::VideoLatent(lat)), Some(Value::VideoVae(vae))) = (a.wire("latent")?, a.wire("vae")?)
             else {
@@ -2300,7 +2340,7 @@ impl Node<'_> {
             // (one after the other, so only one of the tower and the encoder is on the GPU at a time)
             let mut held = Vec::new();
             {
-                let enc = FrameEncoder::load(e, &vae.path)?;
+                let enc = FrameEncoder::load(e, &vae.path, false)?;
                 for (frame, px) in &pictures {
                     held.push(video::Held {
                         frame: *frame,
@@ -2313,15 +2353,15 @@ impl Node<'_> {
                 let see = |(_, px): &(usize, Vec<f32>)| tower.see(e, px, w, h, &mut |_, _| Ok(()));
                 pictures.iter().map(see).collect::<Result<Vec<_>>>()?
             };
-            let ids = video::prompt_ids(self.tok, &prompt, seen.len(), 0)?;
+            let ids = video::prompt_ids(self.tok, &prompt, &vec![video::Label::Picture; seen.len()])?;
             let (text, spans) = te.encode_pictures(e, &ids, &seen)?;
             video::Cond::with_frames(text, &spans, held)
         };
         Ok(vec![Value::VideoConditioning(Arc::new(cond))])
     }
 
-    /// The prompt with the pictures it refers to, each at a size of its own: seen by the text encoder's vision tower
-    /// and encoded by the video VAE.
+    /// The prompt with the pictures, clips and sounds it refers to, each picture and clip at a size of its own: seen by
+    /// the text encoder's vision tower and encoded by the video VAE, the sounds by the audio VAE.
     fn encode_h3_references(&mut self) -> Result<Vec<Value>> {
         use crate::models::minimax::{audio_encoder::AudioEncoder, audio_vae, frame_encoder::FrameEncoder, video};
         let (a, e) = (&self.a, self.e);
@@ -2336,6 +2376,10 @@ impl Node<'_> {
             0 => video::RefSize::Video,
             _ => video::RefSize::Large,
         };
+        let audio_vae = match a.wire("audio_vae")? {
+            Some(Value::AudioVae(vae)) => Some(vae),
+            _ => None,
+        };
         let mut pictures = Vec::new();
         for name in crate::nodes::H3_REFERENCES {
             if let Some(Value::Image { rgb, w, h, .. }) = a.wire(name)? {
@@ -2344,13 +2388,89 @@ impl Node<'_> {
                 pictures.push((crate::resize::to_canvas(rgb, pw, ph, w, h, false), w, h));
             }
         }
+        /// A clip as it is taken: these of its frames at this size, and its sound for as long as they last.
+        struct Clip<'a> {
+            frames: &'a crate::video::Frames,
+            taken: Vec<usize>,
+            size: (usize, usize),
+            sound: Option<Arc<crate::video::Audio>>,
+        }
+        impl Clip<'_> {
+            fn frame(&self, i: usize) -> Result<Vec<f32>> {
+                let ((w, h), (cw, ch)) = (self.frames.size(), self.size);
+                let rgb = self.frames.get(self.taken[i])?;
+                Ok(crate::resize::to_canvas(&rgb, w as usize, h as usize, cw, ch, false))
+            }
+        }
+        let mut clips = Vec::new();
+        let (mut said, mut silent) = (vec![], vec![]);
+        for name in crate::nodes::H3_VIDEOS {
+            let Some(Value::Video(v)) = a.wire(name)? else {
+                continue;
+            };
+            let n = clips.len() + 1;
+            let Some(taken) = video::clip_frames(v.frames.len(), v.fps(), s.video_frames()) else {
+                return Err(bad(format!(
+                    "Encode H3 references: clip {n} is too short. It has to last 5 frames at {} a second.",
+                    video::FPS
+                )));
+            };
+            let (w, h) = v.frames.size();
+            let size = video::clip_size(w as usize, h as usize, size, s.w * s.h * 256);
+            let seconds = taken.len() as f64 / video::FPS as f64;
+            let sound = v.audio.as_ref().filter(|_| audio_vae.is_some()).map(|a| {
+                let most = (seconds * a.rate as f64).round() as usize;
+                Arc::new(crate::video::Audio {
+                    rate: a.rate,
+                    channels: a.channels.iter().map(|c| c[..c.len().min(most)].to_vec()).collect(),
+                })
+            });
+            let sound = sound.filter(|s| s.channels.first().is_some_and(|c| !c.is_empty()));
+            if v.audio.is_some() && audio_vae.is_none() {
+                silent.push(n);
+            }
+            said.push(format!(
+                "clip {n}: {seconds:.1} of {:.1} seconds at {} x {}{}",
+                v.frames.len() as f64 / v.fps(),
+                size.0,
+                size.1,
+                if sound.is_some() { ", with its sound" } else { "" }
+            ));
+            clips.push(Clip {
+                frames: &v.frames,
+                taken,
+                size,
+                sound,
+            });
+        }
         let mut sounds = Vec::new();
         for name in crate::nodes::H3_SOUNDS {
             if let Some(Value::Audio(s)) = a.wire(name)? {
                 sounds.push(s.clone());
             }
         }
-        for (kind, what, count) in [("Picture", "picture", pictures.len()), ("Audio", "sound", sounds.len())] {
+        if !sounds.is_empty() && audio_vae.is_none() {
+            return Err(bad("Encode H3 references: a sound needs the audio VAE".into()));
+        }
+        if !said.is_empty() {
+            (self.ev)(Event::Text {
+                node: self.id,
+                text: said.join("\n"),
+            });
+        }
+        for n in silent {
+            (self.ev)(Event::Notice {
+                node: self.id,
+                text: format!("Clip {n}'s sound is left out. Wire in the audio VAE to use it."),
+            });
+        }
+        // (the clips' sounds are counted before the others)
+        let heard = clips.iter().filter(|c| c.sound.is_some()).count() + sounds.len();
+        for (kind, what, count) in [
+            ("Picture", "picture", pictures.len()),
+            ("Video", "clip", clips.len()),
+            ("Audio", "sound", heard),
+        ] {
             if let Some(n) = video::unknown_reference(&prompt, kind, count) {
                 (self.ev)(Event::Notice {
                     node: self.id,
@@ -2365,37 +2485,60 @@ impl Node<'_> {
                 });
             }
         }
-        let heard = if sounds.is_empty() {
-            vec![]
-        } else {
-            let Some(Value::AudioVae(vae)) = a.wire("audio_vae")? else {
-                return Err(bad("Encode H3 references: a sound needs the audio VAE".into()));
-            };
+        let mut labels = vec![video::Label::Picture; pictures.len()];
+        labels.extend(clips.iter().map(|c| video::Label::Clip {
+            frames: c.taken.len(),
+            sound: c.sound.is_some(),
+        }));
+        labels.extend(sounds.iter().map(|_| video::Label::Sound));
+        // (one after the other, so only one of the encoders and the tower is on the GPU at a time)
+        let (mut clip_sounds, mut own_sounds) = (vec![], vec![]);
+        if let Some(vae) = audio_vae.filter(|_| heard > 0) {
             let enc = AudioEncoder::load(&vae.path)?;
             let encode = |s: &Arc<crate::video::Audio>| {
                 let [left, right] = s.ears(audio_vae::RATE);
                 enc.encode(e, [&left, &right])
             };
-            sounds.iter().map(encode).collect::<Result<Vec<_>>>()?
-        };
-        // (one after the other, so only one of the tower and the encoder is on the GPU at a time)
-        let refs = if pictures.is_empty() {
-            vec![]
-        } else {
-            let enc = FrameEncoder::load(e, &vae.path)?;
-            let encode = |(px, w, h): &(Vec<f32>, usize, usize)| enc.encode(e, px, *w, *h);
-            pictures.iter().map(encode).collect::<Result<Vec<_>>>()?
-        };
-        let seen = if pictures.is_empty() {
-            vec![]
-        } else {
+            for c in &clips {
+                clip_sounds.push(c.sound.as_ref().map(encode).transpose()?);
+            }
+            own_sounds = sounds.iter().map(encode).collect::<Result<Vec<_>>>()?;
+        }
+        clip_sounds.resize_with(clips.len(), || None);
+        let mut refs = Vec::new();
+        if !pictures.is_empty() || !clips.is_empty() {
+            let enc = FrameEncoder::load(e, &vae.path, !clips.is_empty())?;
+            for (px, w, h) in &pictures {
+                refs.push(video::Ref::Picture(enc.encode(e, px, *w, *h)?));
+            }
+            for (c, sound) in clips.iter().zip(clip_sounds) {
+                let (id, stop, ev) = (self.id, self.stop, &mut *self.ev);
+                let video = enc.encode_clip(e, c.taken.len(), &mut |i| c.frame(i), c.size, &mut |k, of| {
+                    step(ev, id, stop, k, of, None)
+                })?;
+                refs.push(video::Ref::Clip { video, sound });
+            }
+        }
+        refs.extend(own_sounds.into_iter().map(video::Ref::Sound));
+        let mut seen = Vec::new();
+        if !pictures.is_empty() || !clips.is_empty() {
             let tower = te.vision(e)?;
-            let see = |(px, w, h): &(Vec<f32>, usize, usize)| tower.see(e, px, *w, *h, &mut |_, _| Ok(()));
-            pictures.iter().map(see).collect::<Result<Vec<_>>>()?
-        };
-        let ids = video::prompt_ids(self.tok, &prompt, seen.len(), heard.len())?;
+            for (px, w, h) in &pictures {
+                seen.push(tower.see(e, px, *w, *h, &mut |_, _| Ok(()))?);
+            }
+            for c in &clips {
+                let frames: Vec<usize> = video::seen_frames(c.taken.len()).collect();
+                for pair in frames.chunks(2) {
+                    let first = c.frame(pair[0])?;
+                    let second = pair.get(1).map(|i| c.frame(*i)).transpose()?;
+                    let second = second.as_ref().unwrap_or(&first);
+                    seen.push(tower.see_pair(e, [&first, second], c.size.0, c.size.1)?);
+                }
+            }
+        }
+        let ids = video::prompt_ids(self.tok, &prompt, &labels)?;
         let (text, spans) = te.encode_pictures(e, &ids, &seen)?;
-        let cond = video::Cond::with_references(text, &spans, refs, heard);
+        let cond = video::Cond::with_references(text, &spans, refs);
         Ok(vec![Value::VideoConditioning(Arc::new(cond))])
     }
 

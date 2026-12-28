@@ -3,7 +3,7 @@
 //! the recorded latent, and the sound.
 //! Usage: h3_video_check <recording dir> <video model> <video VAE> <audio VAE> [part ...]
 //! (parts: calls, sample, video, audio; all of them without any. For a recording with held frames also `frames`, their
-//! latents, with reference sounds `sounds`, their latents, and `te=<text encoder>`, what it sees of them and the prompt's states. `own` samples from these states and
+//! latents, with reference clips `clips`, theirs, with reference sounds `sounds`, their latents, and `te=<text encoder>`, what it sees of them and the prompt's states. `own` samples from these states and
 //! latents, not the recorded ones. `lora=<file>`: a LoRA the recording has.)
 use std::path::Path;
 use std::time::Instant;
@@ -12,7 +12,9 @@ use pixelago_engine::models::minimax::audio_encoder::AudioEncoder;
 use pixelago_engine::models::minimax::audio_vae::AudioVae;
 use pixelago_engine::models::minimax::frame_encoder::FrameEncoder;
 use pixelago_engine::models::minimax::sampler::Sampler;
-use pixelago_engine::models::minimax::video::{Cond, Held, SHIFT, VideoShape, noise, prompt_ids, split};
+use pixelago_engine::models::minimax::video::{
+    Cond, Held, Label, Ref, SHIFT, VideoShape, noise, prompt_ids, seen_frames, split,
+};
 use pixelago_engine::models::minimax::video_vae::VideoVae;
 use pixelago_engine::sampling::schedule::{ModelSampling, schedule};
 use pixelago_engine::sampling::solvers::{self, Pred};
@@ -66,9 +68,14 @@ fn main() {
         }
         None => (num("width"), num("height")),
     };
+    // (each clip's width, height and frames)
+    let clips: Vec<[usize; 3]> = (m.get("clip_sizes").and_then(|s| s.as_array()).into_iter().flatten())
+        .map(|s| [0, 1, 2].map(|k| s[k].as_u64().unwrap() as usize))
+        .collect();
+    let with_sound = |i: usize| dir.join(format!("cakey{i}.f32")).exists();
     // (the tag of a picture's rows, its opening and closing tokens among them, is 0)
     let mut spans: Vec<(usize, usize)> = vec![];
-    if pictures > 0 {
+    if pictures > 0 || !clips.is_empty() {
         for (i, tag) in read(dir, "tags").iter().enumerate() {
             match spans.last_mut() {
                 _ if *tag != 0.0 => {}
@@ -85,9 +92,10 @@ fn main() {
             latent: up(&read(dir, &format!("key{i}")), &[24, 1, size(i).1 / 16, size(i).0 / 16]),
         })
         .collect();
-    let mut text = (pictures > 0 || m.get("wav_rates").is_some()).then(|| read(dir, "cond"));
+    let mut text =
+        (referred || pictures > 0 || !clips.is_empty() || m.get("wav_rates").is_some()).then(|| read(dir, "cond"));
     if a[5..].iter().any(|p| p == "frames") {
-        let enc = FrameEncoder::load(&e, &a[3]).unwrap();
+        let enc = FrameEncoder::load(&e, &a[3], false).unwrap();
         for (i, k) in held.iter_mut().enumerate() {
             let t = Instant::now();
             let (w, h) = size(i);
@@ -102,6 +110,50 @@ fn main() {
             }
         }
         peak("encoding frames");
+    }
+    let mut moving: Vec<(Tensor, Option<Tensor>)> = (clips.iter().enumerate())
+        .map(|(i, [w, h, _])| {
+            let (z, plane) = (read(dir, &format!("ckey{i}")), h / 16 * (w / 16));
+            let heard = with_sound(i).then(|| {
+                let z = read(dir, &format!("cakey{i}"));
+                up(&z, &[32, 2, z.len() / 64])
+            });
+            (up(&z, &[24, z.len() / 24 / plane, h / 16, w / 16]), heard)
+        })
+        .collect();
+    if a[5..].iter().any(|p| p == "clips") {
+        let t = Instant::now();
+        let enc = FrameEncoder::load(&e, &a[3], true).unwrap();
+        println!("the encoder's file read in {:.2} s", t.elapsed().as_secs_f64());
+        for (i, &[w, h, n]) in clips.iter().enumerate() {
+            let px = read(dir, &format!("clip{i}"));
+            let mut frame = |k: usize| Ok(px[k * 3 * w * h..][..3 * w * h].to_vec());
+            let t = Instant::now();
+            let own = (enc.encode_clip(&e, n, &mut frame, (w, h), &mut |_, _| Ok(()))).unwrap();
+            let taken = t.elapsed().as_secs_f64();
+            let (got, want) = (own.to_f32().unwrap(), read(dir, &format!("ckey{i}")));
+            println!(
+                "clip {i}'s latent ({n} frames of {w} x {h}): {:.3e} in {taken:.2} s; recorded in {:.2} s",
+                error(&got, &want),
+                m["seconds"][format!("encode_clip{i}")].as_f64().unwrap()
+            );
+            // (frame by frame, across the channels)
+            let (count, plane) = (own.shape.0[1], h / 16 * (w / 16));
+            let of = |v: &[f32], f: usize| -> Vec<f32> {
+                (0..24)
+                    .flat_map(|c| v[(c * count + f) * plane..][..plane].to_vec())
+                    .collect()
+            };
+            let by: Vec<String> = (0..count)
+                .map(|f| format!("{:.1e}", error(&of(&got, f), &of(&want, f))))
+                .collect();
+            println!("  by latent frame: {}", by.join(" "));
+            if a[5..].iter().any(|p| p == "own") {
+                moving[i].0 = own;
+            }
+        }
+        drop(enc);
+        peak("encoding clips");
     }
     let count = m.get("wav_rates").map_or(0, |r| r.as_array().unwrap().len());
     let mut sounds: Vec<Tensor> = (0..count)
@@ -208,9 +260,26 @@ fn main() {
             };
             seen.push(s);
         }
+        for (i, &[w, h, n]) in clips.iter().enumerate() {
+            let px = read(dir, &format!("clip{i}"));
+            let frame = |k: usize| &px[k * 3 * w * h..][..3 * w * h];
+            for pair in seen_frames(n).collect::<Vec<_>>().chunks(2) {
+                let pair = [pair[0], *pair.last().unwrap()];
+                let s = tower.see_pair(&e, pair.map(frame), w, h).unwrap();
+                let rows = error(&s.tokens.to_f32().unwrap(), &read(dir, &format!("see{}", seen.len())));
+                println!("clip {i}'s frames {pair:?} seen: {rows:.3e}");
+                seen.push(s);
+            }
+        }
         drop(tower);
         let tok = pixelago_engine::tokenizer::Source::Qwen3.load().unwrap();
-        let ids = prompt_ids(&tok, m["prompt"].as_str().unwrap(), pictures, sounds.len()).unwrap();
+        let mut labels = vec![Label::Picture; pictures];
+        labels.extend((clips.iter().enumerate()).map(|(i, c)| Label::Clip {
+            frames: c[2],
+            sound: with_sound(i),
+        }));
+        labels.extend(sounds.iter().map(|_| Label::Sound));
+        let ids = prompt_ids(&tok, m["prompt"].as_str().unwrap(), &labels).unwrap();
         let want: Vec<i64> = m["tokens"]
             .as_array()
             .unwrap()
@@ -292,21 +361,20 @@ fn main() {
         }
         e.weights.ready().unwrap();
         let text = text.unwrap_or_else(|| read(dir, "cond"));
-        let refs = match referred {
-            true => held.drain(..).map(|k| k.latent).collect(),
+        let mut refs: Vec<Ref> = match referred {
+            true => held.drain(..).map(|k| Ref::Picture(k.latent)).collect(),
             false => vec![],
         };
+        refs.extend(moving.into_iter().map(|(video, sound)| Ref::Clip { video, sound }));
+        // (H3_NO_SOUNDS: without them, for how much of a call they are)
+        if std::env::var("H3_NO_SOUNDS").is_err() {
+            refs.extend(sounds.into_iter().map(Ref::Sound));
+        }
         let cond = Cond {
             text: up(&text, &[text.len() / 5120, 5120]),
             pictures: spans,
             held,
             refs,
-            // (H3_NO_SOUNDS: without them, for how much of a call they are)
-            sounds: if std::env::var("H3_NO_SOUNDS").is_ok() {
-                vec![]
-            } else {
-                sounds
-            },
         };
         let refined = sm.refine(&e, &cond.text).unwrap();
         println!(

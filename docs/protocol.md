@@ -247,10 +247,10 @@ use it to mark the nodes a run would not have to repeat. Matching a graph agains
 | `load_graph` | `name` | `graph_file`: `name`, `graph` |
 
 - **`list_files`** takes a model folder (`diffusion_models`, `text_encoders`, `vae`, `loras`), `input`, `sounds`
-  (the input folder's sounds that Load audio reads), `output` (newest first) or `graphs`. Model files are named with their folder, as a graph
+  (the input folder's sounds that Load audio reads), `videos` (its videos that Load video reads), `output` (newest first) or `graphs`. Model files are named with their folder, as a graph
   names them: `vae/x.safetensors`. For a model folder, `families` says for each file `{"Ok": family}`, `{"Err": why it does
   not run}` or null.
-- **`upload`** without `to` keeps an image or a sound (a file Load audio reads) under a name made from its content. With `to`, a folder in the input folder
+- **`upload`** without `to` keeps an image, a sound or a video (a file Load audio or Load video reads) under a name made from its content. With `to`, a folder in the input folder
   ("" is the top), the file keeps its own name.
 - **`get_image`** shrinks the image so that neither side exceeds `max`; 0 sends it as it is. For a video it sends the
   picture Save video puts inside the file (its first frame, at most 640 a side), with `full` the video's own size; a

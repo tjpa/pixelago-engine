@@ -59,10 +59,21 @@ fn decode(mut f: impl MediaSource + 'static, head: &[u8], most: usize) -> Result
     let Some(kind) = kind(head) else {
         return Err(bad("it is not a WAV, MP3, FLAC, Ogg or MP4 file"));
     };
-    let span = matches!(kind, "mp4" | "m4a")
-        .then(|| crate::video::sound_span(&mut f))
-        .flatten();
+    let (span, hidden, length) = match kind {
+        "mp4" | "m4a" => (
+            crate::video::sound_span(&mut f),
+            crate::video::other_tracks(&mut f),
+            crate::video::told_length(&mut f),
+        ),
+        _ => (None, vec![], None),
+    };
     f.seek(SeekFrom::Start(0)).map_err(|e| bad(&e.to_string()))?;
+    let f = Hiding {
+        f,
+        hidden,
+        length,
+        at: 0,
+    };
     let stream = MediaSourceStream::new(Box::new(f), Default::default());
     let mut file = symphonia::default::get_probe()
         .probe(&Default::default(), stream, Default::default(), Default::default())
@@ -125,6 +136,57 @@ fn decode(mut f: impl MediaSource + 'static, head: &[u8], most: usize) -> Result
         return Err(bad("it has no samples"));
     }
     Ok(Audio { rate, channels })
+}
+
+/// A file with some of its boxes' names read as "free", which says there is nothing in them: a video's picture track, so
+/// that nothing about it can keep its sound from being read. And one cut short is as long as its boxes say it is, with
+/// zeros where it ends: the reader takes a box that does not end for no box at all.
+struct Hiding<F> {
+    f: F,
+    /// where the names are
+    hidden: Vec<u64>,
+    /// of a file cut short, the length it should have
+    length: Option<u64>,
+    at: u64,
+}
+
+impl<F: Read> Read for Hiding<F> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = self.f.read(b)?;
+        if let (0, Some(length)) = (n, self.length) {
+            n = (length.saturating_sub(self.at)).min(b.len() as u64) as usize;
+            b[..n].fill(0);
+        }
+        for name in &self.hidden {
+            for (at, c) in (*name..).zip(b"free") {
+                if let Some(o) = at.checked_sub(self.at).and_then(|k| b[..n].get_mut(k as usize)) {
+                    *o = *c;
+                }
+            }
+        }
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl<F: Seek> Seek for Hiding<F> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let to = match (to, self.length) {
+            (SeekFrom::End(k), Some(n)) => SeekFrom::Start(n.saturating_add_signed(k)),
+            (to, _) => to,
+        };
+        self.at = self.f.seek(to)?;
+        Ok(self.at)
+    }
+}
+
+impl<F: MediaSource> MediaSource for Hiding<F> {
+    fn is_seekable(&self) -> bool {
+        self.f.is_seekable()
+    }
+    fn byte_len(&self) -> Option<u64> {
+        self.length.or_else(|| self.f.byte_len())
+    }
 }
 
 /// Whether a file begins as a WAV does (RF64 is the same file made for more than 4 GB).

@@ -12,6 +12,7 @@
 //! groups' rows side by side, linear, GELU, linear). Its weights are bf16, multiplied with the rows rounded to bf16 and
 //! F32 accumulation; the activations are F32.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::Engine;
@@ -127,14 +128,21 @@ fn bilinear(rgb: &[f32], w: usize, h: usize, ow: usize, oh: usize) -> Vec<f32> {
 
 /// A picture as the tower takes it: its patches ([grid h * grid w][1536]: channel, frame, row, column within a patch;
 /// patches 2 x 2 group by 2 x 2 group) and the grid's sides in patches. `rgb` is h x w x 3 in 0..1, already scaled to
-/// about `PIXELS`.
+/// about `PIXELS`. Its two frames are the same.
 pub fn patches(rgb: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    pair_patches([rgb, rgb], w, h)
+}
+
+/// `patches` for two frames of a clip.
+fn pair_patches(frames: [&[f32]; 2], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
     let (hb, wb) = smart_resize(h, w, PATCH * MERGE);
-    let img = if (hb, wb) == (h, w) {
-        rgb.to_vec()
-    } else {
-        bilinear(rgb, w, h, wb, hb)
-    };
+    let frames = frames.map(|rgb| {
+        if (hb, wb) == (h, w) {
+            Cow::Borrowed(rgb)
+        } else {
+            Cow::Owned(bilinear(rgb, w, h, wb, hb))
+        }
+    });
     let (gh, gw) = (hb / PATCH, wb / PATCH);
     let k = 3 * 2 * PATCH * PATCH;
     let mut out = vec![0f32; gh * gw * k];
@@ -147,7 +155,7 @@ pub fn patches(rgb: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
                     let row = &mut out[i * k..(i + 1) * k];
                     let mut j = 0;
                     for c in 0..3 {
-                        for _frame in 0..2 {
+                        for img in &frames {
                             for py in 0..PATCH {
                                 for px in 0..PATCH {
                                     let (y, x) = (pr * PATCH + py, pc * PATCH + px);
@@ -525,8 +533,22 @@ impl Vision {
         trace: &mut dyn FnMut(&str, &Tensor) -> Result<()>,
         patch: Option<Patch>,
     ) -> Result<Seen> {
+        self.see_patches(e, patches(rgb, w, h), trace, patch)
+    }
+
+    /// Two frames of a clip (as `see` takes a picture) through the tower, as one.
+    pub fn see_pair(&self, e: &Engine, frames: [&[f32]; 2], w: usize, h: usize) -> Result<Seen> {
+        self.see_patches(e, pair_patches(frames, w, h), &mut |_, _| Ok(()), None)
+    }
+
+    fn see_patches(
+        &self,
+        e: &Engine,
+        (p, gh, gw): (Vec<f32>, usize, usize),
+        trace: &mut dyn FnMut(&str, &Tensor) -> Result<()>,
+        patch: Option<Patch>,
+    ) -> Result<Seen> {
         let dev = &e.dev;
-        let (p, gh, gw) = patches(rgb, w, h);
         let n = gh * gw;
         let d = self.d;
         let hd = d / HEADS;
