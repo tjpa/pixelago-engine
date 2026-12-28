@@ -418,8 +418,11 @@ small video (512 × 320, 22 frames) with two pictures, against a recording:
 The template (two pictures, 20 steps, 1344 × 768, 5 s) takes 297 s from a cold start on the RTX 5090, 278 s of it
 sampling (the recording: 307 s). Two pictures at 2048 pixels make 60,000 rows a call, and run with 11.5 GB free.
 
-**Load audio and H3's reference sounds.** Load audio reads a WAV file: whole numbers of 8 to 32 bits, or floats, at any
-rate. `EncodeH3References` takes up to three sounds after its pictures, which are now optional. A sound is taken to
+**Load audio and H3's reference sounds.** Load audio reads WAV (whole numbers of 8 to 32 bits, or floats) by
+its own code, and MP3, FLAC, Ogg Vorbis, and the AAC in an M4A, MP4 or MOV by the `symphonia` crates (MPL-2.0, pure
+Rust, without its optional speed-up). An MP4's edit list is ours to apply (`sound_span`): it leaves out the encoder's own
+beginning and end. Against another decoder every kind starts at the same sample and is at most 2e-6 off, and five
+minutes of MP3 take 0.1 s. Opus is not read. `EncodeH3References` takes up to three sounds after its pictures, which are now optional. A sound is taken to
 32 kHz (`src/sound.rs`), its first two channels are the ears (one channel is both), and the audio VAE's encoder makes
 its latent (`audio_encoder.rs`), 40 frames a second. The prompt has a label for it and the text encoder does not hear
 it. In the model its rows go between the pictures' and the video's own sound, as they are, with no noise and at the time

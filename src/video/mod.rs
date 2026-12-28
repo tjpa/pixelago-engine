@@ -16,7 +16,7 @@ mod nvenc;
 
 #[cfg(test)]
 pub(crate) use mp4::tests::file as test_file;
-pub use mp4::{read_poster, read_text};
+pub use mp4::{read_poster, read_text, sound_span};
 
 /// A decoded video: its frames, how fast they are shown, and its sound.
 #[derive(Clone)]

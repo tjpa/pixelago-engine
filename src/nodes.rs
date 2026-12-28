@@ -1225,7 +1225,7 @@ pub fn catalog() -> Vec<Kind> {
     }
     // (MiniMax-H3's references: after the rest, so their types keep their places)
     v.push(h3_references_node());
-    // (a WAV file under the input folder)
+    // (a sound file under the input folder)
     v.push(kind(
         "LoadAudio",
         vec![("sound", Spec::Text)],
@@ -1655,7 +1655,11 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "Image",
             "An image from the input folder: PNG, JPEG, WebP, TIFF, QOI, GIF, BMP, TGA or PNM. Its mask is the image's transparent part, for inpainting: paint one with Paint mask.",
         ),
-        "LoadAudio" => ("Load audio", "Video", "A sound from the input folder: a WAV file."),
+        "LoadAudio" => (
+            "Load audio",
+            "Video",
+            "A sound from the input folder: a WAV, MP3, FLAC, Ogg Vorbis or M4A file, or the sound of an MP4 or MOV video.",
+        ),
         "SaveImage" => (
             "Save image",
             "Image",

@@ -521,6 +521,38 @@ pub fn read_poster(f: &mut (impl Read + Seek)) -> Option<(Vec<u8>, [u32; 2])> {
     Some((jpeg, [side(0), side(2)]))
 }
 
+/// Where a file's sound begins in what its first sound track decodes to, and how long it lasts, in seconds: what its edit
+/// list leaves out is the encoder's own beginning and end. (The whole track, where it has no list.)
+pub fn sound_span(f: &mut (impl Read + Seek)) -> Option<(f64, Option<f64>)> {
+    let moov = index(f)?;
+    let track = boxes(&moov).filter(|(n, _)| n == b"trak").find_map(|(_, t)| {
+        let handler = child(child(t, b"mdia")?, b"hdlr")?.get(8..12)?;
+        (handler == b"soun").then_some(t)
+    })?;
+    // (each of these boxes: its version, then two dates of 4 or 8 bytes, then its ticks a second)
+    let clock = |b: &[u8]| {
+        let at = if *b.first()? == 1 { 20 } else { 12 };
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as f64).filter(|c| *c > 0.0)
+    };
+    let (movie, media) = (
+        clock(child(&moov, b"mvhd")?)?,
+        clock(child(child(track, b"mdia")?, b"mdhd")?)?,
+    );
+    let list = child(child(track, b"edts")?, b"elst")?;
+    let size = if *list.first()? == 1 { 8 } else { 4 };
+    list.get(8..)?.chunks_exact(2 * size + 4).find_map(|edit| {
+        let (lasts, start) = if size == 8 {
+            let v = |at: usize| u64::from_be_bytes(std::array::from_fn(|i| edit[at + i]));
+            (v(0) as f64, v(8) as i64)
+        } else {
+            let v = |at: usize| u32::from_be_bytes(std::array::from_fn(|i| edit[at + i]));
+            (v(0) as f64, v(4) as i32 as i64)
+        };
+        // (a start of -1: nothing plays for that long)
+        (start >= 0).then(|| (start as f64 / media, (lasts > 0.0).then_some(lasts / movie)))
+    })
+}
+
 /// The boxes laid one after another in `b`: each one's name and contents.
 fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     std::iter::from_fn(move || {
@@ -575,6 +607,38 @@ pub(super) mod tests {
                 priming: 1024,
             },
         }
+    }
+
+    /// The sound of a saved video reads back as it went in: at the same place, as long, and the same tone.
+    #[test]
+    fn a_saved_videos_sound_reads_back() {
+        let n = 30_000;
+        let tone = |k: usize| (k as f32 * 0.1).sin() * 0.5;
+        let a = super::super::Audio {
+            rate: 32_000,
+            channels: vec![(0..n).map(tone).collect(), vec![0.0; n]],
+        };
+        let track = AudioTrack {
+            rate: a.rate,
+            channels: 2,
+            samples: n as u64,
+            coded: super::super::aac::encode(&a).unwrap(),
+        };
+        let mut out = Vec::new();
+        write(&mut out, video(23), Some(track), "", b"").unwrap();
+        let path = std::env::temp_dir().join(format!("pixelago-sound-{}.mp4", std::process::id()));
+        std::fs::write(&path, &out).unwrap();
+        let b = crate::sound::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        let b = b.unwrap();
+        assert_eq!((b.rate, b.channels.len()), (32_000, 2));
+        assert!(b.channels[0].len().abs_diff(n) <= 1, "{}", b.channels[0].len());
+        let worst = (2000..n - 2000)
+            .map(|k| (b.channels[0][k] - tone(k)).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 0.02, "{worst}");
+        assert!(b.channels[1].iter().all(|v| v.abs() < 0.02));
+        assert!(crate::sound::check(out).is_ok());
     }
 
     fn be(b: &[u8], at: usize) -> usize {

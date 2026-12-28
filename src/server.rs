@@ -1597,7 +1597,12 @@ fn pictures_under(dir: &Path) -> Vec<String> {
 
 /// The sound files under a folder that Load audio reads, as `files_under` names them.
 fn sounds_under(dir: &Path) -> Vec<String> {
-    files_under(dir, dir, "wav")
+    let mut v: Vec<String> = pixelago_protocol::SOUND_FILES
+        .iter()
+        .flat_map(|ext| files_under(dir, dir, ext))
+        .collect();
+    v.sort();
+    v
 }
 
 /// The answer to `list_files`.
@@ -1957,9 +1962,9 @@ fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
         };
     };
     // (by its content: the name is the client's, for its own records)
-    let sound = crate::sound::is_wav(bytes);
-    let (read, what) = if sound {
-        (crate::sound::read_wav(bytes).map(|_| ()), "a sound")
+    let sound = crate::sound::kind(bytes);
+    let (read, what) = if sound.is_some() {
+        (crate::sound::check(bytes.to_vec()), "a sound")
     } else {
         (crate::picture::read_rgba(bytes).map(|_| ()), "an image")
     };
@@ -1969,11 +1974,7 @@ fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
             message: format!("upload {name}: not {what} this engine reads: {e}"),
         };
     }
-    let ext = if sound {
-        "wav"
-    } else {
-        crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext)
-    };
+    let ext = sound.unwrap_or_else(|| crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext));
     let file = format!("uploads/{:016x}.{ext}", fnv64(bytes));
     let (Ok(path), Ok(tmp)) = (input.file(&file), input.file(&format!("{file}.part"))) else {
         return ServerMsg::Error {

@@ -893,8 +893,7 @@ impl Node<'_> {
         let name = self.a.text("sound")?;
         let path = self.cfg.input_dir.stamped_file(&name)?;
         let bad = |why: String| bad(format!("Load audio: {}: {why}", path.display()));
-        let bytes = std::fs::read(&path).map_err(|err| bad(err.to_string()))?;
-        let sound = crate::sound::read_wav(&bytes).map_err(|err| bad(err.to_string()))?;
+        let sound = crate::sound::read(&path).map_err(|err| bad(err.to_string()))?;
         (self.ev)(Event::Text {
             node: self.id,
             text: format!(

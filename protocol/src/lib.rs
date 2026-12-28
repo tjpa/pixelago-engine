@@ -1356,6 +1356,14 @@ pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "webm", "mov", "mkv", "avi"];
 /// The folder an input that names a sound lists: the sounds in the input folder, which its names are of.
 pub const SOUNDS: &str = "sounds";
 
+/// The extensions of the files Load audio reads: sounds, and the videos whose sound it takes.
+pub const SOUND_FILES: [&str; 7] = ["wav", "mp3", "flac", "ogg", "m4a", "mp4", "mov"];
+
+/// Whether Load audio reads a file of this name.
+pub fn is_sound_file(name: &str) -> bool {
+    (name.rsplit_once('.')).is_some_and(|(_, ext)| SOUND_FILES.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+}
+
 /// Whether an input's folder (`InputUi::folder`) is the input folder, whole or by one kind of file: not a models folder.
 pub fn in_input(folder: &str) -> bool {
     folder == "input" || folder == SOUNDS

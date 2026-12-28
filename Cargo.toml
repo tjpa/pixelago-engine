@@ -36,3 +36,5 @@ getrandom = "0.4"
 # (Save video's sound: pure Rust AAC, measured against another encoder at 0.2.0: docs/video.md)
 oxideav-aac = "=0.2.0"
 oxideav-core = "0.1.44"
+# (Load audio: MP3, FLAC, Ogg Vorbis, and the AAC of an M4A or MP4; WAV is our own)
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "isomp4", "aac", "id3v1", "id3v2"] }

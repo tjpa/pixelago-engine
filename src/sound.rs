@@ -1,9 +1,131 @@
-//! Sound files: reading a WAV, and taking a sound to another rate.
+//! Sound files: reading a WAV, reading the compressed kinds with the `symphonia` crate, and taking a sound to another
+//! rate.
 
 use std::borrow::Cow;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use symphonia::core::errors::Error as Coded;
+use symphonia::core::formats::TrackType;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 
 use crate::error::{Error, Result};
 use crate::video::Audio;
+
+/// What a file that begins with `head` is, as a sound: the extension it is kept under (none: no sound read here).
+pub fn kind(head: &[u8]) -> Option<&'static str> {
+    match head {
+        h if is_wav(h) => Some("wav"),
+        h if h.starts_with(b"fLaC") => Some("flac"),
+        h if h.starts_with(b"OggS") => Some("ogg"),
+        h if h.get(4..8) == Some(b"ftyp") => Some(if h.get(8..11) == Some(b"M4A") { "m4a" } else { "mp4" }),
+        // (tags, or a frame of layer III)
+        h if h.starts_with(b"ID3") => Some("mp3"),
+        [0xff, b, ..] if b & 0xe6 == 0xe2 => Some("mp3"),
+        _ => None,
+    }
+}
+
+/// The sound in a file: a WAV, MP3, FLAC or Ogg Vorbis, or the AAC in an M4A or a video.
+pub fn read(path: &Path) -> Result<Audio> {
+    let fail = |e: std::io::Error| Error::Shape(e.to_string());
+    let mut f = std::fs::File::open(path).map_err(fail)?;
+    let mut head = Vec::new();
+    f.by_ref().take(12).read_to_end(&mut head).map_err(fail)?;
+    f.seek(SeekFrom::Start(0)).map_err(fail)?;
+    if is_wav(&head) {
+        return read_wav(&std::fs::read(path).map_err(fail)?);
+    }
+    decode(f, &head, MOST)
+}
+
+/// Why `bytes` are not a sound file this engine reads, if they are not (a compressed one is decoded only to its first
+/// samples).
+pub fn check(bytes: Vec<u8>) -> Result<()> {
+    if is_wav(&bytes) {
+        return read_wav(&bytes).map(|_| ());
+    }
+    let head = bytes[..bytes.len().min(12)].to_vec();
+    decode(Cursor::new(bytes), &head, 1).map(|_| ())
+}
+
+/// The most samples taken from a compressed file, all its channels' together: 2 GB of them, 90 minutes in stereo at
+/// 48 kHz.
+const MOST: usize = 512 << 20;
+
+/// A compressed file's sound, decoded until there are `most` samples.
+fn decode(mut f: impl MediaSource + 'static, head: &[u8], most: usize) -> Result<Audio> {
+    let bad = |why: &str| Error::Shape(format!("not a sound this engine reads: {why}"));
+    let Some(kind) = kind(head) else {
+        return Err(bad("it is not a WAV, MP3, FLAC, Ogg or MP4 file"));
+    };
+    let span = matches!(kind, "mp4" | "m4a")
+        .then(|| crate::video::sound_span(&mut f))
+        .flatten();
+    f.seek(SeekFrom::Start(0)).map_err(|e| bad(&e.to_string()))?;
+    let stream = MediaSourceStream::new(Box::new(f), Default::default());
+    let mut file = symphonia::default::get_probe()
+        .probe(&Default::default(), stream, Default::default(), Default::default())
+        .map_err(|e| bad(&e.to_string()))?;
+    let track = file
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| bad("there is no sound in it"))?;
+    let id = track.id;
+    let coded = (track.codec_params.as_ref())
+        .and_then(|p| p.audio())
+        .ok_or_else(|| bad("its sound is of an unknown kind"))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(coded, &Default::default())
+        .map_err(|_| bad("its sound is compressed in a way that is not read here (Opus, for one)"))?;
+    let (mut rate, mut channels, mut part) = (0, Vec::<Vec<f32>>::new(), Vec::new());
+    loop {
+        let packet = match file.next_packet() {
+            Ok(Some(p)) => p,
+            // (a file cut short: what there is)
+            Ok(None) | Err(Coded::IoError(_) | Coded::DecodeError(_) | Coded::ResetRequired) => break,
+            Err(e) => return Err(bad(&e.to_string())),
+        };
+        if packet.track_id != id {
+            continue;
+        }
+        let sound = match decoder.decode(&packet) {
+            Ok(s) => s,
+            // (a damaged packet is left out)
+            Err(Coded::DecodeError(_) | Coded::IoError(_)) => continue,
+            Err(e) => return Err(bad(&e.to_string())),
+        };
+        if sound.frames() == 0 {
+            continue;
+        }
+        sound.copy_to_vecs_planar::<f32>(&mut part);
+        if channels.is_empty() {
+            rate = sound.spec().rate();
+            channels = vec![vec![]; part.len()];
+        } else if channels.len() != part.len() || rate != sound.spec().rate() {
+            return Err(bad("its rate or its channels change on the way"));
+        }
+        for (all, new) in channels.iter_mut().zip(&part) {
+            all.extend(new.iter().map(|v| finite(*v)));
+        }
+        if channels.len() * channels[0].len() >= most {
+            if most == MOST {
+                return Err(bad("it is too long: at most 90 minutes in stereo"));
+            }
+            break;
+        }
+    }
+    if let (Some((start, lasts)), false) = (span, most < MOST) {
+        let at = |s: f64| (s * rate as f64).round() as usize;
+        for c in &mut channels {
+            c.truncate(lasts.map_or(c.len(), |l| at(start + l)));
+            c.drain(..at(start).min(c.len()));
+        }
+    }
+    if channels.is_empty() || channels[0].is_empty() || !(1..=MAX_RATE).contains(&rate) {
+        return Err(bad("it has no samples"));
+    }
+    Ok(Audio { rate, channels })
+}
 
 /// Whether a file begins as a WAV does (RF64 is the same file made for more than 4 GB).
 pub fn is_wav(bytes: &[u8]) -> bool {
@@ -187,6 +309,38 @@ pub(crate) mod tests {
             );
             let a = read_wav(&wav(tag, 1, 48000, bits, &data)).unwrap();
             assert_eq!(a.channels, [half], "{tag} {bits}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_known_by_how_it_begins() {
+        let of = |head: &[u8]| kind(head);
+        assert_eq!(of(b"RIFF\0\0\0\0WAVEfmt "), Some("wav"));
+        assert_eq!(of(b"RIFF\0\0\0\0WEBPVP8 "), None);
+        assert_eq!(of(b"\0\0\0\x20ftypM4A "), Some("m4a"));
+        assert_eq!(of(b"\0\0\0\x20ftypisom"), Some("mp4"));
+        assert_eq!((of(b"ID3\x04"), of(&[0xff, 0xfb, 0x90])), (Some("mp3"), Some("mp3")));
+        // (a JPEG, and AAC without a file around it)
+        assert_eq!(
+            (of(&[0xff, 0xd8, 0xff]), of(&[0xff, 0xf1, 0x50]), of(&[])),
+            (None, None, None)
+        );
+        for ext in ["wav", "mp3", "flac", "ogg", "m4a", "mp4"] {
+            assert!(pixelago_protocol::is_sound_file(&format!("a.{ext}")), "{ext}");
+        }
+    }
+
+    /// A compressed file that is not one, or stops early, is an error or a shorter sound.
+    #[test]
+    fn a_compressed_sound_that_is_none_is_refused() {
+        for b in [
+            &b"ID3\x04\0\0\0\0\0\0"[..],
+            b"fLaC",
+            b"OggS\0\x02",
+            b"\0\0\0\x10ftypM4A \0\0\0\0",
+            b"text",
+        ] {
+            assert!(check(b.to_vec()).is_err(), "{b:?}");
         }
     }
 
