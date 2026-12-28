@@ -1126,20 +1126,31 @@ type Watching = (
     Vec<Box<dyn notify::Watcher + Send>>,
 );
 
+/// Makes the model folders `models` lacks, so there is a place to put each kind of file. A `models` that is not there is
+/// not made: its path may be mistyped, or its drive not mounted. One that can't be written to is used as it is.
+fn make_model_folders(models: &Path) -> [&'static str; MODEL_FOLDERS.len()] {
+    if models.is_dir() {
+        for f in MODEL_FOLDERS {
+            let _ = std::fs::create_dir(models.join(f));
+        }
+    }
+    MODEL_FOLDERS
+}
+
 fn watch_roots(site: &Site) -> Watching {
     let mut dirty = HashMap::new();
     let mut listen = Vec::new();
     let mut kept: Vec<Box<dyn notify::Watcher + Send>> = Vec::new();
     for r in Root::ALL {
         let Some(dir) = site.root(r) else { continue };
-        // what is watched: the graphs folder (made if missing); the models folder's model folders that are there
-        // (not the rest of a folder another app may share, nor folders made in it)
+        // what is watched: the graphs, input and output folders (made if missing); the models folder's model folders
+        // (made if missing), not the rest of a folder another app may share
         let paths: Vec<PathBuf> = match r {
             Root::Graphs | Root::Input | Root::Output => {
                 let _ = std::fs::create_dir_all(dir.path());
                 vec![dir.path().to_path_buf()]
             }
-            Root::Models => MODEL_FOLDERS
+            Root::Models => make_model_folders(dir.path())
                 .iter()
                 .map(|f| dir.path().join(f))
                 .filter(|p| p.is_dir())
@@ -2830,6 +2841,20 @@ mod tests {
 
     /// A video in the output folder is shown by the picture inside it, with the video's own size; one without is
     /// refused by a code of its own.
+    #[test]
+    fn missing_model_folders_are_made_in_a_models_folder_that_is_there() {
+        let dir = std::env::temp_dir().join(format!("pixelago-model-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        make_model_folders(&dir);
+        assert!(!dir.exists());
+        std::fs::create_dir_all(dir.join("vae")).unwrap();
+        std::fs::write(dir.join("vae/a.safetensors"), b"x").unwrap();
+        make_model_folders(&dir);
+        assert!(MODEL_FOLDERS.iter().all(|f| dir.join(f).is_dir()));
+        assert!(dir.join("vae/a.safetensors").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_videos_picture_is_got_as_an_image() {
         let dir = std::env::temp_dir().join(format!("pixelago-poster-{}", std::process::id()));

@@ -1157,6 +1157,10 @@ async fn models_are_managed() {
         [
             "diffusion_models",
             "diffusion_models/sub",
+            "latent_upscale_models",
+            "loras",
+            "text_encoders",
+            "vae",
             "diffusion_models/b.safetensors",
             "diffusion_models/sub/a.safetensors"
         ]

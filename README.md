@@ -17,7 +17,8 @@ This repository is for you if you want to:
 - **Runs nine image models**: MOSS-Image, MiniMax-H3, Z-Image, FLUX.2 Klein (4B and 9B), Krea 2, Qwen-Image 2.1,
   Ideogram 4.6 and SeedVR2. It also runs the Qwen3.5-family language models used to expand prompts and for the app's
   Assistant.
-- **Makes video with sound** from a prompt, or from its first and last frames, with MiniMax-H3's video model.
+- **Makes video with sound** from a prompt, or from its first and last frames, with MiniMax-H3's video model and
+  LTX-2.5.
 - **Checks a workflow before running it** and says which node and input each problem is on.
 - **Reuses finished work.** Only the nodes a change affects run again.
 - **Fits models to the card.** What doesn't fit in GPU memory is streamed from RAM, or from disk when RAM is short.

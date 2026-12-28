@@ -1648,6 +1648,7 @@ mod tests {
                 "LoadDiffusionModel" => Part::DiffusionModel,
                 "LoadTextEncoder" => Part::TextEncoder,
                 "LoadVAE" => Part::Vae,
+                "LoadLatentUpscaler" => Part::LatentUpscaler,
                 _ => {
                     for d in *files {
                         let p = dir.join(d.file);

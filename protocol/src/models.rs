@@ -120,6 +120,13 @@ const SEEDVR2: Repo = Repo {
     gated: false,
 };
 
+// (its listing hides its checksums: they are of the files as downloaded, whose sizes are the listing's)
+const LTX: Repo = Repo {
+    name: "Lightricks/LTX-2.5",
+    rev: "69ecadd4932572caf956135d41cbcdbd697aa442",
+    gated: true,
+};
+
 /// The file of `repo` at `path`, which goes at `file` in the models folder.
 const fn at(
     repo: Repo,
@@ -565,6 +572,61 @@ pub const FILES: &[(&str, &str, &[Download])] = &[
             "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
         )],
     ),
+    (
+        "LoadTextEncoder",
+        "LTX-2.5",
+        &[same(
+            LTX,
+            "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+            "Gemma 4 12B, int8",
+            15_372_969_374,
+            "6ce688a0aa98a5fa36a9f1e6c3f42152a498cc2b53ee8c15674c64244f91487f",
+        )],
+    ),
+    (
+        "LoadDiffusionModel",
+        "LTX-2.5",
+        &[same(
+            LTX,
+            "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+            "distilled, int8",
+            21_504_034_224,
+            "c4279eeff115cbeaca494bd2183e7d768c38fe85a184dc6afbb7159157c44334",
+        )],
+    ),
+    (
+        "LoadVAE",
+        "LTX-2.5",
+        &[same(
+            LTX,
+            "vae/ltx-2.5-video-vae-bf16.safetensors",
+            "bf16",
+            1_472_223_346,
+            "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3",
+        )],
+    ),
+    (
+        "LoadVAE",
+        "LTX-2.5 Audio",
+        &[same(
+            LTX,
+            "vae/ltx-2.5-audio-vae-bf16.safetensors",
+            "bf16",
+            364_866_540,
+            "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5",
+        )],
+    ),
+    (
+        "LoadLatentUpscaler",
+        "LTX-2.5",
+        &[same(
+            LTX,
+            "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+            "twice the size, bf16",
+            995_778_752,
+            "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8",
+        )],
+    ),
 ];
 
 /// The files that can stand in for the listed file at `file`, itself among them (none: not a listed file).
@@ -607,6 +669,7 @@ mod tests {
                 "LoadDiffusionModel" => "diffusion_models/",
                 "LoadVAE" => "vae/",
                 "Lora" => "loras/",
+                "LoadLatentUpscaler" => "latent_upscale_models/",
                 k => panic!("{k} loads no file"),
             };
             for d in *files {

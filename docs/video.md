@@ -383,7 +383,9 @@ there.
     | From a first frame, planned for a GPU with 11.5 GB free | 30 s |
 
   The last one's frames are the same, byte for byte, as the second's. No smaller card has run it yet.
-- **Still to do:** the downloads and templates.
+- **The downloads** are listed, and all are gated: the app links them, and the person fetches them. The repository's
+  listing hides its checksums, so the ones pinned are of the files as downloaded. There are three templates: text to
+  video and image to video in two passes, and first and last frame in one.
 
 ## Not settled
 
