@@ -328,6 +328,23 @@ there.
     memory, 1280×704 takes 1.51 s a call in 6.3 GiB. It has not been run on a smaller card.
   - Held frames and guide pictures work. **Still to do:** a guide's strength below 1 must also weaken the attention
     between the guide and the frames being made.
+- **The video VAE** is built, not yet on a node (`examples/ltx_vae_check.rs`).
+  - The decoder (`src/models/ltx/video_decoder.rs`) is a transformer whose rows attend to a window of the video, 11
+    frames long at most. Each block goes through the video 8 frames at a time, with a ring of the frames its windows
+    reach, so nothing is tiled and there are no seams.
+  - Its pixels are 7.5e-4 off a run in f32 (74.5 dB). A run of the model in bf16 is 3.4e-3 off.
+  - Its rows can also lie in the host's memory, and a video can be made in stretches with 40 frames more on either side.
+    Each gives the same bytes. The decoder picks what fits.
+
+    | 121 frames | Time | GPU memory |
+    | --- | --- | --- |
+    | 640×352 | 0.88 s | 1.7 GB |
+    | 1280×704 | 3.5 s | 6.5 GB |
+    | 1280×704, rows in the host's memory | 5.5 s | 3.1 GB |
+    | 1920×1088 | 8.4 s | 14.5 GB |
+
+  - The encoder (`src/models/ltx/frame_encoder.rs`) takes one picture, which is all the published workflows encode. Its
+    3D convolutions then come to 2D ones. The latent is 8e-4 off the f32 run, and 512×320 takes 10 ms.
 
 ## Not settled
 

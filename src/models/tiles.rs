@@ -21,7 +21,7 @@ use crate::error::{Result, ensure};
 use crate::launch::{arg, blocks_for, launch};
 use crate::tensor::{DType, Tensor};
 
-static TILES: KernelSource = KernelSource {
+pub(crate) static TILES: KernelSource = KernelSource {
     name: "tiles",
     src: include_str!("../../kernels/tiles.cu"),
     no_fma: true,

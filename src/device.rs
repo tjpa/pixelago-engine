@@ -550,7 +550,7 @@ mod tests {
     /// NVFP4 activation kernels, run before Blackwell's FP4 product alone, are left out. Needs NVRTC, not a GPU.
     #[test]
     fn every_kernel_compiles_for_ampere_and_ada() {
-        use crate::models::{flux2, ideogram, krea2, moss, qi21, qwen3, wan, zimage};
+        use crate::models::{flux2, ideogram, krea2, ltx, minimax, moss, qi21, qwen3, seedvr2, tiles, wan, zimage};
         let all = [
             &crate::ops::GENERIC,
             &crate::ops::CONV,
@@ -574,6 +574,12 @@ mod tests {
             &krea2::dit::KREA2_I8,
             &ideogram::dit::IDEOGRAM,
             &wan::vae::WAN,
+            &seedvr2::dit::SEEDVR2,
+            &tiles::TILES,
+            &minimax::H3V,
+            &ltx::te::GEMMA4,
+            &ltx::dit::LTX,
+            &ltx::video_decoder::LTX_VAE,
         ];
         for arch in ["sm_86", "sm_89"] {
             for k in all {

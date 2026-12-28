@@ -27,7 +27,7 @@ use crate::sampling::solvers::lincomb;
 use crate::tensor::{DType, Tensor};
 use crate::weights::{Residence, Residency, Weight};
 
-static LTX: KernelSource = KernelSource {
+pub(crate) static LTX: KernelSource = KernelSource {
     name: "ltx",
     src: concat!(
         include_str!("../../../kernels/fx_kernels.cu"),

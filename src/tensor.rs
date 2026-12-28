@@ -439,6 +439,41 @@ impl<T: Copy + Default> Pinned<T> {
     }
 }
 
+impl Pinned<u16> {
+    /// Queues a copy of a 16-bit tensor to the values from `at` on. They must live, and be left alone, until the device
+    /// has been waited for.
+    pub(crate) fn take(&mut self, at: usize, t: &Tensor) -> Result<()> {
+        ensure!(
+            t.dt.size() == 2 && at + t.numel() <= self.v.len(),
+            "a copy of {:?} to the host at {at}",
+            t.shape
+        );
+        let dev = t.device();
+        dev.ctx.bind_to_thread()?;
+        let to = self.v[at..].as_mut_ptr() as *mut _;
+        check(
+            unsafe { sys::cuMemcpyDtoHAsync_v2(to, t.ptr(), t.bytes(), dev.cu_stream()) },
+            "cuMemcpyDtoHAsync",
+        )
+    }
+
+    /// Queues a copy of the values from `at` on to a 16-bit tensor, under `take`'s rule.
+    pub(crate) fn give(&self, at: usize, t: &Tensor) -> Result<()> {
+        ensure!(
+            t.dt.size() == 2 && at + t.numel() <= self.v.len(),
+            "a copy of {:?} from the host at {at}",
+            t.shape
+        );
+        let dev = t.device();
+        dev.ctx.bind_to_thread()?;
+        let from = self.v[at..].as_ptr() as *const _;
+        check(
+            unsafe { sys::cuMemcpyHtoDAsync_v2(t.ptr(), from, t.bytes(), dev.cu_stream()) },
+            "cuMemcpyHtoDAsync",
+        )
+    }
+}
+
 impl<T: Copy + Default> std::ops::Deref for Pinned<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {

@@ -27,7 +27,7 @@ use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
 use crate::weights::{Residence, Residency, Weight};
 
-static GEMMA4: KernelSource = KernelSource {
+pub(crate) static GEMMA4: KernelSource = KernelSource {
     name: "gemma4",
     src: include_str!("../../../kernels/gemma4.cu"),
     no_fma: false,
