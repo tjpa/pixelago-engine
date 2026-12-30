@@ -621,8 +621,7 @@ impl Dit {
             set_mods(e, &emb, &b.txt().ada[0..3], 0, &tmods)?;
             let vin = norm_mod(e, &vid, None, Some(&mods))?;
             let tin = norm_mod(e, &txt, None, if b.last { None } else { Some(&tmods) })?;
-            let (vo, to) = self.attention(e, b, &vin, &tin, lay, opts)?;
-            drop((vin, tin));
+            let (vo, to) = self.attention(e, b, vin, tin, lay, opts)?;
             gated_add(e, &vid, &b.vid.out.mm(e, &vo)?, &mods)?;
             if !b.last {
                 gated_add(e, &txt, &b.txt().out.mm(e, &to)?, &tmods)?;
@@ -673,8 +672,8 @@ impl Dit {
         &self,
         e: &Engine,
         b: &Block,
-        vin: &Tensor,
-        tin: &Tensor,
+        vin: Tensor,
+        tin: Tensor,
         lay: &Layout,
         opts: AttnOpts,
     ) -> Result<(Tensor, Tensor)> {
@@ -682,14 +681,16 @@ impl Dit {
         let (heads, d) = (self.heads, self.d);
         let [n, _] = vin.shape.dims2("SeedVR2 image")?;
         let [nt, _] = tin.shape.dims2("SeedVR2 text")?;
-        let vq = b.vid.qkv.mm(e, vin)?;
-        let tq = b.txt().qkv.mm(e, tin)?;
+        // (each of these gone as soon as nothing reads it more: for a picture of 4096 x 4096 they are gigabytes)
+        let mut vq = Some(b.vid.qkv.mm(e, &vin)?);
+        let tq = b.txt().qkv.mm(e, &tin)?;
+        drop((vin, tin));
         let vo = Tensor::alloc(dev, DType::F32, [n, d])?;
         let to = Tensor::zeros(dev, DType::F32, [nt, d])?;
         let inv = 1.0 / lay.windows as f32;
-        for r in &lay.runs {
+        for (i, r) in lay.runs.iter().enumerate() {
             let qkv = Tensor::alloc(dev, DType::F32, [3, r.g * heads, r.rows, HD])?;
-            {
+            if let Some(vq) = &vq {
                 let (vp, tp, ip, rp, op) = (vq.ptr(), tq.ptr(), r.idx.ptr(), r.rope.ptr(), qkv.ptr());
                 let (wqv, wkv, wqt, wkt) = (b.vid.qn.ptr(), b.vid.kn.ptr(), b.txt().qn.ptr(), b.txt().kn.ptr());
                 let (gi, hi, ti) = (r.g as i32, heads as i32, r.rows as i32);
@@ -715,6 +716,9 @@ impl Dit {
                         arg(&EPS),
                     ],
                 )?;
+            }
+            if i + 1 == lay.runs.len() {
+                vq = None;
             }
             let part = |p: usize| qkv.slice0(p, 1)?.reshape([r.g * heads, r.rows, HD]);
             let o = Tensor::alloc(dev, DType::F32, [r.g * r.rows, d])?;

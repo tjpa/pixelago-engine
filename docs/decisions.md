@@ -30,11 +30,14 @@ bugs that prove the tests work ([development.md](development.md#the-graph-cores-
 **A failed job keeps what finished.** Running it again starts from there.
 
 **Evict or stream, whichever moves less.** Loading a model again costs its size once, and streaming costs its size at each
-pass. A step evicts others only if they're no bigger together than the model times its passes. Each step has its own
+pass. Loading costs it once as well, so a step evicts others only if they're no bigger together than the model times its
+passes after the first. A text encoder, which is passed through once, evicts nothing. Each step has its own
 budget, from what its node was measured to need ([partial-residency.md](partial-residency.md#per-step-budgets-2026-12-11)).
 
-**Holding part of a model on the GPU is off, except for LTX-2.5** where RAM can't hold it. On the 12 GB card it was measured
-on, it saved a second or two an image while the prompt stayed the same, and cost about 13 when it changed ([partial-residency.md](partial-residency.md)).
+**A model that streams keeps its first layers on the GPU while it samples,** as many as free room has space for. Nothing
+leaves the GPU for them. Making room for them was tried too: on a 12 GB card it saved a second or two an image while the
+prompt stayed the same, and cost about 13 when it changed. So that is off, except for LTX-2.5 where RAM can't hold it
+([partial-residency.md](partial-residency.md)).
 
 **RAM is given only to what streams.** A model that stays on the GPU is read straight to it and has no second copy
 (`src/weights.rs`).

@@ -282,6 +282,54 @@ fn models_sharing_weights_keep_their_own_residency() {
     assert!(!loaded.make_resident(w, [p.w.clone()]).unwrap() && !on_gpu());
 }
 
+/// A model that streams may have its first weights stay on the GPU for a step (`stay_next_hold`): it still streams the
+/// others, and what stayed keeps its copy in host memory for the next step, which a hold for good lets go.
+#[test]
+fn first_weights_stay_for_a_step_and_keep_their_copies() {
+    use pixelago_engine::{Residence, Residency};
+    let fx = fixture("stay");
+    let Some(e) = engine() else { return };
+    let (w, ck) = (&e.weights, Checkpoint::open(&fx.path).unwrap());
+    let a = w.park(&ck, "a.int8", Convert::None).unwrap();
+    let b = w.park(&ck, "b.bf16", Convert::None).unwrap();
+    let (a_len, b_len) = (fx.i8s.len() as u64, fx.bf.len() as u64);
+    let model = Residence::new(Residency::Park);
+    // room for the first alone
+    w.stay_next_hold(a_len + b_len - 1);
+    assert!(model.make_resident(w, [a.clone(), b.clone()]).unwrap());
+    assert!(model.streams() && w.is_held(&a) && !w.is_held(&b));
+    let pass = model.stream(w, vec![a.clone(), b.clone()]).unwrap();
+    assert_eq!(w.to_tensor(&a).unwrap().to_bytes().unwrap(), fx.i8s);
+    assert_eq!(w.to_tensor(&b).unwrap().to_bytes().unwrap(), fx.bf);
+    w.drop_gpu(&a).unwrap();
+    w.drop_gpu(&b).unwrap();
+    drop(pass);
+    assert_eq!(
+        w.held(),
+        (a_len + b_len, a_len),
+        "the first stayed, and both have their copies"
+    );
+    assert!(model.evict(w).unwrap());
+    assert_eq!(w.held(), (a_len + b_len, 0), "and its copy outlives the step");
+    // where host memory has a copy of one alone (the first, here), the other stays: it would be read from the file at
+    // every pass
+    let c = w.park(&ck, "b.bf16", Convert::None).unwrap();
+    let other = Residence::new(Residency::Park);
+    w.stay_next_hold(b_len.max(a_len));
+    assert!(other.make_resident(w, [a.clone(), c.clone()]).unwrap());
+    assert!(other.streams() && !w.is_held(&a) && w.is_held(&c));
+    assert!(other.evict(w).unwrap());
+    drop(c);
+    // held until evicted, as a part of the plan's is: no second copy
+    w.limit_next_hold(Some(a_len));
+    assert!(model.make_resident(w, [a.clone(), b.clone()]).unwrap());
+    assert_eq!(w.held(), (b_len, a_len));
+    assert_eq!(w.to_tensor(&a).unwrap().to_bytes().unwrap(), fx.i8s);
+    // (the limit was for that hold alone)
+    assert!(model.evict(w).unwrap() && model.make_resident(w, [a, b]).unwrap() && !model.streams());
+    let _ = std::fs::remove_file(&fx.path);
+}
+
 /// A pass that ends part-way leaves fetches queued that wait for room only its own drops would make. Abandoning them
 /// in order cancels those not started and drops the rest, so the same weights can be fetched again at once.
 #[test]

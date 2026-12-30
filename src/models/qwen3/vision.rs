@@ -357,6 +357,34 @@ pub struct Vision {
     taps: Vec<usize>,
 }
 
+/// The vision tower of a text encoder or language model that has one: loaded the first time a picture needs it, and
+/// kept on the GPU until it is let go of (`forget`).
+#[derive(Default)]
+pub struct Tower(std::sync::Mutex<Option<std::sync::Arc<Vision>>>);
+
+impl Tower {
+    /// The tower, loaded from the file at `path` if it is not there.
+    pub fn get(&self, e: &Engine, path: &std::path::Path) -> Result<std::sync::Arc<Vision>> {
+        let mut kept = self.0.lock().unwrap();
+        if let Some(v) = &*kept {
+            return Ok(v.clone());
+        }
+        let v = std::sync::Arc::new(Vision::load(e, path)?);
+        *kept = Some(v.clone());
+        Ok(v)
+    }
+
+    /// The tower if it is loaded.
+    pub fn loaded(&self) -> Option<std::sync::Arc<Vision>> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Lets go of its room on the GPU, once nothing uses it.
+    pub fn forget(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 impl Vision {
     /// The tower of a Qwen3-VL file (under `model.visual.`, or MiniMax-H3's `visual.`), loaded to the GPU.
     pub fn load(e: &Engine, path: impl AsRef<Path>) -> Result<Vision> {

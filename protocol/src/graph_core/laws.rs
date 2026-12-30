@@ -426,6 +426,57 @@ fn a_part_not_worth_its_evictions() -> CReq {
     }
 }
 
+/// Another: a model of 11 MB streamed at two passes, as 19 would leave for it, and used by a later step too. No part of it
+/// is held, the room being all of it and more: the later step is not another model to leave room for.
+fn a_streamed_model_a_later_step_uses() -> CReq {
+    CReq {
+        types: mem_types(),
+        nodes: vec![
+            node(1, 0, vec![Arg::Text(1)], vec![17, 11, 19]),
+            node(2, 0, vec![Arg::Text(2)], vec![11]),
+            node(3, 2, vec![wire(1, 2), wire(1, 0), Arg::None], vec![0]),
+            node(4, 2, vec![wire(1, 1), wire(1, 0), wire(3, 0)], vec![0]),
+            node(5, 2, vec![wire(2, 0), wire(1, 1), wire(4, 0)], vec![0]),
+            node(6, 2, vec![wire(2, 0), wire(1, 0), wire(5, 0)], vec![0]),
+            node(7, 4, vec![wire(6, 0)], vec![]),
+        ],
+        cache: vec![],
+        resident: vec![],
+        parts: vec![],
+        budget: 49,
+        floor: 6,
+        needs: vec![],
+        stream: 0,
+        passes: vec![1, 1, 2, 2, 2, 1, 1],
+        host: u32::MAX,
+    }
+}
+
+/// And a third: a node that needs 10 of 40 MB itself sends off a model of 20 the job has used, whose copy leaves 10 of the
+/// 30 MB of host memory. So another of 15 cannot leave for the sampler's of 30, which streams.
+fn a_copy_that_leaves_no_room_for_the_next() -> CReq {
+    CReq {
+        types: mem_types(),
+        nodes: vec![
+            node(1, 0, vec![Arg::Text(1)], vec![20, 15, 30]),
+            node(2, 1, vec![wire(1, 0)], vec![0]),
+            node(3, 2, vec![wire(1, 1), wire(1, 1), wire(2, 0)], vec![0]),
+            node(4, 2, vec![wire(1, 1), wire(1, 1), wire(3, 0)], vec![0]),
+            node(5, 2, vec![wire(1, 2), wire(1, 2), wire(4, 0)], vec![0]),
+            node(6, 4, vec![wire(5, 0)], vec![]),
+        ],
+        cache: vec![],
+        resident: vec![],
+        parts: vec![],
+        budget: 40,
+        floor: 0,
+        needs: vec![0, 0, 0, 10, 0, 0],
+        stream: 0,
+        passes: vec![1, 1, 1, 1, 12, 1],
+        host: 30,
+    }
+}
+
 fn requests() -> &'static [CReq] {
     static R: OnceLock<Vec<CReq>> = OnceLock::new();
     R.get_or_init(|| {
@@ -435,6 +486,8 @@ fn requests() -> &'static [CReq] {
             .unwrap_or(5000);
         let mut all: Vec<CReq> = (1..=4).flat_map(|seed| gen_requests(count, seed)).collect();
         all.push(a_part_not_worth_its_evictions());
+        all.push(a_streamed_model_a_later_step_uses());
+        all.push(a_copy_that_leaves_no_room_for_the_next());
         all
     })
 }
@@ -769,9 +822,9 @@ impl Copies {
 /// fit or none is left; then its models in argument order, a kept one (resident, needed, not
 /// job-local) moving to the most recently used end with the size it was loaded with; a loaded one (not resident,
 /// needed, not job-local) taking the next evictions (each as `evict_ok` says) until it fits, no more, and those no
-/// bigger in all than it times the passes, then added there; a streamed one (or one held in part) only if job-local,
-/// or if no evictions make room for it, or if those that would (in eviction order) are bigger in all than it times
-/// the passes; each model
+/// bigger in all than it times the passes after the first, then added there; a streamed one (or one held in part) only
+/// if job-local, or if no evictions make room for it, or if those that would (in eviction order) are bigger in all than
+/// it times the passes after the first; each model
 /// kept, loaded, streamed or held in part exactly once; evictions left over only for a part.
 ///
 /// Parts, judged on the step's end against the budget less the window: only for a step of more than one pass (without
@@ -836,7 +889,7 @@ fn replay_step(
                 taken.extend(of(&cur, v));
                 cur = rm(&cur, v);
             }
-            ok &= sum(&taken) <= m.mb * passes && host.need(&taken) <= host.left;
+            ok &= sum(&taken) <= m.mb * (passes - 1) && host.need(&taken) <= host.left;
             host.take(&taken);
             cur.push(M {
                 k: k.clone(),
@@ -847,7 +900,7 @@ fn replay_step(
             ok &= !has(&cur, k)
                 && (local(k)
                     || victims(later, &need, &cur, m.mb, budget)
-                        .is_none_or(|vs| sum(&vs) > m.mb * passes || host.need(&vs) > host.left));
+                        .is_none_or(|vs| sum(&vs) > m.mb * (passes - 1) || host.need(&vs) > host.left));
         }
     }
     // (evictions left: a part's, of the residents no step needs again)
@@ -886,10 +939,12 @@ fn replay_step(
     }
     let reserve: u64 = to_load.iter().map(|k| mb_of(gm, k)).filter(|&mb| mb <= pbudget).sum();
     let parts_ok = if mem.part.is_empty() {
-        let room = (pbudget + sum(&spare)).saturating_sub(sum(&cur) + reserve);
         match mem.stream.iter().find(|k| !local(k)) {
             None => true,
             Some(k) => {
+                // (no room is left for the model itself, should a later step load it)
+                let own = Some(mb_of(gm, k)).filter(|&mb| to_load.contains(&k) && mb <= pbudget);
+                let room = (pbudget + sum(&spare)).saturating_sub(sum(&cur) + reserve - own.unwrap_or(0));
                 floor == 0
                     || passes < 2
                     || room < floor
@@ -1152,7 +1207,7 @@ impl Ctx<'_> {
     }
 
     /// `memory_plan`'s replay: whether it holds, whether some step streamed a shared model that evictions would
-    /// have made room for, those being bigger in all than it times its node's passes, and whether one streamed for
+    /// have made room for, those being bigger in all than it times its node's passes after the first, and whether one streamed for
     /// want of host memory for their copies (for `generator_reaches_every_case`).
     fn replay_plan(&self) -> (bool, bool, bool) {
         let Answer::Plan(p) = &self.answer else {
@@ -1198,12 +1253,12 @@ impl Ctx<'_> {
                 rather |= mem.stream.iter().any(|k| {
                     !local(k)
                         && victims_mb(&later, &names(&ns), &cur, mb_of(&ns, k), base)
-                            .is_some_and(|t| t > mb_of(&ns, k) * passes)
+                            .is_some_and(|t| t > mb_of(&ns, k) * (passes - 1))
                 });
                 short |= mem.stream.iter().any(|k| {
                     !local(k)
                         && victims(&later, &names(&ns), &cur, mb_of(&ns, k), base)
-                            .is_some_and(|vs| sum(&vs) <= mb_of(&ns, k) * passes && host.need(&vs) > host.left)
+                            .is_some_and(|vs| sum(&vs) <= mb_of(&ns, k) * (passes - 1) && host.need(&vs) > host.left)
                 });
                 let (o, next) = replay_step(
                     base,

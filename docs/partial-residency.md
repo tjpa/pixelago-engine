@@ -1,6 +1,7 @@
-# Partial residency (design, 2026-12-10; on only for LTX-2.5 where host memory cannot hold it) and per-step budgets (2026-12-11)
+# Partial residency (design, 2026-12-10; on only for LTX-2.5 where host memory cannot hold it), per-step budgets (2026-12-11) and layers that stay for a step (2026-12-30)
 
-"Why" describes the engine before either; the per-step budgets, at the end, are what the engine runs now.
+"Why" describes the engine before any of them. The per-step budgets and the layers that stay, at the end, are what the
+engine runs now.
 
 A model bigger than the room the plan has for it streams in full: every pass fetches all of its weights from
 host memory, however much of the card is free. Partial residency keeps as much of such a model on the GPU as fits, and
@@ -172,8 +173,8 @@ each step its own budget:
   finds the card full.
 - **Evicting costs a reload; streaming costs the model's size every pass.** Each node says how many passes it makes
   (`Request::passes`: a sampler's steps, a generation's most tokens, else 1). A step evicts residents to load a model
-  only when the victims are no bigger in all than the model times its passes; otherwise the model streams and the
-  residents stay. A text encoder run once a prompt streams beside the resident diffusion model; the sampler's 12 steps
+  only when the victims are no bigger in all than the model times its passes (since 2026-12-30, its passes after the
+  first: see the end); otherwise the model streams and the residents stay. A text encoder run once a prompt streams beside the resident diffusion model; the sampler's 12 steps
   evict the encoder. A part follows the same rule.
 - **Evicting needs room for the copy.** An evicted model is copied back to host memory and comes back from there;
   with no room it comes back from its file, every job. So a step evicts models an earlier step of the job used, to
@@ -242,3 +243,63 @@ room its attention needs (`WAITS_FOR_DISK`). Two rules came with it:
 That decoder used to take the least it needs of host memory even when there was none to spare, and lock it: nearly 3 GB,
 which froze the 16 GB machine. It now lets go of copies of weights that their files still hold
 (`WeightStore::make_host_room`), and does not lock what would take the system below its reserve.
+
+## A single pass evicts nothing, and layers stay for a step (2026-12-30)
+
+Two changes, and neither changes an image.
+
+**Loading saves only the passes after the first.** Loading a model moves all of it once, as streaming it for one pass
+does. The rule above left that out. So with a new prompt and too little room for both, the text encoder sent the diffusion
+model off the GPU to be loaded whole for its one pass, and the sampler then sent the text encoder off: up to 14 GB moved,
+and copied back to host memory, for a pass that streaming does at the cost of one read. Now a step evicts others only if
+they are no bigger in all than the model times its passes after the first, so for a text encoder never. Its laws and
+mutants say the same.
+
+That makes the number of passes matter where a node's inputs don't give it (`Executor::passes`): MiniMax-H3's image sampler
+makes six, SeedVR2's one a tile, and a VAE's goes by its tiles or chunks.
+
+**The first layers of a model that streams stay on the GPU while it samples** (`Executor::stay`): as many as fit in what
+the step's node, the window and the other models leave, if that is 1 GB or more. This is a part, as above, without what made
+parts slow:
+
+- No model leaves for it. It takes only room that nothing has.
+- It lasts for one step, so nothing later has to make it leave, and the plan needn't know of it.
+- What stays keeps the copy it has in host memory, for the next job. Where host memory can't hold the whole model, the
+  weights that have no copy there stay before the others, because they would come from disk at every step. The first
+  version let the copies of what stayed go instead, and a 12 GB card with 16 GB of RAM then read them again for each
+  image: Krea 2 took 19 to 23 s where it had taken 14. 768 MB of host memory is left free then (`SPARED_HOST`): filled to
+  the reserve, Windows compressed some of the copies, and the next two images took twice as long, with nothing read from
+  disk.
+
+MiniMax-H3's videos are left out, for the reason given above. So are the language models' texts, which hold what fits
+themselves (`hold_groups`).
+
+Seconds an image on an RTX 4070 (12 GB) with 16 GB of RAM, for the second and third image after the engine starts:
+
+| | Before | Now |
+| --- | --- | --- |
+| MiniMax-H3, 2048 x 2048, same prompt | 161, 161 | 81, 80 |
+| MOSS-Image, new prompts | 41, 38 | 22, 22 |
+| Z-Image, new prompts | 15.1, 9.7 | 5.9, 5.9 |
+| FLUX.2 Klein 4B, new prompts | 9.0, 3.1 | 3.1, 3.1 |
+| Krea 2, same prompt | 14.4, 14.4 | 13.4, 9.4 |
+| Krea 2, new prompts | 35 to 38, then 14 to 20 | 36, then 12 to 19 |
+| Ideogram 4.6, new prompts | 38, 15 | 33, 16 |
+
+Ideogram 4.6 with the same prompt (16 s), Klein 9B (5 to 6 s) and Qwen-Image 2.1's turbo (26 s, then 8.5) take what
+they took. So does everything on a card with room for its models.
+
+## Getting through with little memory (2026-12-30)
+
+With about 9 GB of the card free, 5 of the app's 24 image templates ran out of memory. Now none do, and their images are
+the ones a card with room makes. What was wrong:
+
+- **A language model's hold left no room for the window.** It counted what was free less what the text needs, and the
+  layers that stream then took a gigabyte more (`hold_groups`).
+- **A node that ran again could fill the card again.** Its models had left, but its layers were still fetched as far ahead
+  as the whole budget let. They now keep to the window, and a node whose model only streams gets its second try too.
+- **Vision towers stayed on the card for good,** widened to F32: 3 GB with a language model's and a text encoder's. On a
+  card with less than 16 GB for models they leave after the node that used them, and on any card when a node runs out.
+- **An int8 product was there twice,** as int32 and as F32. It is now scaled where it is (`int8_mm`). Rows of 12,288 and
+  wider were rotated in a buffer as large as the input, and now are in shared memory.
+- **SeedVR2's attention kept its input and its product** until it was done, 3 GB for an image of 4096x4096.

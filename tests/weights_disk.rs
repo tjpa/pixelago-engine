@@ -68,6 +68,14 @@ fn a_weight_with_no_room_to_pin_is_read_from_disk() {
     assert_eq!(w.held(), (0, bf.len() as u64));
     w.unhold(&b).unwrap();
     assert_eq!(w.held(), (0, 0));
+    // and one that stays for a step, whose copy has no room either
+    let model = pixelago_engine::Residence::new(pixelago_engine::Residency::Park);
+    w.stay_next_hold(bf.len() as u64);
+    assert!(model.make_resident(w, [b.clone(), b2.clone()]).unwrap() && model.streams());
+    assert_eq!(w.to_tensor(&b).unwrap().to_bytes().unwrap(), bf);
+    assert_eq!(w.held(), (0, bf.len() as u64));
+    assert!(model.evict(w).unwrap());
+    assert_eq!(w.held(), (0, 0));
     // a copy whether or not it is fetched (as LoRA merging reads a weight)
     assert_eq!(w.copy_to_tensor(&b2).unwrap().to_bytes().unwrap(), want2);
     // a tensor computed on the GPU (a LoRA-merged copy) with no room to pin it: written to a spill file of its own,

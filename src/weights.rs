@@ -217,8 +217,9 @@ struct State {
     peak: u64,
     /// the part of the budget kept for streamed layers (`set_window`)
     window: u64,
-    /// the bytes the next model made resident may hold (`limit_next_hold`)
-    hold_limit: Option<u64>,
+    /// the bytes the next model made resident may hold (`limit_next_hold`), and whether only for a step
+    /// (`stay_next_hold`)
+    hold_limit: Option<(u64, bool)>,
     /// some fetched copy has been dropped (its memory is reused only after the work queued before the drop)
     dropped: bool,
     stop: bool,
@@ -638,6 +639,16 @@ impl WeightStore {
     /// every model holding it has let it go (`unhold`). Several models may hold one weight.
     pub fn hold(&self, w: &Weight) -> Result<()> {
         self.fetch_resident(w)?;
+        self.held_once_more(w)
+    }
+
+    /// `hold` for one step: a copy it has in host memory stays there, and one is made (where there is room) when `copy`.
+    fn hold_for_a_step(&self, w: &Weight, copy: bool) -> Result<()> {
+        self.ensure_fetched_as(w, copy)?;
+        self.held_once_more(w)
+    }
+
+    fn held_once_more(&self, w: &Weight) -> Result<()> {
         let mut st = self.sh.st.lock().unwrap();
         live(&mut st, w.id, "hold")?.holds += 1;
         Ok(())
@@ -775,10 +786,27 @@ impl WeightStore {
     /// Holds the next model made resident (`Residence::make_resident`) in part: the first of its weights (in the
     /// order its passes use them) that fit in `bytes`, the rest still streamed. None: whole.
     pub fn limit_next_hold(&self, bytes: Option<u64>) {
-        self.sh.st.lock().unwrap().hold_limit = bytes;
+        self.sh.st.lock().unwrap().hold_limit = bytes.map(|b| (b, false));
     }
 
-    fn take_hold_limit(&self) -> Option<u64> {
+    /// `limit_next_hold` for a model that streams and is held for one step: what it holds keeps its copies in host
+    /// memory, for the next step that streams it, and the weights with no copy there are held before the others: those
+    /// would be read from their file at every pass.
+    pub fn stay_next_hold(&self, bytes: u64) {
+        self.sh.st.lock().unwrap().hold_limit = Some((bytes, true));
+    }
+
+    /// The weights of `ws` with no copy in host memory first, each part in the order it had, and those weights' bytes.
+    fn not_copied_first(&self, ws: Vec<Weight>) -> (Vec<Weight>, u64) {
+        let st = self.sh.st.lock().unwrap();
+        let copied = |w: &Weight| st.tab.get(w.id).is_some_and(|e| !e.host.0.is_null());
+        let (has, mut first): (Vec<Weight>, Vec<Weight>) = ws.into_iter().partition(copied);
+        let bytes = first.iter().filter_map(|w| st.tab.get(w.id)).map(|e| e.bytes).sum();
+        first.extend(has);
+        (first, bytes)
+    }
+
+    fn take_hold_limit(&self) -> Option<(u64, bool)> {
         self.sh.st.lock().unwrap().hold_limit.take()
     }
 
@@ -1107,7 +1135,14 @@ pub struct Residence {
 struct Held {
     ws: Vec<Weight>,
     whole: bool,
+    /// the room in host memory their copies leave when they are let go (`SPARED_HOST` for a model it cannot hold)
+    spared: u64,
 }
+
+/// What a model that host memory cannot hold leaves of it when the weights that stayed for a step get their copies.
+/// Filled to the reserve, Windows compressed some of the copies, and the next images took twice as long; the weights
+/// that go without are those that stay next time.
+const SPARED_HOST: u64 = 768 << 20;
 
 impl Residence {
     pub fn new(res: Residency) -> Residence {
@@ -1139,13 +1174,27 @@ impl Residence {
         }
         let mut got = Vec::new();
         let (mut total, mut whole) = (0u64, true);
+        let stays = limit.is_some_and(|(_, stays)| stays);
+        let mut ws: Vec<Weight> = ws.into_iter().collect();
+        let mut copy = false;
+        if stays {
+            let (first, bytes) = store.not_copied_first(ws);
+            // (with no room in host memory for all of the model, the room is for what streams)
+            copy = bytes <= store.host_free();
+            ws = first;
+        }
         for w in ws {
             let b = (w.shape.numel() * w.dt.size()) as u64;
-            if limit.is_some_and(|l| total + b > l) {
+            if limit.is_some_and(|(l, _)| total + b > l) {
                 whole = false;
                 break;
             }
-            if let Err(e) = store.hold(&w) {
+            let hold = if stays {
+                store.hold_for_a_step(&w, copy)
+            } else {
+                store.hold(&w)
+            };
+            if let Err(e) = hold {
                 for g in &got {
                     let _ = store.unhold(g);
                 }
@@ -1154,20 +1203,23 @@ impl Residence {
             total += b;
             got.push(w);
         }
-        *held = Some(Held { ws: got, whole });
+        let spared = if stays && !copy { SPARED_HOST } else { 0 };
+        *held = Some(Held { ws: got, whole, spared });
         Ok(true)
     }
 
     /// Lets go of the weights `make_resident` held (each leaves the GPU unless another model holds it); answers whether
     /// it was resident.
     pub fn evict(&self, store: &WeightStore) -> Result<bool> {
-        let Some(Held { ws, .. }) = self.held.lock().unwrap().take() else {
+        let Some(Held { ws, spared, .. }) = self.held.lock().unwrap().take() else {
             return Ok(false);
         };
         let mut first = Ok(());
         for w in &ws {
             // (a copy in host memory first, when there is room: fetched again from there, not from its file)
-            if let Err(e) = store.copy_back(w) {
+            if (spared == 0 || store.host_free() >= spared)
+                && let Err(e) = store.copy_back(w)
+            {
                 crate::elog!("weight store: keeping a copy of weight {} in host memory: {e}", w.id);
             }
             if let Err(e) = store.unhold(w)

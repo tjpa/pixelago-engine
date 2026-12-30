@@ -680,10 +680,11 @@ fn evictable(res: &[Mdl], step: &[ModelName]) -> Vec<Mdl> {
 /// One model a running step needs. A job-local model is streamed; a resident one is kept (and becomes the most
 /// recently used, keeping the size it was loaded with, whole or in part); another is loaded if it fits; else, if
 /// evicting what this step does not need makes room, and the victims (taken in eviction order until it fits) are no
-/// bigger in all than it times the step's `passes`, they are evicted and it is loaded; else it is streamed and nothing
-/// is evicted (`mem_part` may then hold it in part). (An eviction costs the victim's reload when a later step or job
-/// uses it again, streaming the model's size each pass: a 7 GB text encoder run once a prompt streams rather than
-/// evict the 9 GB diffusion model the job samples with next, and the sampler's 12 steps evict the encoder.) The
+/// bigger in all than it times the step's `passes` after the first, they are evicted and it is loaded; else it is
+/// streamed and nothing is evicted (`mem_part` may then hold it in part). (An eviction costs the victim's reload when a
+/// later step or job uses it again. Streaming costs the model's size each pass, and loading costs it once, so a model
+/// passed through once evicts nothing: a text encoder run once a prompt streams rather than evict the diffusion model
+/// the job samples with next, and the sampler's 12 steps evict the encoder.) The
 /// victims the job has used must also fit in `host`, the host memory left for their copies: one with no room for its
 /// copy comes back from its file, every job (on a 16 GB machine, a text encoder the magic prompt holds and the sampler
 /// would evict). One the job has not used (a text encoder whose prompt was cached) needs no copy.
@@ -722,7 +723,8 @@ fn mem_need(
             victims.push(v);
         }
         let fits = m.mb <= budget.saturating_sub(used_mb(&after));
-        let worth = used_mb(&victims) <= m.mb * passes;
+        // (loading moves the model once as well: it saves the passes after the first)
+        let worth = used_mb(&victims) <= m.mb * (passes - 1);
         if fits && worth && host.need(&victims) <= host.left {
             *res = after;
             host.take(&victims);
@@ -1080,15 +1082,18 @@ mod tests {
             ],
         );
         r.budget_mb = 100;
-        let a = plan(&r);
-        let runs: Vec<&MemActions> = steps(&a)
-            .iter()
-            .filter_map(|s| if let Step::Run { mem, .. } = s { Some(mem) } else { None })
-            .collect();
-        let loads: Vec<usize> = runs.iter().map(|m| m.load.len()).collect();
-        let evicts: Vec<usize> = runs.iter().map(|m| m.evict.len()).collect();
-        assert_eq!(loads.iter().sum::<usize>(), 2);
-        assert_eq!(evicts.iter().sum::<usize>(), 1);
+        let actions = |r: &Request| -> (usize, usize) {
+            let a = plan(r);
+            let runs = steps(&a).iter().filter_map(|s| match s {
+                Step::Run { mem, .. } => Some((mem.load.len(), mem.evict.len())),
+                _ => None,
+            });
+            runs.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+        };
+        // (one pass each: the second streams, as loading it would save nothing)
+        assert_eq!(actions(&r), (1, 0));
+        r.passes = vec![1, 1, 2, 2];
+        assert_eq!(actions(&r), (2, 1));
     }
     #[test]
     fn a_model_too_big_is_held_in_part_after_what_the_job_is_done_with() {

@@ -135,19 +135,15 @@ pub fn edit(
     // (the encoder's own tower when it has one loaded; else one loaded for these pictures and freed before the
     // generation, so it takes no room from the generation or from the nodes after it)
     let seen = {
-        let own;
         let tower = match te.vision_loaded() {
             Some(v) => v,
-            None => {
-                own = te.vision_apart(e)?;
-                &own
-            }
+            None => std::sync::Arc::new(te.vision_apart(e)?),
         };
         let mut seen = Vec::with_capacity(pictures.len());
         for (rgb, w, h) in pictures {
             let (tw, th) = reference_size(*w, *h);
             let px = crate::models::qwen3::vision::area_scale(rgb, *w, *h, tw, th);
-            seen.push(lora.see(e, tower, &px, tw, th)?);
+            seen.push(lora.see(e, &tower, &px, tw, th)?);
         }
         seen
     };

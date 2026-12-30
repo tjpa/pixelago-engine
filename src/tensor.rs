@@ -346,6 +346,22 @@ impl Tensor {
             .collect())
     }
 
+    /// The same memory seen as values of another type of the same size, for a kernel that turns each into the other where
+    /// it is.
+    pub(crate) fn retyped(&self, dt: DType) -> Result<Tensor> {
+        ensure!(
+            dt.size() == self.dt.size(),
+            "cannot see {:?} values as {dt:?}: their sizes differ",
+            self.dt
+        );
+        Ok(Tensor {
+            buf: self.buf.clone(),
+            off: self.off,
+            dt,
+            shape: self.shape.clone(),
+        })
+    }
+
     /// The same memory seen with another shape of the same size.
     pub fn reshape(&self, shape: impl Into<Shape>) -> Result<Tensor> {
         let shape = shape.into();

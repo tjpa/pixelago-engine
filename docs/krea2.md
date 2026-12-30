@@ -122,7 +122,8 @@ and with two):
 | The image | 16.1 dB from the recorded one, the same scene and style |
 
 The tower multiplies in F32 (its weights widened, about 1.6 GB): rounding its rows to bf16 put the tokens 1.7 % from the
-F32 tower. It is loaded with the text encoder the first time an Encode edit needs it. Sampling with one image takes
+F32 tower. It is loaded with the text encoder the first time an Encode edit needs it, and on a card with less than 16 GB for
+models leaves after each. Sampling with one image takes
 5.5 s (its latent doubles the model's sequence); text alone is unchanged, and so are the other families' template
 images (pixel-identical).
 

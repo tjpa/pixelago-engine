@@ -2031,8 +2031,9 @@ pub(crate) fn rot256(e: &Engine, x: &Tensor) -> Result<Tensor> {
 }
 
 /// Holds on the GPU what fits of a streamed model's weights, group by group in order until one does not fit (the rest
-/// then streams each pass), until the answer is dropped: what fits is what is free on the GPU now less `reserve`,
-/// past the store's budget if need be (raised for the hold, put back when it ends; `Lm::hold_fitting` says why).
+/// then streams each pass), until the answer is dropped: what fits is what is free on the GPU now less `reserve` and
+/// the window the rest streams through, whatever the store's budget is (set to that for the hold, put back when it ends;
+/// `Lm::hold_fitting` says why).
 /// Nothing held when `streams` is false (the weights are on the GPU).
 pub(crate) fn hold_groups<'e>(
     e: &'e Engine,
@@ -2048,13 +2049,12 @@ pub(crate) fn hold_groups<'e>(
     if !streams {
         return Ok(h);
     }
-    let spare = e.weights.spare();
-    let free = e.dev.free_memory()?.saturating_sub(reserve);
-    if free > spare {
-        let b = e.weights.budget();
-        e.weights.set_budget(b + (free - spare));
-        h.budget = Some(b);
-    }
+    // (what the pool keeps unused is free too, once it is given back)
+    crate::device::trim_pool(&e.dev.ctx);
+    let free = e.dev.free_memory()?.saturating_sub(reserve + e.weights.window());
+    let b = e.weights.budget();
+    e.weights.set_budget((b + free).saturating_sub(e.weights.spare()));
+    h.budget = Some(b);
     let mut room = e.weights.spare();
     let bytes = |w: &Weight| (w.shape.numel() * w.dt.size()) as u64;
     for g in groups {

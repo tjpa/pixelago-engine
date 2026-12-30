@@ -170,7 +170,7 @@ pub struct TextEncoder {
     /// parked or loaded; streamed or resident
     pub(super) res: Residence,
     /// a Qwen3-VL file's vision tower, loaded the first time a picture needs it (Krea 2's Encode edit)
-    pub(super) vision: std::sync::OnceLock<crate::models::qwen3::vision::Vision>,
+    pub(super) vision: crate::models::qwen3::vision::Tower,
     /// the final norm and the language-model head, loaded the first time it generates (models::qwen3::generate)
     pub(super) head: std::sync::OnceLock<crate::models::qwen3::generate::Head>,
 }
@@ -363,7 +363,7 @@ impl TextEncoder {
             heads,
             kv_heads,
             res: Residence::new(res),
-            vision: std::sync::OnceLock::new(),
+            vision: Default::default(),
             head: std::sync::OnceLock::new(),
         })
     }
@@ -437,18 +437,19 @@ impl TextEncoder {
         self.encode_with(e, ids, u, trace, None)
     }
 
-    /// The file's vision tower (Qwen3-VL's), loaded on first use and kept with the encoder.
-    pub fn vision(&self, e: &Engine) -> Result<&crate::models::qwen3::vision::Vision> {
-        if let Some(v) = self.vision.get() {
-            return Ok(v);
-        }
-        let v = crate::models::qwen3::vision::Vision::load(e, &self.ck.path)?;
-        Ok(self.vision.get_or_init(|| v))
+    /// The file's vision tower (Qwen3-VL's), loaded on first use and kept with the encoder until `forget_vision`.
+    pub fn vision(&self, e: &Engine) -> Result<std::sync::Arc<crate::models::qwen3::vision::Vision>> {
+        self.vision.get(e, &self.ck.path)
+    }
+
+    /// Lets go of the vision tower's room on the GPU.
+    pub fn forget_vision(&self) {
+        self.vision.forget();
     }
 
     /// Its vision tower, if `vision` has loaded it.
-    pub fn vision_loaded(&self) -> Option<&crate::models::qwen3::vision::Vision> {
-        self.vision.get()
+    pub fn vision_loaded(&self) -> Option<std::sync::Arc<crate::models::qwen3::vision::Vision>> {
+        self.vision.loaded()
     }
 
     /// A vision tower of its own for the caller, freed when dropped (the encoder keeps none).

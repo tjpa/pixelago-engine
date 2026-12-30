@@ -181,7 +181,8 @@ On the RTX 4070 (12 GB, 16 GB of RAM), the int8 GPTQ file and the int8 text enco
 Its peak use is 11.9 GB of the card and 10.6 GB of RAM. Two things make the edit fit there:
 
 - The images go through a vision tower loaded for them and freed before the generation (the encoder's own, if it
-  has one loaded). An encoder keeps a tower it loads, 2.3 GB on the GPU, which left the encode after it no room
+  has one loaded). An encoder kept a tower it loaded (on a card with less than 16 GB for models it now lets go of it
+  after the node), 2.3 GB on the GPU, which left the encode after it no room
   beside the encoder and the VAE: they streamed, the encoder's 9.3 GB host copy pushed the diffusion model out of RAM,
   and sampling read it from disk (145 s instead of 17).
 - When the head and the LoRA find no room beside a resident encoder, the encoder streams for the generation and is made

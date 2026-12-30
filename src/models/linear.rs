@@ -610,6 +610,12 @@ impl Linear {
     }
 }
 
+/// The widest F32 row a kernel holds in shared memory: 96 KiB, which every supported GPU allows.
+const ROW_IN_SMEM: usize = 24_576;
+
+/// The rows `int8_mm` rotates at a time where one does not fit in shared memory.
+const SCRATCH_ROWS: usize = 2048;
+
 /// x (F32 [n, k]) . W^T for an int8 convrot weight: x rotated and quantized a row at a time, multiplied in int8, the
 /// product scaled back by both rows' scales; F32 out.
 /// x (or, with `up`, silu(x) * up: SwiGLU) rotated and quantized to int8 a row, times the int8 convrot weight.
@@ -626,14 +632,14 @@ fn int8_mm(e: &Engine, x: &Tensor, up: Option<&Tensor>, w: &Weight, scale: &Tens
         Tensor::alloc(dev, DType::F32, [n])?,
     );
     let (xp, qp, sp, ki) = (x.ptr(), q8.ptr(), xs.ptr(), k as i32);
-    // SwiGLU: the product made in shared memory (a row of up to 24,576: 96 KiB, which every supported GPU allows)
+    // SwiGLU: the product made in shared memory
     if let Some(up) = up {
         ensure!(
-            k * 4 <= 96 * 1024,
-            "a fused SwiGLU int8 linear of {k} columns (24,576 at most)"
+            k <= ROW_IN_SMEM,
+            "a fused SwiGLU int8 linear of {k} columns ({ROW_IN_SMEM} at most)"
         );
         let f = dev.function(&MOSS, "moss_rq_swiglu")?;
-        crate::launch::allow_smem(&f, (k * 4) as u32)?;
+        crate::launch::allow_smem(&f, 4 * ROW_IN_SMEM as u32)?;
         let upp = up.ptr();
         launch(
             dev,
@@ -643,33 +649,42 @@ fn int8_mm(e: &Engine, x: &Tensor, up: Option<&Tensor>, w: &Weight, scale: &Tens
             (k * 4) as u32,
             &mut [arg(&xp), arg(&upp), arg(&qp), arg(&sp), arg(&ki)],
         )?;
-    // each row rotated in shared memory (48 KiB less the kernel's own reduction cells: rows under 12,288 wide), or in
-    // a global scratch row (FLUX.2's single blocks' 12,288; MiniMax-H3's MLP, 25,600)
-    } else if k * 4 < 48 * 1024 {
+    // each row rotated in shared memory
+    } else if k <= ROW_IN_SMEM {
+        let f = dev.function(&MOSS, "moss_rq")?;
+        crate::launch::allow_smem(&f, 4 * ROW_IN_SMEM as u32)?;
         launch(
             dev,
-            &dev.function(&MOSS, "moss_rq")?,
+            &f,
             (n as u32, 1, 1),
             256,
             (k * 4) as u32,
             &mut [arg(&xp), arg(&qp), arg(&sp), arg(&ki)],
         )?;
+    // or, too wide for it (MiniMax-H3's MLP, 25,600), in a scratch row of the GPU's memory, some rows at a time: for all
+    // of them it would be as large as x
     } else {
-        let scratch = Tensor::alloc(dev, DType::F32, [n, k])?;
-        let rp = scratch.ptr();
-        launch(
-            dev,
-            &dev.function(&MOSS, "moss_rq_g")?,
-            (n as u32, 1, 1),
-            256,
-            0,
-            &mut [arg(&xp), arg(&rp), arg(&qp), arg(&sp), arg(&ki)],
-        )?;
+        let some = SCRATCH_ROWS.min(n);
+        let scratch = Tensor::alloc(dev, DType::F32, [some, k])?;
+        for r in (0..n).step_by(some) {
+            let rows = some.min(n - r);
+            let (x, q8, xs) = (x.slice0(r, rows)?, q8.slice0(r, rows)?, xs.slice0(r, rows)?);
+            let (xp, rp, qp, sp) = (x.ptr(), scratch.ptr(), q8.ptr(), xs.ptr());
+            launch(
+                dev,
+                &dev.function(&MOSS, "moss_rq_g")?,
+                (rows as u32, 1, 1),
+                256,
+                0,
+                &mut [arg(&xp), arg(&rp), arg(&qp), arg(&sp), arg(&ki)],
+            )?;
+        }
     }
     let c = ops::matmul(e, &q8, w, Precision::F32)?;
     drop(q8);
     let m = c.shape.0[1];
-    let o = Tensor::alloc(dev, DType::F32, [n, m])?;
+    // (each value scaled where it is: the product is as large as anything a step makes)
+    let o = c.retyped(DType::F32)?;
     let (cp, wsp, op, mi, nn) = (c.ptr(), scale.ptr(), o.ptr(), m as i32, (n * m) as i64);
     launch(
         dev,
@@ -1129,6 +1144,60 @@ mod tests {
 
         for p in [awq, i8f] {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// An int8 convrot product of rows of any width is that of each row alone, wherever the rows are rotated: in shared
+    /// memory (up to 24,576 wide), or `SCRATCH_ROWS` at a time in the GPU's.
+    #[test]
+    fn an_int8_products_rows_do_not_depend_on_each_other() {
+        let Some(e) = crate::testing::engine() else { return };
+        for (k, rows) in [(12_288usize, 9usize), (ROW_IN_SMEM, 5), (25_600, SCRATCH_ROWS + 3)] {
+            let n = 4usize;
+            let q: Vec<u8> = (0..n * k).map(|i| (i * 7919 % 251) as u8).collect();
+            let scales: Vec<u8> = (0..n).flat_map(|i| (0.01f32 * (i + 1) as f32).to_le_bytes()).collect();
+            let f = write(
+                &format!("wide{k}"),
+                &[("w", "I8", vec![n, k], q), ("s", "F32", vec![n], scales)],
+            );
+            let ck = Checkpoint::open(&f).unwrap();
+            let w = e.weights.load(&ck, "w", Convert::None).unwrap();
+            let s = Tensor::from_f32(&e.dev, [n], &(1..=n).map(|i| 0.01 * i as f32).collect::<Vec<_>>()).unwrap();
+            let x: Vec<f32> = (0..rows * k).map(|i| ((i % 9973) as f32 * 0.37).sin()).collect();
+            let xt = Tensor::from_f32(&e.dev, [rows, k], &x).unwrap();
+            let all = int8_mm(&e, &xt, None, &w, &s).unwrap();
+            assert_eq!(all.dt, DType::F32);
+            let all = all.to_f32().unwrap();
+            for r in [0, 1, rows / 2, rows - 2, rows - 1] {
+                let one = Tensor::from_f32(&e.dev, [1, k], &x[r * k..(r + 1) * k]).unwrap();
+                let one = int8_mm(&e, &one, None, &w, &s).unwrap().to_f32().unwrap();
+                assert_eq!(all[r * n..(r + 1) * n], one[..], "row {r} of {k}");
+                assert!(one.iter().any(|v| *v != 0.0));
+            }
+            // (and the kernel that rotates in shared memory rounds as the one that does in the GPU's)
+            if k <= ROW_IN_SMEM {
+                let dev = &e.dev;
+                let scratch = Tensor::alloc(dev, DType::F32, [rows, k]).unwrap();
+                let rounded = |wide: bool| -> (Vec<u8>, Vec<f32>) {
+                    let q8 = Tensor::alloc(dev, DType::I8, [rows, k]).unwrap();
+                    let xs = Tensor::alloc(dev, DType::F32, [rows]).unwrap();
+                    let (xp, rp, qp, sp, ki) = (xt.ptr(), scratch.ptr(), q8.ptr(), xs.ptr(), k as i32);
+                    let moss = &crate::models::moss::dit::MOSS;
+                    if wide {
+                        let f = dev.function(moss, "moss_rq_g").unwrap();
+                        let args = &mut [arg(&xp), arg(&rp), arg(&qp), arg(&sp), arg(&ki)];
+                        launch(dev, &f, (rows as u32, 1, 1), 256, 0, args).unwrap();
+                    } else {
+                        let f = dev.function(moss, "moss_rq").unwrap();
+                        crate::launch::allow_smem(&f, 4 * ROW_IN_SMEM as u32).unwrap();
+                        let args = &mut [arg(&xp), arg(&qp), arg(&sp), arg(&ki)];
+                        launch(dev, &f, (rows as u32, 1, 1), 256, (k * 4) as u32, args).unwrap();
+                    }
+                    (q8.to_bytes().unwrap(), xs.to_f32().unwrap())
+                };
+                assert!(rounded(true) == rounded(false), "{k}: the two kernels round alike");
+            }
+            let _ = std::fs::remove_file(f);
         }
     }
 }

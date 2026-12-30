@@ -22,8 +22,9 @@ const LAWS: &str = "graph_core::core::laws";
 const MUTANTS: &[(&str, &str, &str)] = &[
     ("eviction tie-break: the last of equals", "(Some(x), Some(y)) => y < x,", "(Some(x), Some(y)) => y <= x,"),
     ("a step's own models count as room to evict", "let Some(v) = first_best(later, &evictable(&after, step)) else {", "let Some(v) = first_best(later, &after) else {"),
-    ("victims bigger than the model are evicted for it", "let worth = used_mb(&victims) <= m.mb * passes;", "let worth = true;"),
-    ("a step's passes are left out of what an eviction may cost", "let worth = used_mb(&victims) <= m.mb * passes;", "let worth = used_mb(&victims) <= m.mb;"),
+    ("victims bigger than the model are evicted for it", "let worth = used_mb(&victims) <= m.mb * (passes - 1);", "let worth = true;"),
+    ("a load's first pass counts as saved", "let worth = used_mb(&victims) <= m.mb * (passes - 1);", "let worth = used_mb(&victims) <= m.mb * passes;"),
+    ("a step's passes are left out of what an eviction may cost", "let worth = used_mb(&victims) <= m.mb * (passes - 1);", "let worth = used_mb(&victims) <= m.mb;"),
     ("a load's victims need no room for their copies", "if fits && worth && host.need(&victims) <= host.left {", "if fits && worth {"),
     ("a load's evictions leave the copies' room as it was", "*res = after;\n            host.take(&victims);", "*res = after;"),
     ("an eviction over the step's budget leaves the copies' room as it was", "host.take(std::slice::from_ref(&v));\n                    mem.evict.push(v.k);", "mem.evict.push(v.k);"),

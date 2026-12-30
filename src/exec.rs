@@ -188,7 +188,7 @@ pub struct LanguageModel {
     pub chat: crate::models::qwen35::generate::Chat,
     /// its file, and its vision tower, loaded when it is first given a picture
     pub path: std::path::PathBuf,
-    pub vision: std::sync::OnceLock<crate::models::qwen3::vision::Vision>,
+    pub vision: crate::models::qwen3::vision::Tower,
 }
 
 /// The texts a cache key names (its own text arguments and its sources'). A key is `[type, n, args...]`, each
@@ -233,9 +233,9 @@ impl LanguageModel {
         })
     }
 
-    /// The file's vision tower (Qwen3.5's), loaded on first use and kept with the model.
-    pub fn vision(&self, e: &crate::Engine) -> Result<&crate::models::qwen3::vision::Vision> {
-        if let Some(v) = self.vision.get() {
+    /// The file's vision tower (Qwen3.5's), loaded on first use and kept with the model until it is let go of.
+    pub fn vision(&self, e: &crate::Engine) -> Result<Arc<crate::models::qwen3::vision::Vision>> {
+        if let Some(v) = self.vision.loaded() {
             return Ok(v);
         }
         let ck = crate::safetensors::Checkpoint::open(&self.path)?;
@@ -244,8 +244,7 @@ impl LanguageModel {
                 "Generate text: this language model has no vision tower, so it cannot see an image".into(),
             ));
         }
-        let v = crate::models::qwen3::vision::Vision::load(e, &self.path)?;
-        Ok(self.vision.get_or_init(|| v))
+        self.vision.get(e, &self.path)
     }
 }
 
@@ -819,6 +818,14 @@ const UNMEASURED_NEED_MB: u32 = 3584;
 /// leave (`run::untiled_or_tiled`, the same picture), so the models need not leave for it.
 const TILING_NEED_MB: u32 = 1024;
 
+/// Whether a node of this kind runs a VAE or a latent upscaler, which goes through its weights once a tile or chunk.
+fn goes_by_tiles(kind: &str) -> bool {
+    let kind = crate::nodes::generic(kind);
+    ["Decode", "EncodeImage", "FrameGuide", "UpscaleVideoLatent"]
+        .iter()
+        .any(|k| kind.starts_with(k))
+}
+
 /// Whether a node of this op passes a whole picture through a VAE (an edit's references too) in tiles when the GPU is
 /// too full for it whole.
 fn tiles_to_fit(op: Op) -> bool {
@@ -1192,6 +1199,21 @@ impl Executor {
         }
     }
 
+    /// Lets go of the vision towers the text encoders and language models keep on the GPU, up to 3 GB with two of them:
+    /// the next picture loads its own again.
+    fn forget_towers(&self) {
+        for v in self.cache.values().flatten() {
+            match v {
+                Value::KleinTextEncoder(m) => m.forget_vision(),
+                Value::LanguageModel(m) => m.vision.forget(),
+                _ => {}
+            }
+        }
+        if let Some(m) = &self.chat_model {
+            m.vision.forget();
+        }
+    }
+
     /// Holds the model `name` on the GPU.
     fn make_resident(&self, name: &ModelName) -> Result<()> {
         match self.model(name).and_then(Value::model) {
@@ -1360,7 +1382,10 @@ impl Executor {
     }
 
     /// Each node's passes through its models when it runs (the plan's `passes`): a sampler's steps, a text
-    /// generator's most tokens, else one. What streaming a model costs a node, against the reload an eviction costs.
+    /// generator's most tokens, else one, which is a text encoder's. What streaming a model costs a node, against the
+    /// reload an eviction costs. Some have more than their inputs say: MiniMax-H3's image sampler its six steps,
+    /// SeedVR2's as many as the image has tiles, which are not known yet (taken as eight), and a VAE's go by its tiles or
+    /// chunks (taken as two).
     fn passes(&self, g: &Graph, req: &Request) -> Vec<u32> {
         g.nodes
             .iter()
@@ -1369,7 +1394,8 @@ impl Executor {
                 let Some(spec) = self.specs.iter().find(|t| t.name == gn.kind) else {
                     return 1;
                 };
-                spec.inputs
+                let steps = spec
+                    .inputs
                     .iter()
                     .zip(&rn.args)
                     .find_map(|(i, a)| match (&i.kind, a) {
@@ -1380,7 +1406,13 @@ impl Executor {
                         }
                         _ => None,
                     })
-                    .unwrap_or(1)
+                    .unwrap_or(1);
+                match op(&gn.kind) {
+                    Some(Op::SampleMinimax) => 6,
+                    Some(Op::SampleSeedVR2) => steps.saturating_mul(8),
+                    _ if goes_by_tiles(&gn.kind) => 2,
+                    _ => steps,
+                }
             })
             .collect()
     }
@@ -1624,33 +1656,56 @@ impl Executor {
                     if small {
                         crate::device::trim_pool(&self.e.dev.ctx);
                     }
+                    let inputs = self.inputs(req, &outs, *node)?;
+                    let stays = self.stay(g, req, *node, mem, live);
                     let _ = self.e.dev.reset_peak_memory();
                     self.e.weights.reset_peak();
                     let t0 = Instant::now();
                     let id = id_of(*node);
                     ev(Event::NodeStart { node: id });
-                    let inputs = self.inputs(req, &outs, *node)?;
                     let v = match self.exec(g, req, *node, inputs.clone(), ev, stop) {
                         // out of GPU memory with models resident (a card too small for the plan's 3.5 GB of a node's
-                        // temporaries, as a 1024 px image's encoding needs more): they leave the GPU, to stream their
-                        // layers instead, and the node runs again (the same result, slower)
-                        Err(Error::OutOfMemory(why)) if !live.is_empty() => {
+                        // temporaries, as a 1024 px image's encoding needs more), or with as many streamed layers ahead
+                        // of their use as the budget lets: the models leave the GPU, to stream their layers instead,
+                        // those no further ahead than the window, and the node runs again (the same result, slower)
+                        Err(Error::OutOfMemory(why))
+                            if !live.is_empty() || stays.is_some() || !mem.stream.is_empty() =>
+                        {
                             let _ = self.e.dev.synchronize();
                             crate::elog!(
-                                "pixelago-server: node {id}: the GPU's memory was full ({why}); the {} model(s) kept on it leave it (to stream instead), and the node runs again",
-                                live.len()
+                                "pixelago-server: node {id}: the GPU's memory was full ({why}); the {} model(s) kept on it leave it (to stream instead), and the node runs again with fewer layers on it",
+                                live.len() + stays.iter().len()
                             );
-                            for name in std::mem::take(live) {
-                                self.evict(&name)?;
+                            for name in std::mem::take(live).iter().chain(&stays) {
+                                self.evict(name)?;
                             }
+                            self.forget_towers();
                             self.shed = true;
                             crate::device::trim_pool(&self.e.dev.ctx);
-                            self.exec(g, req, *node, inputs, ev, stop)?
+                            let budget = self.e.weights.budget();
+                            self.e.weights.set_budget(self.cfg.stream_mb << 20);
+                            let again = self.exec(g, req, *node, inputs, ev, stop);
+                            self.e.weights.set_budget(budget);
+                            again?
                         }
-                        r => r?,
+                        Err(e) => {
+                            if let Some(name) = &stays {
+                                let _ = self.e.dev.synchronize();
+                                self.evict(name)?;
+                            }
+                            return Err(e);
+                        }
+                        Ok(v) => v,
                     };
                     self.e.dev.synchronize()?;
                     let need = self.note_need();
+                    if let Some(name) = &stays {
+                        self.evict(name)?;
+                    }
+                    // (on a small card the towers' room is worth more than the moment their loading takes)
+                    if small {
+                        self.forget_towers();
+                    }
                     let n = self.node_needs.entry(id).or_insert(0);
                     *n = (*n).max(need);
                     // (PIXELAGO_NEED_LOG: each node's need, to find which one sets a graph's)
@@ -1732,6 +1787,55 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    /// Holds the first layers of the model a step streams on the GPU, as many as the room nothing else has takes, for a
+    /// step of many passes (a sampler's, a text generator's): they then stream at none of them. Answers the model, which
+    /// is to leave the GPU after the step (`evict`). No other model leaves for it, which is what a part of the plan's does
+    /// (`hold_in_part`), and the plan knows nothing of it.
+    fn stay(
+        &mut self,
+        g: &Graph,
+        req: &Request,
+        node: usize,
+        mem: &pixelago_protocol::graph_core::MemActions,
+        live: &[ModelName],
+    ) -> Option<ModelName> {
+        let passes = req.passes.get(node).copied().unwrap_or(1);
+        let name = mem.stream.first().filter(|n| !live.contains(n))?;
+        // (a VAE's tiles are as large as the room it finds; the others hold what fits themselves)
+        let kind = &g.nodes[node].kind;
+        let itself = matches!(
+            op(kind),
+            Some(Op::SampleMinimaxVideo | Op::GenerateText | Op::IdeogramMagicPrompt)
+        );
+        if passes < 2 || goes_by_tiles(kind) || !mem.part.is_empty() || itself {
+            return None;
+        }
+        // (what the step's node was measured to need left out, and the window the other layers stream through)
+        let need = req.need_mb.get(node).copied().unwrap_or(0) as u64;
+        let room = (req.budget_mb as u64).saturating_sub(need + req.stream_mb as u64) << 20;
+        let room = room.saturating_sub(self.e.weights.parked_on_gpu());
+        if room < (PART_FLOOR_MB as u64) << 20 {
+            return None;
+        }
+        self.e.weights.stay_next_hold(room);
+        let r = self.make_resident(name);
+        self.e.weights.limit_next_hold(None);
+        // (it can still stream: a file it cannot read is then said by the node)
+        if let Err(e) = r {
+            crate::elog!(
+                "pixelago-server: node {}: its model's layers could not stay on the GPU: {e}",
+                g.nodes[node].id
+            );
+            return None;
+        }
+        crate::elog!(
+            "pixelago-server: node {}: up to {} MB of its model's first layers stay on the GPU while it runs",
+            g.nodes[node].id,
+            room >> 20
+        );
+        Some(name.clone())
     }
 
     /// Whether a text encoder of `te_mb` MB in host memory (sent off the GPU), whose last use in the job was step `si`, takes host memory the rest of the
