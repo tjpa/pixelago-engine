@@ -255,7 +255,7 @@ impl Norm {
 /// GELU by its tanh form.
 fn gelu(x: f32) -> f32 {
     const K: f32 = 0.797_884_6; // sqrt(2 / pi)
-    0.5 * x * (1.0 + (K * (x + 0.044715 * x * x * x)).tanh())
+    0.5 * x * (1.0 + crate::fma::tanhf32(K * (x + 0.044715 * x * x * x)))
 }
 
 /// x's channels through x + sin^2(a x) / a, in place.

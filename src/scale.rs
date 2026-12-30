@@ -202,9 +202,10 @@ fn slerp(a: &[f32], b: &[f32], r: f32, out: &mut [f32]) {
             *o = x * (1.0 - r) + y * r;
         }
     } else {
-        let omega = dot.acos();
-        let so = omega.sin();
-        let (ka, kb) = (((1.0 - r) * omega).sin() / so, (r * omega).sin() / so);
+        use crate::fma::{acosf32, sinf32};
+        let omega = acosf32(dot);
+        let so = sinf32(omega);
+        let (ka, kb) = (sinf32((1.0 - r) * omega) / so, sinf32(r * omega) / so);
         let len = na * (1.0 - r) + nb * r;
         for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
             *o = (ka * unit(x, na) + kb * unit(y, nb)) * len;

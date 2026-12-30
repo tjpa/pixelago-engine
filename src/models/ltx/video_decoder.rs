@@ -545,7 +545,7 @@ impl Loader<'_> {
         let of = |i: usize| TIME * (-(10000f64.ln()) * i as f64 / HALF as f64).exp();
         let mut x: Vec<f32> = (0..HALF).map(|i| of(i).cos() as f32).collect();
         x.extend((0..HALF).map(|i| of(i).sin() as f32));
-        let silu = |v: &mut Vec<f32>| v.iter_mut().for_each(|x| *x /= 1.0 + (-*x).exp());
+        let silu = |v: &mut Vec<f32>| v.iter_mut().for_each(|x| *x /= 1.0 + crate::fma::expf32(-*x));
         for (name, n) in [
             ("t_embedder.mlp.0", wide),
             ("t_embedder.mlp.2", wide),

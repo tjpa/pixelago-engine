@@ -5,6 +5,8 @@
 //! - `lab`: `wavelet`, then in CIELAB the colour channels (a, b) matched to the input's by their histograms, and the
 //!   lightness a fifth of the way there.
 
+use crate::fma::powf32;
+
 /// The colour corrections, in SeedVR2 post-process's order (its choice is the index; the first its default): wavelet,
 /// lab, adain, none. Wavelet is the model's authors' correction, and drifts least from the picture's colours
 /// (`examples/seedvr2_edges_check`).
@@ -186,7 +188,7 @@ pub fn adain(content: &[f32], style: &[f32], w: usize, h: usize) -> Vec<f32> {
 pub(crate) fn to_lab(rgb: [f32; 3]) -> [f32; 3] {
     let lin = rgb.map(|v| {
         if v > 0.04045 {
-            ((v + 0.055) / 1.055).powf(2.4)
+            powf32((v + 0.055) / 1.055, 2.4)
         } else {
             v / 12.92
         }
@@ -195,7 +197,7 @@ pub(crate) fn to_lab(rgb: [f32; 3]) -> [f32; 3] {
     let xyz = [m(RGB_TO_XYZ[0]) / WHITE_X, m(RGB_TO_XYZ[1]), m(RGB_TO_XYZ[2]) / WHITE_Z];
     let f = xyz.map(|v| {
         if v > DELTA * DELTA * DELTA {
-            v.powf(1.0 / 3.0)
+            powf32(v, 1.0 / 3.0)
         } else {
             (v * KAPPA + 16.0) / 116.0
         }
@@ -218,7 +220,7 @@ pub(crate) fn from_lab(lab: [f32; 3]) -> [f32; 3] {
     let m = |r: [f32; 3]| r[0] * xyz[0] + r[1] * xyz[1] + r[2] * xyz[2];
     [m(XYZ_TO_RGB[0]), m(XYZ_TO_RGB[1]), m(XYZ_TO_RGB[2])].map(|l| {
         let s = if l > 0.0031308 {
-            1.055 * l.max(0.0).powf(1.0 / 2.4) - 0.055
+            1.055 * powf32(l.max(0.0), 1.0 / 2.4) - 0.055
         } else {
             12.92 * l
         };

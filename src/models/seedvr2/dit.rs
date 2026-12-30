@@ -27,6 +27,7 @@ use std::path::Path;
 use crate::Engine;
 use crate::device::KernelSource;
 use crate::error::{Result, ensure};
+use crate::fma::{cosf32, expf32, powf32, sinf32};
 use crate::launch::{arg, blocks_for, launch};
 use crate::models::linear::{ALL, Linear, Product, Step, small};
 use crate::ops::{self, AttnMode, AttnOpts, OutLayout};
@@ -434,8 +435,8 @@ impl Dit {
         let mut txt = Vec::with_capacity(nt * 128);
         let push = |out: &mut Vec<f32>, angles: &[f32]| {
             for &a in angles {
-                out.push(a.cos());
-                out.push(a.sin());
+                out.push(cosf32(a));
+                out.push(sinf32(a));
             }
             for _ in angles.len()..64 {
                 out.push(1.0);
@@ -463,7 +464,7 @@ impl Dit {
             }
         } else {
             // the 3B: 21 frequencies theta^(-2k / 42), positions counted; the image's time after the text
-            let f: Vec<f32> = (0..21).map(|k| 1.0 / 10000f32.powf((2 * k) as f32 / 42.0)).collect();
+            let f: Vec<f32> = (0..21).map(|k| 1.0 / powf32(10000.0, (2 * k) as f32 / 42.0)).collect();
             for y in 0..wh {
                 for x in 0..ww {
                     let a: Vec<f32> = [nt as f32, y as f32, x as f32]
@@ -581,9 +582,9 @@ impl Dit {
         let half = T_DIM / 2;
         let mut te = vec![0f32; T_DIM];
         for i in 0..half {
-            let f = (-(10000f32.ln()) * i as f32 / half as f32).exp();
-            te[i] = (t * f).sin();
-            te[half + i] = (t * f).cos();
+            let f = expf32(-((10000f64).ln() as f32) * i as f32 / half as f32);
+            te[i] = sinf32(t * f);
+            te[half + i] = cosf32(t * f);
         }
         let te = Tensor::from_f32(dev, [1, T_DIM], &te)?;
         let h1 = self.emb_in[0].mm(e, &te)?;

@@ -12,6 +12,27 @@ pub fn powf32(x: f32, y: f32) -> f32 {
     (x as f64).powf(y as f64) as f32
 }
 
+/// Sine, cosine, arc cosine, hyperbolic tangent and e^x for f32, computed in f64 and rounded once, for the same reason.
+pub fn sinf32(x: f32) -> f32 {
+    (x as f64).sin() as f32
+}
+
+pub fn cosf32(x: f32) -> f32 {
+    (x as f64).cos() as f32
+}
+
+pub fn acosf32(x: f32) -> f32 {
+    (x as f64).acos() as f32
+}
+
+pub fn tanhf32(x: f32) -> f32 {
+    (x as f64).tanh() as f32
+}
+
+pub fn expf32(x: f32) -> f32 {
+    (x as f64).exp() as f32
+}
+
 /// A colour of 0 to 1 as a byte: the nearest, halves up, and what is outside 0 to 1 cut to it. `f32::round` calls the C
 /// library's roundf, and MinGW's gives 1 for 0.49999997, so a picture could differ between Windows and Linux.
 #[inline]

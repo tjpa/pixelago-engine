@@ -119,7 +119,7 @@ fn blurred(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let k = ((sigma * 8.0 + 1.0).round() as usize) | 1;
     let r = (k / 2) as isize;
     let mut kernel: Vec<f32> = (-r..=r)
-        .map(|x| (-(x * x) as f32 / (2.0 * sigma * sigma)).exp())
+        .map(|x| crate::fma::expf32(-(x * x) as f32 / (2.0 * sigma * sigma)))
         .collect();
     let total: f32 = kernel.iter().sum();
     kernel.iter_mut().for_each(|x| *x /= total);

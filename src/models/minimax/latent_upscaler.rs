@@ -101,7 +101,7 @@ impl Small {
 }
 
 fn silu(v: Vec<f32>) -> Vec<f32> {
-    v.into_iter().map(|v| v / (1.0 + (-v).exp())).collect()
+    v.into_iter().map(|v| v / (1.0 + crate::fma::expf32(-v))).collect()
 }
 
 struct Block {

@@ -388,7 +388,7 @@ pub fn positions(txt: usize, grids: &[(usize, usize)], h: usize, w: usize) -> Ve
 /// position on its axis (in f32), cos and sin in f64 rounded to f32.
 pub fn rope_table(pos: &[[f32; 3]]) -> Vec<f32> {
     let inv: Vec<f32> = (0..HD / 2)
-        .map(|j| 1.0 / THETA.powf((2 * j) as f32 / HD as f32))
+        .map(|j| 1.0 / crate::fma::powf32(THETA, (2 * j) as f32 / HD as f32))
         .collect();
     let mut t = Vec::with_capacity(pos.len() * HD);
     for p in pos {
@@ -407,7 +407,7 @@ fn time_embedding(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let step = -((1e4f64).ln() / (half - 1) as f64) as f32;
     let ts = 1e4f32 * t;
-    let args: Vec<f32> = (0..half).map(|i| ts * (i as f32 * step).exp()).collect();
+    let args: Vec<f32> = (0..half).map(|i| ts * crate::fma::expf32(i as f32 * step)).collect();
     let mut v: Vec<f32> = args.iter().map(|a| (*a as f64).sin() as f32).collect();
     v.extend(args.iter().map(|a| (*a as f64).cos() as f32));
     v

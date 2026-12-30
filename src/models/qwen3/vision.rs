@@ -493,7 +493,7 @@ impl Vision {
         let hd = self.d / HEADS;
         let q = hd / 4;
         let inv: Vec<f32> = (0..q)
-            .map(|k| 1.0 / 10000f32.powf((2 * k) as f32 / (hd / 2) as f32))
+            .map(|k| 1.0 / crate::fma::powf32(10000.0, (2 * k) as f32 / (hd / 2) as f32))
             .collect();
         let mut out = Vec::with_capacity(gh * gw * hd / 2);
         for bh in 0..gh / MERGE {

@@ -265,7 +265,7 @@ pub fn schedule(name: &str, m: &ModelSampling, steps: usize, pixels: usize) -> O
             );
             let mut s: Vec<f32> = linspace(0.0, 1.0, steps)
                 .iter()
-                .map(|r| (max_inv + r * (min_inv - max_inv)).powf(7.0))
+                .map(|r| crate::fma::powf32(max_inv + r * (min_inv - max_inv), 7.0))
                 .collect();
             s.push(0.0);
             s
@@ -273,7 +273,7 @@ pub fn schedule(name: &str, m: &ModelSampling, steps: usize, pixels: usize) -> O
         "exponential" => {
             let mut s: Vec<f32> = linspace((smax as f64).ln() as f32, (smin as f64).ln() as f32, steps)
                 .iter()
-                .map(|v| v.exp())
+                .map(|v| crate::fma::expf32(*v))
                 .collect();
             s.push(0.0);
             s
