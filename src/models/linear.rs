@@ -130,7 +130,7 @@ pub(crate) const READS: &str = "bf16, fp8, int8 convrot or NVFP4";
 pub(crate) fn format_of(ck: &Checkpoint, pre: &str) -> std::result::Result<Format, String> {
     let name = format!("{pre}.weight");
     let dt = ck.get(&name).map_err(|e| e.to_string())?.dtype.clone();
-    let conf = layer_conf(ck, pre)?;
+    let conf = layer_conf(ck, pre).map_err(|e| format!("of no type that can be told: {e}"))?;
     let tagged = conf.as_ref().and_then(|c| c["format"].as_str()).unwrap_or("bf16");
     match (&dt, tagged) {
         (FileDType::BF16 | FileDType::F16, "bf16") => Ok(Format::Bf16),
@@ -159,13 +159,13 @@ pub(crate) fn layer_conf(ck: &Checkpoint, pre: &str) -> std::result::Result<Opti
         let b = ck.read_bytes(&tag).map_err(|e| e.to_string())?;
         return serde_json::from_slice(&b)
             .map(Some)
-            .map_err(|err| format!("{tag}: {err}"));
+            .map_err(|_| format!("{tag} is not the JSON it should be"));
     }
     let Some(meta) = ck.metadata.get("_quantization_metadata") else {
         return Ok(None);
     };
     let v: serde_json::Value =
-        serde_json::from_str(meta).map_err(|err| format!("the header's _quantization_metadata: {err}"))?;
+        serde_json::from_str(meta).map_err(|_| "the header's _quantization_metadata is not the JSON it should be")?;
     Ok(v["layers"].get(pre).cloned())
 }
 

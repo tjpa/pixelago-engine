@@ -926,20 +926,19 @@ fn is(ck: &Checkpoint, m: &Model) -> bool {
     m.is.iter().all(|k| ck.tensors.contains_key(*k))
 }
 
-/// The first quantized weight under a shared-linear model's prefixes (`Model::linears`) that the shared linear does
-/// not read, said as "<linear> is <what>".
+/// The first quantized weight, by name, under a shared-linear model's prefixes (`Model::linears`) that the shared linear
+/// does not read, said as "<linear> is <what>".
 fn bad_linear(ck: &Checkpoint, m: &Model) -> Option<String> {
     use crate::safetensors::FileDType::{F8E4M3, I8, U8};
-    ck.tensors.iter().find_map(|(name, t)| {
+    let bad = ck.tensors.iter().filter_map(|(name, t)| {
         let pre = name.strip_suffix(".weight")?;
         let under = m.linears.iter().any(|p| name.starts_with(p));
         if !under || t.shape.len() != 2 || !matches!(t.dtype, I8 | U8 | F8E4M3) {
             return None;
         }
-        crate::models::linear::format_of(ck, pre)
-            .err()
-            .map(|what| format!("{pre} is {what}"))
-    })
+        crate::models::linear::format_of(ck, pre).err().map(|what| (pre, what))
+    });
+    bad.min().map(|(pre, what)| format!("{pre} is {what}"))
 }
 
 fn runs(ck: &Checkpoint, m: &Model) -> bool {
@@ -1072,9 +1071,21 @@ pub fn recognise(part: Part, ck: &Checkpoint) -> Result<&'static str, String> {
         ));
     }
     Err(format!(
-        "not a {} Pixelago knows (MOSS-Image, MiniMax-H3, FLUX.2 Klein, FLUX.2 Klein 4B, Z-Image, Krea 2)",
-        part.what()
+        "not a {} Pixelago knows ({})",
+        part.what(),
+        families_of(part).join(", ")
     ))
+}
+
+/// The families that have a `part`, in the table's order.
+fn families_of(part: Part) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = Vec::new();
+    for m in MODELS.iter().filter(|m| m.part == part) {
+        if !v.contains(&m.family) {
+            v.push(m.family);
+        }
+    }
+    v
 }
 
 /// Answers by file and the part it was asked as, kept while the file's size and modification time stay the same.
@@ -1263,6 +1274,8 @@ mod tests {
         );
         let flux1 = file("ae", &[("decoder.conv_in.weight", "F32")]);
         assert!(says(Part::Vae, &flux1).is_err_and(|m| m.contains("knows")));
+        // (every family with such a part is named, and none without)
+        assert!(says(Part::Vae, &flux1).is_err_and(|m| m.contains("LTX-2.5 Audio") && !m.contains("Ideogram")));
         let full = file("full", &[("decoder.conv_in.weight", "F32"), ("bn.running_mean", "F32")]);
         assert!(
             says(Part::Vae, &full).is_err_and(|m| m.contains("knows")),
@@ -1502,11 +1515,19 @@ mod tests {
         // int8 files all carry their tags; the tagged case is the synthetic models' tests')
         let i8 = te(&mm(I8));
         assert!(
-            i8.as_ref()
-                .is_err_and(|m| m.starts_with("a MiniMax-H3 text encoder, but model.layers.")
-                    && m.contains("Pixelago reads its linears in bf16, fp8, int8 convrot or NVFP4")),
+            i8.as_ref().is_err_and(|m| m
+                .starts_with("a MiniMax-H3 text encoder, but model.layers.0.mlp.down_proj is I8")
+                && m.contains("Pixelago reads its linears in bf16, fp8, int8 convrot or NVFP4")),
             "{i8:?}"
         );
+        // a header whose note of what is quantized is broken says so; one that says nothing does not matter
+        let mut fp4 = header(&mm(U8));
+        let mut noted = |note: &str| {
+            fp4.metadata.insert("_quantization_metadata".into(), note.into());
+            recognise(Part::TextEncoder, &fp4)
+        };
+        assert_eq!(noted(r#"{"layers": null}"#), Ok(MINIMAX));
+        assert!(noted("{").is_err_and(|m| m.contains("_quantization_metadata is not the JSON it should be")));
     }
 
     /// The real files the engine was checked with are recognised as the family and part they are listed for (where
