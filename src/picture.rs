@@ -115,6 +115,9 @@ fn read_other(bytes: &[u8], kind: Kind) -> Result<Rgba> {
         .into_decoder()
         .map_err(bad)?;
     let (w, h) = dec.dimensions();
+    if w == 0 || h == 0 {
+        return Err(Error::Shape(format!("{name}: a picture of {w} x {h} has no pixels")));
+    }
     if w as u64 * h as u64 > MAX_PIXELS {
         return Err(Error::Shape(format!(
             "{name}: {w} x {h} is more pixels than the engine reads ({MAX_PIXELS})"
@@ -454,6 +457,13 @@ mod tests {
             if exact {
                 assert_eq!((back, alpha), (rgb.clone(), None), "{fmt:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_picture_of_no_pixels_is_refused() {
+        for b in [&b"P6\n0 4\n255\n"[..], b"P5\n4 0\n255\n"] {
+            assert!(read_rgba(b).is_err());
         }
     }
 

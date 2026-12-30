@@ -946,9 +946,35 @@ fn settle(cat: &[NodeTypeSpec], g: &Graph, family_of: &FamilyOf, fix: &HashMap<u
                 changed = true;
             }
         }
-        if !changed {
-            break;
+        if changed {
+            continue;
         }
+        // what is still left and feeds a node of no family by a port several families give (an empty latent only the
+        // magic prompt takes): the family of what else that node takes
+        let last = generic.iter().filter(|n| !fam.contains_key(&n.id)).find_map(|n| {
+            g.nodes.iter().filter(|m| !is_generic(cat, &m.kind)).find_map(|m| {
+                let mt = spec(&m.kind)?;
+                let (name, slot) = m.inputs.iter().find_map(|(name, v)| match v {
+                    Input::Wire([src, slot]) if *src == n.id => Some((name, *slot)),
+                    _ => None,
+                })?;
+                let p = port_in(mt, name)?;
+                let fits = |f: &String| {
+                    cat.iter().any(|r| {
+                        r.resolves.as_deref() == Some(n.kind.as_str())
+                            && r.family.as_ref() == Some(f)
+                            && r.outputs.get(slot as usize).map(|o| o.port) == Some(p)
+                    })
+                };
+                mt.inputs.iter().find_map(|i| match m.inputs.get(&i.name) {
+                    Some(Input::Wire([src, _])) => fam.get(src).filter(|f| fits(f)).map(|f| (n.id, f.clone(), *src)),
+                    _ => None,
+                })
+            })
+        });
+        let Some((id, f, from)) = last else { break };
+        fam.insert(id, f);
+        origin.insert(id, from);
     }
     Settled { fam, origin, problems }
 }

@@ -125,6 +125,7 @@ fn resolve_and_check(g: serde_json::Value) -> (Vec<(u32, String)>, Vec<Problem>)
     let fam = |folder: &str, file: &str| {
         Some(Ok(match (folder, file) {
             ("vae", f) if f.starts_with("ae") => "FLUX.1",
+            (_, f) if f.starts_with("ideogram") => "Ideogram 4.6",
             (_, f) if f.starts_with("minimax") => "MiniMax-H3",
             ("vae", _) => "FLUX.2",
             (_, "klein4-te") => "Qwen3 4B",
@@ -147,6 +148,19 @@ fn resolve_and_check(g: serde_json::Value) -> (Vec<(u32, String)>, Vec<Problem>)
         kinds,
         problems.into_iter().map(|p| Problem { code: None, ..p }).collect(),
     )
+}
+
+/// A latent that only the magic prompt takes, for its shape, is of the magic prompt's model.
+#[test]
+fn a_latent_only_the_magic_prompt_takes_has_its_family() {
+    let (kinds, problems) = resolve_and_check(json!({"pixelago": 1, "nodes": [
+        {"id": 1, "type": "LoadTextEncoder", "inputs": {"file": "ideogram-te"}},
+        {"id": 4, "type": "EmptyLatent", "inputs": {"width": 832, "height": 1216}},
+        {"id": 3, "type": "IdeogramMagicPrompt", "inputs": {"text_encoder": [1, 0], "lora": "loras/x", "prompt": "a poster", "seed": 1, "max_tokens": 100, "latent": [4, 0]}},
+        {"id": 10, "type": "ShowText", "inputs": {"text": [3, 0]}}
+    ]}));
+    assert_eq!(problems, vec![]);
+    assert!(kinds.contains(&(4, "EmptyLatent·Ideogram 4.6".into())), "{kinds:?}");
 }
 
 /// An edit graph: text encoder `te`, diffusion model `dm`, an image, Encode edit for both prompts.

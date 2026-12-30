@@ -1821,6 +1821,11 @@ impl Node<'_> {
         else {
             return Err(bad("SeedVR2 post-process: missing inputs".into()));
         };
+        if (*w).min(*ow) < 2 || (*h).min(*oh) < 2 {
+            return Err(bad(
+                "SeedVR2 post-process: the picture is 1 pixel wide or high, and it makes even sides".into(),
+            ));
+        }
         let unit = |v: &[u8]| v.iter().map(|&b| b as f32 / 255.0).collect::<Vec<f32>>();
         let (px, w2, h2) = crate::models::seedvr2::color::post_process(
             &unit(rgb),
@@ -3220,8 +3225,10 @@ impl Node<'_> {
         else {
             return Err(bad("Sample: missing inputs".into()));
         };
+        let cfg = a.num("cfg")? as f32 / 100.0;
+        // (at 1 the guided prediction is the prompt's own: the negative one is not asked for)
         let neg_c = match a.wire("negative")? {
-            Some(Value::MossConditioning(c)) => Some(c.clone()),
+            Some(Value::MossConditioning(c)) if cfg != 1.0 => Some(c.clone()),
             _ => None,
         };
         let neg = neg_c.as_ref().map(|c| &c.ctx);
@@ -3268,7 +3275,7 @@ impl Node<'_> {
             inpaint: inpaint.as_ref(),
             cond: &pos.ctx,
             uncond: neg,
-            cfg: a.num("cfg")? as f32 / 100.0,
+            cfg,
             slg,
             control,
             refs: pos_refs.as_ref(),

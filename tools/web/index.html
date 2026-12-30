@@ -136,7 +136,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let ws = null, job = null, started = 0, nodeTimes = [], pendingImage = null, nodeNames = {};
+let ws = null, job = null, rejected = false, started = 0, nodeTimes = [], pendingImage = null, nodeNames = {};
 
 function setMsg(text, err = false) { $("msg").textContent = text; $("msg").classList.toggle("err", err); }
 
@@ -186,7 +186,7 @@ function graph() {
   ];
   if (neg) {
     nodes.push({ id: 3, type: "EncodeText", inputs: { text_encoder: [1, 0], prompt: neg } });
-    nodes[3].inputs.negative = [3, 0];
+    nodes.find((n) => n.type === "Sample").inputs.negative = [3, 0];
   }
   return { nodes };
 }
@@ -206,11 +206,11 @@ function connect() {
     switch (m.type) {
       case "hello": break;
       case "queued": job = m.job; setMsg(m.ahead ? `Queued behind ${m.ahead} job(s).` : "Queued."); break;
-      case "started": setMsg("Planning..."); break;
+      case "started": rejected = false; setMsg("Planning..."); break;
       case "accepted":
         setMsg(m.run.length ? `Running ${m.run.map((n) => nodeNames[n] || n).join(", ")}` + (m.reused.length ? ` (reusing ${m.reused.map((n) => nodeNames[n] || n).join(", ")})` : "") : "Everything reused.");
         break;
-      case "rejected": setMsg("Rejected: " + m.errors.join("; "), true); break;
+      case "rejected": rejected = true; setMsg("Rejected: " + m.errors.join("; "), true); break;
       case "node_start": setMsg(`Running ${nodeNames[m.node] || "node " + m.node}...`); break;
       case "progress":
         $("bar").classList.remove("hide"); $("bar").max = m.of; $("bar").value = m.step;
@@ -233,6 +233,7 @@ function finish(m) {
   $("stop").disabled = true;
   $("go").disabled = false;
   job = null;
+  if (rejected) { rejected = false; return; }   // (why stays in sight)
   if (m.type === "done") setMsg(`Done in ${secs} s.`);
   else if (m.type === "failed") setMsg("Failed: " + m.error, true);
   else setMsg(m.type === "interrupted" ? "Stopped." : "Cancelled.");
