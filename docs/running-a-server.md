@@ -45,7 +45,7 @@ local, and local connections don't need the token. [The protocol](protocol.md#be
 | `--out <folder>` | where images and the run history are kept (required) |
 | `--input <folder>` | input images (default `input`) |
 | `--graphs <folder>` | saved workflows and the token (default `graphs`) |
-| `--web <folder>` | a web app to serve on the same port; without it there's a small test page |
+| `--web <folder>` | a web app to serve on the same port; without it there's only a page that says the engine is running |
 | `--listen <address>` | default `127.0.0.1:8190`, this computer only |
 | `--token <file>` | use the token in this file instead of one the engine makes |
 | `--new-token` | make a new token |

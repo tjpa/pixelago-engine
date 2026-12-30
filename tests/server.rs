@@ -2290,3 +2290,29 @@ async fn an_answer_names_the_message_it_answers() {
     assert_eq!(m["re"], 50);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Without a web app the engine says that it is running; a page it does not have is not found.
+#[tokio::test]
+async fn a_browser_is_told_that_the_engine_is_running() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = std::env::temp_dir().join(format!("pixelago-page-test-{}", std::process::id()));
+    let (url, _release) = start(&root).await;
+    let at = url.trim_start_matches("ws://").trim_end_matches('/').to_string();
+    for (path, status, text) in [
+        ("/", "200 OK", "The Pixelago engine is running"),
+        ("/index.html?a=b", "200 OK", "The Pixelago engine is running"),
+        ("/test", "404 Not Found", "not found"),
+    ] {
+        let mut s = TcpStream::connect(&at).await.unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {at}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).await.unwrap();
+        assert!(
+            got.starts_with(&format!("HTTP/1.1 {status}\r\n")) && got.contains(text),
+            "{got}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

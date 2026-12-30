@@ -26,7 +26,6 @@ New here? Read the [overview](overview.md) first, and look in [known quirks](kno
 | `kernels/` | the CUDA kernels |
 | `src/tokenizer.rs`, `tokenizers/` | the two tokenizers, built into the engine |
 | `examples/` | benchmarks, clients, and checks against recorded values |
-| `tools/web/` | the test page |
 
 Notes on single models and designs are beside this file, such as [ideogram.md](ideogram.md) and
 [partial-residency.md](partial-residency.md).

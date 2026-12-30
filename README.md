@@ -39,7 +39,8 @@ You need:
 cargo run --release --bin pixelago-server -- --models <models folder> --out <images folder>
 ```
 
-Then open <http://127.0.0.1:8190/> for a small test page, or connect the app to `ws://127.0.0.1:8190`.
+Then connect the [Pixelago app](https://github.com/tjpa/pixelago) to `ws://127.0.0.1:8190`. Opening
+<http://127.0.0.1:8190/> in a browser shows whether the engine is running.
 
 The engine only accepts connections from its own computer until you say otherwise.
 [Running a server](docs/running-a-server.md) covers every option, access from other computers, encryption and memory.

@@ -6,7 +6,7 @@
 //! and a client that leaves loses only its messages (its jobs still run, and their images are still saved).
 //!
 //! A plain HTTP request to the same port gets the frontend's browser build when the server has one (`--web`), else
-//! a test page (tools/web/index.html, also at /test) that drives the server.
+//! a page that says the engine is running and how to use it (running.html).
 //!
 //! What it speaks is in docs/protocol.md; pixelago-protocol has the types.
 
@@ -2221,12 +2221,12 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
     tokio::time::timeout(OPENING, read).await.ok()?
 }
 
-/// The test page (tools/web/index.html): a prompt box that drives this server.
-const PAGE: &str = include_str!("../tools/web/index.html");
+/// What a browser is shown without a web folder: that the engine is running, and how to use it.
+const PAGE: &str = include_str!("running.html");
 
 /// Answers a plain HTTP request (not a WebSocket upgrade; `head`, read from `stream`) on the same port: with a web folder (the frontend's
-/// browser build), its files, `/` being its index.html, and the test page at `/test`; without one, the test page at
-/// `/`. 404 otherwise. Returns whether it did (and the connection is done).
+/// browser build), its files, `/` being its index.html; without one, `PAGE` at `/`. 404 otherwise. Returns whether it
+/// did (and the connection is done).
 async fn plain_http<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head: &[u8],
@@ -2246,9 +2246,7 @@ async fn plain_http<S: AsyncRead + AsyncWrite + Unpin>(
         .unwrap_or("/")
         .to_string();
     let (status, ctype, body): (&str, &str, Vec<u8>) = match (web, path.as_str()) {
-        (None, "/" | "/index.html") | (Some(_), "/test") => {
-            ("200 OK", "text/html; charset=utf-8", PAGE.as_bytes().to_vec())
-        }
+        (None, "/" | "/index.html") => ("200 OK", "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),
         (Some(dir), p) if !p.contains("..") && !p.contains('\\') && !p.contains(':') => {
             let rel = if p == "/" {
                 "index.html"
