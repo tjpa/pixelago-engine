@@ -1,5 +1,7 @@
 # Development
 
+New here? Read the [overview](overview.md) first, and look in [known quirks](known-quirks.md) before chasing a difference.
+
 ## How it fits together
 
 1. A client sends a graph. The **graph core** checks it and plans the run: which nodes, in what order, what the cache

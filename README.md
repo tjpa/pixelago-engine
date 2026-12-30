@@ -62,6 +62,8 @@ The protocol still changes between versions. The engine sends its version when y
 cargo test    # no model files needed
 ```
 
+[The overview](docs/overview.md) says how the engine and the app fit together, with the reasons in
+[decisions](docs/decisions.md) and the traps in [known quirks](docs/known-quirks.md).
 [Development](docs/development.md) explains how the code is laid out, how it's tested and how to build it for Windows.
 
 Found a bug? [Open an issue](https://github.com/tjpa/pixelago-engine/issues).
