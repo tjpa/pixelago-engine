@@ -279,7 +279,7 @@ fn main() {
     let flag = |name: &str| a.iter().position(|x| x == name).and_then(|i| a.get(i + 1)).cloned();
     let need = |name: &str| {
         flag(name).unwrap_or_else(|| {
-            eprintln!("usage: pixelago-server --models <dir> --out <dir> [--input <dir>] [--graphs <dir>] [--web <browser app folder>] [--budget-mb <MB; default: the GPU's free memory less a streaming window and 3.5 GB>] [--listen 127.0.0.1:8190] [--token <file> | --new-token] [--require-token] [--tls-cert <pem> --tls-key <pem>] [--exit-with-parent]\n       pixelago-server --check-driver");
+            eprintln!("usage: pixelago-server --models <dir> --out <dir> [--input <dir>] [--graphs <dir>] [--web <browser app folder>] [--budget-mb <MB; default: the GPU's free memory less a streaming window and 3.5 GB>] [--listen 127.0.0.1:8190] [--token <file> | --new-token] [--require-token] [--tls-cert <pem> --tls-key <pem>] [--resume-queue] [--exit-with-parent]\n       pixelago-server --check-driver");
             stop(&format!("missing {name}"), 2)
         })
     };
@@ -355,6 +355,7 @@ fn main() {
         token,
         token_file,
         require_token,
+        resume: given("--resume-queue"),
         tls,
     };
     let scheme = if site.tls.is_some() { "wss" } else { "ws" };

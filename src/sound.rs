@@ -260,6 +260,46 @@ pub fn read_wav(bytes: &[u8]) -> Result<Audio> {
     Err(bad("it has no samples"))
 }
 
+/// The WAV file of a sound: its samples as they are (32-bit floats), and `text` in a chunk of its own, which players
+/// pass over. None past the 4 GB its lengths can tell.
+pub fn write_wav(a: &Audio, text: &str) -> Option<Vec<u8>> {
+    let (n, len) = (a.channels.len(), a.channels[0].len());
+    let data = 4 * n * len;
+    let text = text.as_bytes();
+    let pad = text.len() % 2;
+    // (after RIFF and its length: WAVE, the format, how many samples, the text, the samples)
+    let whole = 4 + 26 + 12 + 8 + text.len() + pad + 8 + data;
+    u32::try_from(whole).ok()?;
+    let mut b = Vec::with_capacity(8 + whole);
+    b.extend(b"RIFF");
+    b.extend((whole as u32).to_le_bytes());
+    b.extend(b"WAVE");
+    b.extend(b"fmt ");
+    b.extend(18u32.to_le_bytes());
+    b.extend(3u16.to_le_bytes());
+    b.extend((n as u16).to_le_bytes());
+    b.extend(a.rate.to_le_bytes());
+    b.extend((a.rate.wrapping_mul(4 * n as u32)).to_le_bytes());
+    b.extend((4 * n as u16).to_le_bytes());
+    b.extend(32u16.to_le_bytes());
+    b.extend(0u16.to_le_bytes());
+    b.extend(b"fact");
+    b.extend(4u32.to_le_bytes());
+    b.extend((len as u32).to_le_bytes());
+    b.extend(pixelago_protocol::sound_text::CHUNK);
+    b.extend((text.len() as u32).to_le_bytes());
+    b.extend(text);
+    b.extend(&[0][..pad]);
+    b.extend(b"data");
+    b.extend((data as u32).to_le_bytes());
+    for i in 0..len {
+        for c in &a.channels {
+            b.extend(c[i].to_le_bytes());
+        }
+    }
+    Some(b)
+}
+
 /// The highest rate read.
 const MAX_RATE: u32 = 768_000;
 

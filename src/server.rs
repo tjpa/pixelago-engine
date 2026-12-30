@@ -35,6 +35,7 @@ use crate::files::Root;
 use crate::folder::Folder;
 use crate::graph::Spec;
 use crate::nodes::Kind;
+use crate::queue_file::{Kept, QueueFile};
 
 pub use pixelago_protocol::PROTOCOL;
 
@@ -148,6 +149,8 @@ struct Job {
     submitted: u64,
     /// the id of the message that submitted it, if it had one: its "queued" carries it
     re: Option<u64>,
+    /// how many times it was started before the engine stopped (protocol 26: it was kept over a restart)
+    starts: u32,
 }
 
 impl Job {
@@ -157,6 +160,33 @@ impl Job {
             label: self.label.clone(),
             mine: self.conn == conn,
             submitted: self.submitted,
+        }
+    }
+
+    /// The job as the queue's file keeps it (none: a conversation, which is not kept).
+    fn kept(&self) -> Option<Kept> {
+        self.chat.is_none().then(|| Kept {
+            job: self.id,
+            label: self.label.clone(),
+            submitted: self.submitted,
+            starts: self.starts,
+            graph: self.graph.clone(),
+        })
+    }
+
+    /// A job kept over a restart: no connection's any more, so what it says goes nowhere (its run is in the history,
+    /// its files in the output folder).
+    fn restored(k: Kept) -> Job {
+        Job {
+            id: k.job,
+            conn: 0,
+            graph: k.graph,
+            chat: None,
+            to: unbounded_channel().0,
+            label: k.label,
+            submitted: k.submitted,
+            re: None,
+            starts: k.starts,
         }
     }
 }
@@ -170,6 +200,7 @@ struct Running {
     to: UnboundedSender<Message>,
     /// the texts its graph holds (the model files it loads among them), so the files stay while it runs
     texts: Vec<String>,
+    kept: Option<Kept>,
 }
 
 impl Job {
@@ -199,6 +230,38 @@ struct Waiting {
     unloaded: bool,
     /// model files moved or deleted (protocol 16), whose loads the runner forgets before the next job
     forget: Vec<String>,
+    /// (protocol 26) no graph starts; a conversation still does (someone waits for its answer)
+    paused: bool,
+    file: QueueFile,
+}
+
+impl Waiting {
+    /// The place of the job to run next.
+    fn first(&self) -> Option<usize> {
+        match self.paused {
+            false => (!self.jobs.is_empty()).then_some(0),
+            true => self.jobs.iter().position(|j| j.chat.is_some()),
+        }
+    }
+
+    /// The jobs kept in the file, the running one first.
+    fn kept(&self) -> Vec<Kept> {
+        let running = self.running.iter().filter_map(|r| r.kept.clone());
+        running.chain(self.jobs.iter().filter_map(Job::kept)).collect()
+    }
+
+    fn running_is_kept(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.kept.is_some())
+    }
+
+    /// Rewrites the file when it has grown well past what it says.
+    fn tidy(&mut self) {
+        let jobs = self.jobs.iter().filter(|j| j.chat.is_none()).count() + self.running_is_kept() as usize;
+        if self.file.is_long(jobs) {
+            let (kept, running, paused) = (self.kept(), self.running_is_kept(), self.paused);
+            self.file.rewrite(kept, running, paused);
+        }
+    }
 }
 
 /// What the worker does next.
@@ -209,6 +272,10 @@ enum Work {
     /// forget the loads of these model files (moved or deleted)
     Forget(Vec<String>),
 }
+
+/// How often a job may be started, with `Site::resume`, when the engine stops as it runs.
+const MOST_STARTS: u32 = 2;
+const STOPPED_TWICE: &str = "the engine stopped twice as this job ran, so it was not started again";
 
 /// Runs kept in the history.
 pub const HISTORY_KEEP: usize = 500;
@@ -323,10 +390,50 @@ fn now_ms() -> u64 {
 }
 
 impl Queue {
-    fn new(output: Option<PathBuf>) -> Queue {
-        let history = History::open(output.as_ref().map(|o| o.join("history.jsonl")));
+    /// The queue with the jobs that waited when the engine stopped (the one that ran first among them): paused when
+    /// there are any, for someone to resume, or going on by itself (`resume`).
+    fn new(output: Option<PathBuf>, resume: bool) -> Queue {
+        let mut history = History::open(output.as_ref().map(|o| o.join("history.jsonl")));
+        let (file, mut jobs, was_paused) = QueueFile::open(output.as_ref().map(|o| o.join("queue.jsonl")));
+        if resume {
+            // (a job the engine keeps ending on would otherwise be started for ever)
+            for j in jobs.extract_if(.., |j| j.starts >= MOST_STARTS) {
+                crate::elog_error!("pixelago-server: job {}: failed: {STOPPED_TWICE}", j.job);
+                let run = RunSummary {
+                    job: j.job,
+                    label: j.label,
+                    submitted: j.submitted,
+                    ms: 0,
+                    outcome: "failed".into(),
+                    error: Some(STOPPED_TWICE.into()),
+                    images: vec![],
+                    videos: vec![],
+                    files: vec![],
+                };
+                history.add(run, serde_json::to_value(&j.graph).unwrap_or_default());
+            }
+        }
+        let paused = !jobs.is_empty() && (!resume || was_paused);
+        if !jobs.is_empty() {
+            crate::elog!(
+                "pixelago-server: {} waiting when the engine stopped{}",
+                match jobs.len() {
+                    1 => "1 job was".to_string(),
+                    n => format!("{n} jobs were"),
+                },
+                if paused { ": the queue is paused" } else { "" }
+            );
+        }
+        let mut w = Waiting {
+            jobs: jobs.into_iter().map(Job::restored).collect(),
+            paused,
+            file,
+            ..Default::default()
+        };
+        let kept = w.kept();
+        w.file.rewrite(kept, false, paused);
         Queue {
-            w: Mutex::new(Waiting::default()),
+            w: Mutex::new(w),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
             release_te: AtomicBool::new(false),
@@ -348,6 +455,7 @@ impl Queue {
                 submitted: r.submitted,
             }),
             waiting: w.jobs.iter().map(|j| j.info(conn)).collect(),
+            paused: w.paused,
         }
     }
 
@@ -397,9 +505,39 @@ impl Queue {
                 ahead: w.jobs.len() as u64,
             },
         ));
+        if let Some(k) = j.kept() {
+            w.file.add(k);
+        }
         w.jobs.push_back(j);
         self.broadcast(&w);
         self.ready.notify_one();
+    }
+
+    /// (protocol 26) Pauses the queue once the running job ends, or lets it go on. Answers the queue on `reply` unless
+    /// that connection watches (then the broadcast tells it).
+    fn pause(&self, conn: u64, paused: bool, reply: &UnboundedSender<Message>, re: Option<u64>) {
+        let mut w = self.w.lock().unwrap();
+        if w.paused != paused {
+            w.paused = paused;
+            if !w.kept().is_empty() {
+                w.file.paused(paused);
+                w.tidy();
+            }
+            crate::elog!(
+                "pixelago-server: the queue {}",
+                if paused { "is paused" } else { "goes on" }
+            );
+        }
+        self.told(&w, conn, reply, re);
+        self.ready.notify_all();
+    }
+
+    /// Tells everyone watching the queue, and connection `conn` if it does not watch.
+    fn told(&self, w: &Waiting, conn: u64, reply: &UnboundedSender<Message>, re: Option<u64>) {
+        self.broadcast(w);
+        if !self.watchers.lock().unwrap().contains_key(&conn) {
+            let _ = reply.send(answer(re, Queue::state(w, conn)));
+        }
     }
 
     /// The next job, now the running one.
@@ -413,7 +551,7 @@ impl Queue {
             if !w.forget.is_empty() {
                 return Work::Forget(std::mem::take(&mut w.forget));
             }
-            if let Some(j) = w.jobs.pop_front() {
+            if let Some(j) = w.first().and_then(|i| w.jobs.remove(i)) {
                 w.running = Some(Running {
                     id: j.id,
                     conn: j.conn,
@@ -421,7 +559,11 @@ impl Queue {
                     submitted: j.submitted,
                     to: j.to.clone(),
                     texts: j.texts(),
+                    kept: j.kept(),
                 });
+                if j.chat.is_none() {
+                    w.file.started(j.id);
+                }
                 w.unloaded = false;
                 self.stop.store(false, Ordering::Relaxed);
                 self.broadcast(&w);
@@ -496,7 +638,10 @@ impl Queue {
     /// Called before the job's last message: it takes the lock, so a "stopping" sent under it comes first.
     fn finished(&self) {
         let mut w = self.w.lock().unwrap();
-        w.running = None;
+        if let Some(k) = w.running.take().and_then(|r| r.kept) {
+            w.file.gone(k.job);
+            w.tidy();
+        }
         self.broadcast(&w);
     }
 
@@ -518,6 +663,10 @@ impl Queue {
             (ServerMsg::Stopping { job: id }, Some(r.to.clone()))
         } else if let Some(i) = w.jobs.iter().position(|j| j.id == id) {
             let j = w.jobs.remove(i).expect("the position is in the queue");
+            if j.chat.is_none() {
+                w.file.gone(id);
+                w.tidy();
+            }
             (ServerMsg::Cancelled { job: id }, Some(j.to))
         } else {
             (
@@ -552,10 +701,10 @@ impl Queue {
         let j = w.jobs.remove(i).expect("the position is in the queue");
         let at = (to as usize).min(w.jobs.len());
         w.jobs.insert(at, j);
-        self.broadcast(&w);
-        if !self.watchers.lock().unwrap().contains_key(&conn) {
-            let _ = reply.send(answer(re, Queue::state(&w, conn)));
-        }
+        let order = w.jobs.iter().filter(|j| j.chat.is_none()).map(|j| j.id).collect();
+        w.file.order(order);
+        w.tidy();
+        self.told(&w, conn, reply, re);
     }
 
     fn list_history(&self) -> ServerMsg {
@@ -721,6 +870,13 @@ fn send_event(to: &UnboundedSender<Message>, job: u64, output: Option<&Path>, e:
             let _ = to.send(Message::binary(poster.as_ref().clone()));
             return;
         }
+        Event::File { node, path, size } => ServerMsg::OutputFile {
+            job,
+            node,
+            name: output_name(output, &path),
+            path: path.display().to_string(),
+            size,
+        },
         Event::Shown { node, input, png } => {
             let m = ServerMsg::Image {
                 job,
@@ -803,9 +959,9 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
                 .to_string()
         };
         crate::elog!("pixelago-server: job {}: started ({} nodes)", j.id, j.graph.nodes.len());
-        // the node running when the job failed, if any; the images and videos it saved; whether it was rejected
+        // the node running when the job failed, if any; the images, videos and other files it saved; whether it was rejected
         let mut running = None;
-        let (mut images, mut videos) = (Vec::new(), Vec::new());
+        let (mut images, mut videos, mut files) = (Vec::new(), Vec::new(), Vec::new());
         let mut rejected = false;
         runner.release_text_encoders(q.release_te.load(Ordering::Relaxed));
         // a panic in the runner (a bug) fails this job instead of ending the worker, which would leave the queue
@@ -841,6 +997,7 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
                         }
                         Event::Image { path, .. } => images.push(output_name(q.output.as_deref(), path)),
                         Event::Video { path, .. } => videos.push(output_name(q.output.as_deref(), path)),
+                        Event::File { path, .. } => files.push(output_name(q.output.as_deref(), path)),
                         _ => {}
                     }
                     send_event(&to, j.id, q.output.as_deref(), e)
@@ -901,6 +1058,7 @@ fn worker<R: Runner>(mut runner: R, q: Arc<Queue>) {
             error,
             images,
             videos,
+            files,
         };
         q.record(run, serde_json::to_value(&j.graph).unwrap_or_default());
     }
@@ -1024,6 +1182,9 @@ pub struct Site {
     pub token_file: Option<PathBuf>,
     /// Connections from this machine need the token too (behind a proxy, every connection seems to be from it).
     pub require_token: bool,
+    /// Go on by itself with the jobs that waited when the engine stopped (otherwise they wait for someone to resume the
+    /// queue).
+    pub resume: bool,
     /// The certificate and key, for TLS.
     pub tls: Option<Arc<crate::tls::Tls>>,
 }
@@ -2311,11 +2472,16 @@ where
                             label,
                             submitted: now_ms(),
                             re,
+                            starts: 0,
                         });
                         continue;
                     }
                     Ok(ClientMsg::Cancel { job }) => {
                         s.q.cancel(job, &to, re);
+                        continue;
+                    }
+                    Ok(ClientMsg::PauseQueue { paused }) => {
+                        s.q.pause(conn, paused, &to, re);
                         continue;
                     }
                     Ok(ClientMsg::WatchQueue) => {
@@ -2633,6 +2799,7 @@ where
                             label: if label.is_empty() { "Chat".into() } else { label },
                             submitted: now_ms(),
                             re,
+                            starts: 0,
                         });
                         continue;
                     }
@@ -2760,7 +2927,10 @@ where
     R: Runner + 'static,
     F: FnOnce() -> Result<R> + Send + 'static,
 {
-    let q = Arc::new(Queue::new(site.output.as_ref().map(|o| o.path().to_path_buf())));
+    let q = Arc::new(Queue::new(
+        site.output.as_ref().map(|o| o.path().to_path_buf()),
+        site.resume,
+    ));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let wq = q.clone();
     std::thread::spawn(move || match make() {
@@ -2799,8 +2969,9 @@ where
             }
         }
     });
-    // job numbers carry on from the history's
-    let first = q.history.lock().unwrap().last_job();
+    // job numbers carry on from the history's and the queue's
+    let waiting = q.w.lock().unwrap().jobs.iter().map(|j| j.id).max();
+    let first = q.history.lock().unwrap().last_job().max(waiting.unwrap_or(0));
     // (protocol 16) the folders watched for changes, and the file settings
     let (dirty, listen, watchers) = watch_roots(&site);
     let settings = crate::files::load_settings(site.graphs.as_ref());
@@ -2962,6 +3133,7 @@ mod tests {
             error: None,
             images: vec![],
             videos: vec![],
+            files: vec![],
         }
     }
 

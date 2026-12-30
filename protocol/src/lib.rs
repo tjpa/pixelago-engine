@@ -1,7 +1,7 @@
 //! The messages between Pixelago's engine and its frontends, as serde types: both sides compile against this one
 //! definition. JSON text frames over a WebSocket; an image's PNG follows its `Image` message as one binary frame.
 //!
-//! Protocol 25 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
+//! Protocol 27 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
 //! if it was waiting, `Stopping` then `Interrupted` if it runs), `ListFiles` in a folder (`Files`), `Upload` an image
 //! (its bytes follow as one binary frame; answered `Uploaded` with the name LoadImage takes), `GetImage` from the
 //! output or input folder (`ImageData`, then the PNG), `SaveGraph` and `LoadGraph` in the graphs folder (`Saved`,
@@ -57,18 +57,21 @@
 //! access token (`NewToken`, answered `Token`), from the engine's own machine only; 23 images shown and not saved: an
 //! `Image` with `input`, the input of the node it came in by (Compare images' two), and no path; 24 an
 //! image's own size, `full` in `ImageData`; 25 videos: `Video` when a node saves one (then its first frame, a JPEG, as a
-//! binary frame; the file itself is got with `GetFile`), and `videos` in a run's summary.
+//! binary frame; the file itself is got with `GetFile`), and `videos` in a run's summary; 26 pausing the queue (`PauseQueue`, answered
+//! `Queue`, which says whether it is `paused`), and jobs that wait through a restart of the engine; 27 sounds and texts
+//! saved: `OutputFile` when a node saves one (the file is got with `GetFile`), and `files` in a run's summary.
 
 use std::collections::{BTreeMap, HashMap};
 
 pub mod graph_core;
 pub mod models;
 pub mod mp4;
+pub mod sound_text;
 
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this crate describes.
-pub const PROTOCOL: u32 = 25;
+pub const PROTOCOL: u32 = 27;
 
 /// What each protocol added, by name: a frontend asks `supports(protocol, Feature::...)` (with the protocol the
 /// engine's `Hello` announced) instead of comparing numbers, so the number each feature needs is written once, here.
@@ -125,11 +128,15 @@ pub enum Feature {
     ImageSizes,
     /// 25: videos saved (`Video`, and `RunSummary::videos`).
     Videos,
+    /// 26: pausing the queue (`PauseQueue`, and `Queue`'s `paused`), and jobs that wait through a restart.
+    PauseQueue,
+    /// 27: sounds and texts saved (`OutputFile`, and `RunSummary::files`).
+    OutputFiles,
 }
 
 impl Feature {
     /// Every feature, oldest first.
-    pub const ALL: [Feature; 25] = [
+    pub const ALL: [Feature; 27] = [
         Feature::CatalogHints,
         Feature::ImagesByName,
         Feature::GraphFormat1,
@@ -155,6 +162,8 @@ impl Feature {
         Feature::ShownImages,
         Feature::ImageSizes,
         Feature::Videos,
+        Feature::PauseQueue,
+        Feature::OutputFiles,
     ];
 
     /// The protocol that added it.
@@ -185,6 +194,8 @@ impl Feature {
             Feature::ShownImages => 23,
             Feature::ImageSizes => 24,
             Feature::Videos => 25,
+            Feature::PauseQueue => 26,
+            Feature::OutputFiles => 27,
         }
     }
 
@@ -216,6 +227,8 @@ impl Feature {
             Feature::ShownImages => "comparing images",
             Feature::ImageSizes => "image sizes",
             Feature::Videos => "videos",
+            Feature::PauseQueue => "pausing the queue",
+            Feature::OutputFiles => "saving sounds and texts",
         }
     }
 }
@@ -548,6 +561,9 @@ pub struct RunSummary {
     /// (protocol 25) the videos it saved, as names in the output folder
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub videos: Vec<String>,
+    /// (protocol 27) the sounds and texts it saved, as names in the output folder
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 // ---- chat (protocol 14) ----
@@ -642,6 +658,9 @@ pub enum ClientMsg {
     Cancel { job: u64 },
     /// Answered `Queue` now and whenever the queue changes; `Ran` as each run ends.
     WatchQueue,
+    /// (protocol 26) No waiting graph starts until the queue goes on (`paused` false); the running job ends as it would,
+    /// and conversations are still answered. Answered `Queue`.
+    PauseQueue { paused: bool },
     /// Moves a waiting job to position `to` among the waiting jobs (0: next; past the end: last). Answered `Queue`.
     MoveJob { job: u64, to: u64 },
     /// Answered `History`: the runs kept, newest first, without their graphs.
@@ -1018,6 +1037,15 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "is_false")]
         sound: bool,
     },
+    /// (protocol 27) A sound or a text was saved: its file, `size` bytes, is got with `GetFile` when it is wanted.
+    OutputFile {
+        job: u64,
+        node: u32,
+        path: String,
+        /// its name in the output folder, for `GetFile`
+        name: String,
+        size: u64,
+    },
     Stopping {
         job: u64,
     },
@@ -1162,6 +1190,9 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<QueuedJob>,
         waiting: Vec<QueuedJob>,
+        /// (protocol 26) no waiting graph starts until the queue goes on
+        #[serde(default, skip_serializing_if = "is_false")]
+        paused: bool,
     },
     /// A run ended (to connections watching the queue).
     Ran {
@@ -1306,6 +1337,7 @@ impl ServerMsg {
             | Notice { job, .. }
             | Image { job, .. }
             | Video { job, .. }
+            | OutputFile { job, .. }
             | Stopping { job }
             | Cancelled { job }
             | Done { job, .. }
@@ -1352,6 +1384,8 @@ pub const IMAGE_EXTENSIONS: [&str; 15] = [
     "png", "jpg", "jpeg", "webp", "tif", "tiff", "qoi", "gif", "bmp", "tga", "pnm", "ppm", "pgm", "pbm", "pam",
 ];
 pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "flac", "mp3", "ogg", "opus", "m4a"];
+/// What Save text writes, which only the output folder lists.
+pub const TEXT_EXTENSIONS: [&str; 1] = ["txt"];
 pub const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "webm", "mov", "mkv", "avi"];
 
 /// The folder an input that names a sound lists: the sounds in the input folder, which its names are of.
@@ -1381,7 +1415,8 @@ pub fn in_input(folder: &str) -> bool {
     folder == "input" || folder == SOUNDS || folder == VIDEOS
 }
 
-/// A file's kind by its extension: "image", "audio" or "video" (none: not a kind the input and output folders list).
+/// A file's kind by its extension: "image", "audio", "video" or "text" (none: not a kind the input and output folders
+/// list; a text only the output folder does).
 pub fn file_kind(name: &str) -> Option<&'static str> {
     let (stem, ext) = name.rsplit('/').next()?.rsplit_once('.')?;
     if stem.is_empty() {
@@ -1395,6 +1430,8 @@ pub fn file_kind(name: &str) -> Option<&'static str> {
         Some("audio")
     } else if has(&VIDEO_EXTENSIONS) {
         Some("video")
+    } else if has(&TEXT_EXTENSIONS) {
+        Some("text")
     } else {
         None
     }
@@ -1647,6 +1684,7 @@ mod tests {
                 mine: true,
                 submitted: 5,
             }],
+            paused: false,
         };
         assert_eq!(
             serde_json::to_value(&q).unwrap(),

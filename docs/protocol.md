@@ -1,6 +1,6 @@
 # The Pixelago protocol
 
-How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 25.
+How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 27.
 
 A client opens a WebSocket, receives the engine's catalog of node types, submits graphs built from them, and hears
 about each run as it happens. The graph itself is described in [graph-format.md](graph-format.md).
@@ -122,7 +122,7 @@ A request the engine cannot act on is answered with an `error`: its `message`, a
 
 ### Versions
 
-`hello` carries the protocol's number. Each version only adds to the one before, so an engine at 25 has everything
+`hello` carries the protocol's number. Each version only adds to the one before, so an engine at 27 has everything
 that came earlier. Check the number before using something newer than you can rely on; the table at the end says which
 version added what.
 
@@ -167,6 +167,7 @@ connected once any input it names is, or the graph has a `missing_input` problem
 | `submit` | `graph`, `label`? | `queued`, then the job's messages |
 | `cancel` | `job` (any connection's) | `cancelled` if it was waiting; `stopping` if it is running, and later `interrupted` |
 | `watch_queue` | | `queue` now and at every change, and `ran` as each run ends |
+| `pause_queue` | `paused` | `queue` (protocol 26) |
 | `move_job` | `job`, `to` (its place among the waiting, from 0) | `queue` |
 | `list_history` | | `history`: the last 500 runs, newest first |
 | `get_run` | `job` | `run_graph` |
@@ -192,6 +193,7 @@ Each carries `job`. A job ends with exactly one of the last four.
 | `text` | `node`, `text` | a text the node shows |
 | `image` | `node`, `path`, `bytes`, `input`? | an image was saved; its file follows as a frame. With `input` (protocol 23) it is only shown, not saved: Compare images' two, as PNG, by the input each came in by (`image_a`, `image_b`), and `path` is empty |
 | `video` | `node`, `path`, `name`, `bytes`, `size`, `w`, `h`, `frames`, `fps`, `sound`? | a video was saved (protocol 25); its first frame, a JPEG of `bytes`, follows as a frame. The file is an MP4 of `size` bytes, `name` in the output folder: get it with `get_file` when it is wanted |
+| `output_file` | `node`, `path`, `name`, `size` | a sound or a text was saved (protocol 27). `get_file` gets it from the output folder by its `name` |
 | `node_done` | `node`, `ms` | |
 | `stopping` | | it will stop before its next node or sampler step |
 | `rejected` | `errors`, `problems`? | the graph has problems and nothing runs; `done` follows |
@@ -222,13 +224,21 @@ Each of `problems` is `{node?, input?, message, code?}`:
 
 ### The queue and the history
 
-- `queue`: `running`? and `waiting`, each job as `{job, label?, mine?, submitted}`.
+- `queue`: `running`? and `waiting`, each job as `{job, label?, mine?, submitted}`, and `paused`?.
 - `ran`: `run`, a run's summary.
 - `history`: `runs`, a list of summaries.
 - `run_graph`: `run` and the `graph` it ran.
 
-A summary is `{job, label?, submitted, ms, outcome, error?, images?, videos?}`. `outcome` is `done`, `failed`, `interrupted` or
-`rejected`, and `images` and `videos` are names in the output folder. Times called `submitted` are milliseconds since 1970.
+A summary is `{job, label?, submitted, ms, outcome, error?, images?, videos?, files?}`. `outcome` is `done`, `failed`, `interrupted` or
+`rejected`, and `images`, `videos` and `files` (sounds and texts) are names in the output folder. Times called `submitted` are milliseconds since 1970.
+
+`pause_queue` with `paused` true starts no more graphs until it is sent with false. The running job ends as it would,
+new jobs join the queue, `chat` is still answered, and `free_memory` acts once nothing runs.
+
+Waiting jobs outlive the engine. When it starts again they wait in the same order, with the job that was running first,
+and the queue is paused if there are any. An engine started with `--resume-queue` goes on by itself instead, unless
+the queue was paused; a job it has stopped on twice is then not started again, but fails. These jobs belong to no
+connection, so what they save is found through `ran`, the history and the output folder. A `chat` is not kept.
 
 ### What a run would reuse
 
@@ -380,5 +390,7 @@ assistant's turn and a `tool` message for each call, in order.
 | 23 | `input` in `image`: images shown and not saved |
 | 24 | `full` in `image_data`: the image's own size |
 | 25 | `video`, and `videos` in a run's summary |
+| 26 | `pause_queue`, `paused` in `queue`, and jobs that wait through a restart |
+| 27 | `output_file`, and `files` in a run's summary |
 
 How each came about, with measurements and the tests that cover it, is in [protocol-history.md](protocol-history.md).

@@ -69,7 +69,8 @@ impl Root {
         match self {
             Root::Graphs => ext("json"),
             Root::Models => ext("safetensors"),
-            Root::Input | Root::Output => pixelago_protocol::file_kind(file).is_some(),
+            Root::Input => pixelago_protocol::file_kind(file).is_some_and(|k| k != "text"),
+            Root::Output => pixelago_protocol::file_kind(file).is_some(),
         }
     }
 
@@ -129,7 +130,7 @@ impl Root {
             },
             Root::Input | Root::Output if dir => Ok(()),
             Root::Input | Root::Output => match pixelago_protocol::file_kind(name) {
-                Some(_) if !name.ends_with([' ', '.']) => Ok(()),
+                Some(k) if !name.ends_with([' ', '.']) && (k != "text" || self == Root::Output) => Ok(()),
                 _ => Err(format!(
                     "{name:?}: a file here ends with the extension of an image, a sound or a video (.png, .wav, .mp4...)"
                 )),

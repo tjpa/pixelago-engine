@@ -304,3 +304,24 @@ on either side; a video that has none is the error `no_picture`. A run's summary
 
 An input may carry `needed_with`, the names of other inputs: an optional wire that has to be connected once one of them
 is (Encode video prompt's latent and VAE, with a first or last frame wired).
+
+## Protocol 26: pausing the queue
+
+`pause_queue` holds back the graphs that wait, and `queue` says so with `paused`. A conversation still runs, since
+someone is waiting for its answer, and memory asked for is freed although jobs wait: a pause is often for something else
+to have the card.
+
+The jobs waiting are kept in `<output>/queue.jsonl` (`src/queue_file.rs`): a line for each change, so that adding a job
+costs one line however many wait, rewritten when it has grown well past what it says and deleted when nothing waits. A
+line cut short is skipped. An engine that finds jobs there starts paused: someone who opens the app the next day should
+not find the card at work on what they had left. `--resume-queue` is for an engine nobody watches; it counts how often a
+job was started, and gives one up after two stops, as a job that ends the engine would otherwise do so for ever.
+
+## Protocol 27: sounds and texts
+
+`output_file` tells of a file that is neither an image nor a video: Save audio's and Save text's. Nothing follows it, as
+there is no picture to show; `get_file` gets the file. A run's summary lists them as `files`, and the output folder's
+tree shows `.txt` files.
+
+A FLAC has its workflow in the comment `pixelago`, and a WAV in a chunk `pxlo` before its samples
+(`protocol/src/sound_text.rs` reads both).

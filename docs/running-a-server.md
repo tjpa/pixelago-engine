@@ -51,6 +51,7 @@ local, and local connections don't need the token. [The protocol](protocol.md#be
 | `--new-token` | make a new token |
 | `--require-token` | ask for the token on this computer too |
 | `--tls-cert`, `--tls-key` | the certificate and its key, as PEM files |
+| `--resume-queue` | after a restart, go on with the jobs that were waiting; without it they wait until someone resumes the queue |
 | `--budget-mb <MB>` | GPU memory the models may use (default: worked out from what's free) |
 | `--exit-with-parent` | stop when the program that started the engine stops |
 
@@ -75,6 +76,10 @@ To use several GPUs, run an engine for each, with its own `--listen` port and it
   from disk as they run. `PIXELAGO_RAM_RESERVE_MB` changes how much is left.
 
 ## When something goes wrong
+
+If the engine stops, by a crash or a restart, the jobs that were waiting are still there when it starts again, and the
+one that was running is first. The queue is paused until someone resumes it in the app. For a server that nobody
+watches, add `--resume-queue`: it goes on by itself, and a job that has stopped the engine twice is marked as failed.
 
 If a job fails, the client gets the reason and the engine carries on with the next one. That includes a missing or
 unusable driver: the job says so, and the next one tries again.

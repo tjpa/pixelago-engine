@@ -54,6 +54,7 @@ request ids (protocol 13), and uses newer ones with the features it knows.
 | File | What it is |
 | --- | --- |
 | `history.jsonl`, in the output folder | past runs |
+| `queue.jsonl`, in the output folder | the jobs waiting, while there are any |
 | `.token`, in the graphs folder | the access token |
 | `.variables.json`, `.files.json`, `.fetches.json`, in the graphs folder | the variables library, the trash's settings, and downloads that wait or were stopped |
 | `.trash/`, in each folder | what was deleted, with `index.json` saying where it came from |

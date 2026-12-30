@@ -469,6 +469,11 @@ impl Node<'_> {
             Op::CompareImages => self.compare_images(),
             Op::GetVideoFrame => self.get_video_frame(),
             Op::SaveVideo => self.save_video(saved),
+            Op::CropImage => self.crop_image(),
+            Op::PadImage => self.pad_image(),
+            Op::GetVideoAudio => self.get_video_audio(),
+            Op::SaveAudio => self.save_audio(saved),
+            Op::SaveText => self.save_text(saved),
             Op::EncodeTextMoss => self.encode_text_moss(),
             Op::EmptyLatentMoss => self.empty_latent_moss(),
             Op::SampleMoss => self.sample_moss(),
@@ -793,6 +798,26 @@ impl Node<'_> {
         Ok(vec![])
     }
 
+    fn save_text(&mut self, saved: &mut u32) -> Result<Vec<Value>> {
+        let Some(Value::Text(t)) = self.a.wire("text")? else {
+            return Err(bad("Save text: no text".into()));
+        };
+        let t = t.clone();
+        let prefix = self.a.text("filename_prefix")?;
+        let path = self.next_file("Save text", &prefix, "txt", saved)?;
+        std::fs::write(&path, t.as_bytes())?;
+        (self.ev)(Event::Text {
+            node: self.id,
+            text: t.as_ref().clone(),
+        });
+        (self.ev)(Event::File {
+            node: self.id,
+            path,
+            size: t.len() as u64,
+        });
+        Ok(vec![])
+    }
+
     // ---- loaders ----
 
     fn load_minimax_text_encoder(&mut self) -> Result<Vec<Value>> {
@@ -899,6 +924,12 @@ impl Node<'_> {
         let path = self.cfg.input_dir.stamped_file(&name)?;
         let bad = |why: String| bad(format!("Load audio: {}: {why}", path.display()));
         let sound = crate::sound::read(&path).map_err(|err| bad(err.to_string()))?;
+        self.show_sound(&sound);
+        Ok(vec![Value::Audio(Arc::new(sound))])
+    }
+
+    /// Says on the node what a sound is.
+    fn show_sound(&mut self, sound: &crate::video::Audio) {
         (self.ev)(Event::Text {
             node: self.id,
             text: format!(
@@ -911,7 +942,6 @@ impl Node<'_> {
                 }
             ),
         });
-        Ok(vec![Value::Audio(Arc::new(sound))])
     }
 
     fn load_video(&mut self) -> Result<Vec<Value>> {
@@ -1047,6 +1077,62 @@ impl Node<'_> {
 
     /// Upscale image: to a width and height (a side of 0 following the other's scale), cut to that shape first or
     /// stretched to it.
+    /// The mask wired in at the image's size, or one of nothing.
+    fn mask_of(&self, w: usize, h: usize) -> Result<Mask> {
+        Ok(match self.a.wire("mask")? {
+            Some(Value::Mask(m)) => m.resized(w, h),
+            _ => Mask::from_alpha(None, w, h),
+        })
+    }
+
+    fn crop_image(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
+            return Err(bad("Crop image: no image".into()));
+        };
+        let (w, h) = (*w as usize, *h as usize);
+        let num = |name| self.a.num(name).map(|v| v as usize);
+        let (x, y) = (num("x")?, num("y")?);
+        let Some(part) = crate::edges::part_in(w, h, x, y, num("width")?, num("height")?) else {
+            return Err(bad(format!(
+                "Crop image: x {x}, y {y} is outside the image, which is {w} x {h}"
+            )));
+        };
+        let [x, y, pw, ph] = part;
+        let mask = self.mask_of(w, h)?.crop(x, y, pw, ph);
+        let cut = |px: &[u8], n| crate::edges::crop(px, w, n, part);
+        let img = image_alpha(cut(rgb, 3), alpha.as_ref().map(|a| cut(a, 1)), pw as u32, ph as u32);
+        Ok(vec![img, Value::Mask(Arc::new(mask))])
+    }
+
+    fn pad_image(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
+            return Err(bad("Pad image: no image".into()));
+        };
+        let (w, h) = (*w as usize, *h as usize);
+        let num = |name| self.a.num(name).map(|v| v as usize);
+        let room = crate::edges::Room {
+            left: num("left")?,
+            top: num("top")?,
+            right: num("right")?,
+            bottom: num("bottom")?,
+        };
+        let (ow, oh) = room.size(w, h);
+        let most = crate::edges::MOST_SIDE;
+        if ow > most || oh > most {
+            return Err(bad(format!(
+                "Pad image: the image would be {ow} x {oh}, and a side is at most {most}"
+            )));
+        }
+        let mask = room.mask(&self.mask_of(w, h)?, num("feather")?);
+        let img = image_alpha(
+            room.around(rgb, w, h, 3, 128),
+            alpha.as_ref().map(|a| room.around(a, w, h, 1, 255)),
+            ow as u32,
+            oh as u32,
+        );
+        Ok(vec![img, Value::Mask(Arc::new(mask))])
+    }
+
     fn upscale_image(&mut self) -> Result<Vec<Value>> {
         let Some(img @ Value::Image { rgb, alpha, w, h }) = self.a.wire("image")? else {
             return Err(bad("Upscale image: no image".into()));
@@ -3603,6 +3689,48 @@ impl Node<'_> {
         Ok(vec![image(v.frames.get(at as usize)?.into_owned(), w, h)])
     }
 
+    fn get_video_audio(&mut self) -> Result<Vec<Value>> {
+        let Some(Value::Video(v)) = self.a.wire("video")? else {
+            return Err(bad("Get video audio: no video".into()));
+        };
+        match &v.audio {
+            Some(a) => Ok(vec![Value::Audio(a.clone())]),
+            None => Err(bad("Get video audio: the video has no sound".into())),
+        }
+    }
+
+    fn save_audio(&mut self, saved: &mut u32) -> Result<Vec<Value>> {
+        let Some(Value::Audio(sound)) = self.a.wire("audio")? else {
+            return Err(bad("Save audio: no sound".into()));
+        };
+        let sound = sound.clone();
+        let prefix = self.a.text("filename_prefix")?;
+        let wav = self.a.choice("format")? == 1;
+        let graph = self.graph_text();
+        let file = if wav {
+            crate::sound::write_wav(&sound, &graph).ok_or_else(|| {
+                bad("Save audio: the sound is too long for a wav, which holds 4 GB: save it as flac".into())
+            })?
+        } else {
+            let (n, rate) = (sound.channels.len(), sound.rate);
+            if n > crate::flac::MOST_CHANNELS {
+                return Err(bad(format!(
+                    "Save audio: the sound has {n} channels, and a flac holds 8: save it as wav"
+                )));
+            }
+            crate::flac::encode(&sound.channels, rate, &graph)
+        };
+        let path = self.next_file("Save audio", &prefix, if wav { "wav" } else { "flac" }, saved)?;
+        std::fs::write(&path, &file)?;
+        self.show_sound(&sound);
+        (self.ev)(Event::File {
+            node: self.id,
+            path,
+            size: file.len() as u64,
+        });
+        Ok(vec![])
+    }
+
     fn save_video(&mut self, saved: &mut u32) -> Result<Vec<Value>> {
         let Some(Value::Video(v)) = self.a.wire("video")? else {
             return Err(bad("SaveVideo: no video".into()));
@@ -3662,6 +3790,187 @@ mod video_tests {
     use crate::folder::Folder;
     use crate::video::{Audio, Frames, Video};
     use pixelago_protocol::{GraphNode, Input};
+
+    /// Runs a node as the executor does: its wires' values, its other inputs (all in the catalogue's order), and its
+    /// texts. The file it saves goes to `dir`.
+    fn run_node(
+        e: &crate::Engine,
+        dir: &std::path::Path,
+        (name, op): (&str, Op),
+        wired: &[Option<Value>],
+        args: &[Arg],
+        texts: &[String],
+    ) -> (Result<Vec<Value>>, Vec<Event>) {
+        let cfg = Config {
+            models_dir: Folder::new(dir),
+            out_dir: Folder::new(dir),
+            budget_mb: 0,
+            stream_mb: 0,
+            input_dir: Folder::new(dir),
+        };
+        let kinds = crate::nodes::catalog();
+        let mut events = Vec::new();
+        let r = Node {
+            id: 5,
+            e,
+            cfg: &cfg,
+            tok: &Source::Qwen3.load().unwrap(),
+            specs: &crate::server::catalog(&kinds),
+            g: &Graph::new(vec![]),
+            a: Ins {
+                id: 5,
+                kind: kinds.iter().find(|k| k.name == name).unwrap(),
+                args,
+                wired,
+                texts,
+            },
+            ev: &mut |e| events.push(e),
+            stop: &AtomicBool::new(false),
+        }
+        .run(op, &mut 0);
+        (r, events)
+    }
+
+    /// Crop image and Pad image, with and without a mask and alpha.
+    #[test]
+    fn pictures_are_cropped_and_padded_with_their_masks() {
+        let Some(e) = crate::testing::engine() else { return };
+        let dir = std::env::temp_dir();
+        let rgb: Vec<u8> = (0..4 * 3 * 3).collect();
+        let alpha: Vec<u8> = (100..112).collect();
+        let picture = image_alpha(rgb.clone(), Some(alpha), 4, 3);
+        let wire = || Arg::Wire { node: 1, slot: 0 };
+        // (a mask of half its size: 1 on the left)
+        let mask = Value::Mask(Arc::new(Mask {
+            v: vec![1.0, 0.0],
+            w: 2,
+            h: 1,
+        }));
+        let run = |kind, mask: Option<Value>, n: &[u32]| {
+            let args: Vec<Arg> = [wire(), wire()]
+                .into_iter()
+                .chain(n.iter().map(|v| Arg::Num(*v)))
+                .collect();
+            let wired: Vec<Option<Value>> = [Some(picture.clone()), mask]
+                .into_iter()
+                .chain(n.iter().map(|_| None))
+                .collect();
+            run_node(&e, &dir, kind, &wired, &args, &[]).0
+        };
+        let (crop, pad) = (("CropImage", Op::CropImage), ("PadImage", Op::PadImage));
+        let r = run(crop, Some(mask), &[1, 1, 2, 0]).unwrap();
+        let [
+            Value::Image {
+                rgb: px,
+                alpha: Some(a),
+                w: 2,
+                h: 2,
+            },
+            Value::Mask(m),
+        ] = &r[..]
+        else {
+            panic!("not cropped")
+        };
+        assert_eq!(px[..], [15, 16, 17, 18, 19, 20, 27, 28, 29, 30, 31, 32]);
+        assert_eq!(a[..], [105, 106, 109, 110]);
+        assert_eq!(m.v, [0.75, 0.25, 0.75, 0.25]);
+        assert!(run(crop, None, &[4, 0, 1, 1]).is_err_and(|e| e.to_string().contains("which is 4 x 3")));
+
+        let r = run(pad, None, &[1, 0, 0, 2, 0]).unwrap();
+        let [
+            Value::Image {
+                rgb: px,
+                alpha: Some(a),
+                w: 5,
+                h: 5,
+            },
+            Value::Mask(m),
+        ] = &r[..]
+        else {
+            panic!("not padded")
+        };
+        assert_eq!(
+            (&px[..3], &px[3..15], &px[45..]),
+            (&[128; 3][..], &rgb[..12], &[128; 30][..])
+        );
+        assert_eq!((a[0], a[1], a[24]), (255, 100, 255));
+        assert_eq!(m.v.iter().sum::<f32>(), 25.0 - 12.0);
+        assert!(run(pad, None, &[16384, 0, 0, 0, 0]).is_err_and(|e| e.to_string().contains("16388 x 3")));
+    }
+
+    /// A video's sound taken out and saved both ways, and a text saved: each file told of, and read back.
+    #[test]
+    fn sounds_and_texts_are_saved() {
+        let Some(e) = crate::testing::engine() else { return };
+        let dir = std::env::temp_dir().join(format!("pixelago-save-nodes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = |f: f32| -> Vec<f32> { (0..9000).map(|i| (i as f32 * f).sin() * 0.5).collect() };
+        let audio = Some(Arc::new(Audio {
+            rate: 32000,
+            channels: vec![tone(0.1), tone(0.11)],
+        }));
+        let video = |audio| {
+            Value::Video(Video {
+                frames: Arc::new(Frames::new(2, 2)),
+                fps: (24, 1),
+                audio,
+            })
+        };
+        let wire = || Arg::Wire { node: 1, slot: 0 };
+        let get = |v| {
+            run_node(
+                &e,
+                &dir,
+                ("GetVideoAudio", Op::GetVideoAudio),
+                &[Some(v)],
+                &[wire()],
+                &[],
+            )
+            .0
+        };
+        assert!(get(video(None)).is_err_and(|e| e.to_string().contains("no sound")));
+        let sound = get(video(audio.clone())).unwrap().remove(0);
+        let texts = ["b/a".to_string()];
+        let save = |kind, v: &Value, format: Option<u32>| {
+            let args: Vec<Arg> = [wire(), Arg::Text(0)]
+                .into_iter()
+                .chain(format.map(Arg::Enum))
+                .collect();
+            let wired = [Some(v.clone()), None, None];
+            let (r, events) = run_node(&e, &dir, kind, &wired[..args.len()], &args, &texts);
+            assert!(r.unwrap().is_empty());
+            match events.last() {
+                Some(Event::File { node: 5, path, size }) => {
+                    assert_eq!(*size, std::fs::metadata(path).unwrap().len());
+                    (path.clone(), events)
+                }
+                _ => panic!("{events:?}"),
+            }
+        };
+        for (format, ext) in [(0, "flac"), (1, "wav")] {
+            let (path, events) = save(("SaveAudio", Op::SaveAudio), &sound, Some(format));
+            assert!(path.ends_with(format!("b/a_00001.{ext}")), "{}", path.display());
+            assert!(matches!(&events[0], Event::Text { text, .. } if text == "0.3 seconds, 32000 Hz, 2 channels"));
+            let got = crate::sound::read(&path).unwrap();
+            assert_eq!(got.rate, 32000);
+            let off = got
+                .channels
+                .iter()
+                .flatten()
+                .zip(audio.as_ref().unwrap().channels.iter().flatten());
+            let most = off.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(
+                most <= if format == 1 { 0.0 } else { 0.5 / 8_388_608.0 },
+                "{ext}: {most}"
+            );
+            let text = pixelago_protocol::sound_text::read(&mut std::fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(serde_json::from_str::<Graph>(&text).unwrap(), Graph::new(vec![]));
+        }
+        let said = Value::Text(Arc::new("A fox,\nby the sea \u{1f30a}".into()));
+        let (path, _) = save(("SaveText", Op::SaveText), &said, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A fox,\nby the sea \u{1f30a}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Get video frame and Save video, run as the executor runs them, on a video of 8 frames of one colour each.
     #[test]

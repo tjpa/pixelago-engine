@@ -65,7 +65,15 @@ Each came from a problem that people had with the first draft
 
 **Pictures carry their graph.** Input pictures are named, never embedded.
 
+**Only lossless pictures and sounds are saved.** A saved picture is often the input of the next edit, and a JPEG would
+lose a little each time round. So Save image has no JPEG, and Save audio writes FLAC and WAV but no MP3. JPEGs are read,
+and a video's own compression is the exception: a lossless one would be far too large.
+
 ## The server
+
+**After a restart the queue waits.** The jobs are kept, but someone has to resume them, so that opening the app doesn't start
+hours of work by itself. `--resume-queue` is for servers that nobody watches.
+
 
 **A token, no accounts.** Whoever has it can use everything. Connections from the engine's own computer don't need it, unless
 `--require-token` says so ([running-a-server.md](running-a-server.md)).

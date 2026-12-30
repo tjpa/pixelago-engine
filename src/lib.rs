@@ -6,11 +6,13 @@
 
 pub mod access;
 pub mod device;
+pub mod edges;
 pub mod error;
 pub mod exec;
 pub mod fetch;
 pub mod fileio;
 pub mod files;
+pub mod flac;
 pub mod fma;
 pub mod folder;
 pub mod formats;
@@ -23,6 +25,7 @@ pub mod nodes;
 pub mod ops;
 pub mod picture;
 pub mod png;
+pub mod queue_file;
 pub mod resize;
 pub mod safetensors;
 pub mod sampling;

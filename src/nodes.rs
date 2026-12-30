@@ -1298,6 +1298,49 @@ pub fn catalog() -> Vec<Kind> {
         ],
         vec![("latent", PORT_LTX_LATENT)],
     ));
+    // (cropping and padding a picture, in pixels, with a mask of it or without; and saving a sound or a text: after the
+    // rest, so their types keep their places)
+    let optional = |port| Spec::Wire { port, required: false };
+    let masked = |name, sizes: &[(&'static str, i64)]| {
+        let mut inputs = vec![("image", wire(PORT_IMAGE)), ("mask", optional(PORT_MASK))];
+        inputs.extend(sizes.iter().map(|(n, hi)| (*n, Spec::Num { lo: 0, hi: *hi })));
+        kind(name, inputs, vec![("image", PORT_IMAGE), ("mask", PORT_MASK)])
+    };
+    const MOST: i64 = crate::edges::MOST_SIDE as i64;
+    v.push(masked(
+        "CropImage",
+        &[("x", MOST), ("y", MOST), ("width", MOST), ("height", MOST)],
+    ));
+    v.push(masked(
+        "PadImage",
+        &[
+            ("left", MOST),
+            ("top", MOST),
+            ("right", MOST),
+            ("bottom", MOST),
+            ("feather", 1024),
+        ],
+    ));
+    v.push(kind(
+        "GetVideoAudio",
+        vec![("video", wire(PORT_VIDEO))],
+        vec![("audio", PORT_AUDIO)],
+    ));
+    let output = |k: Kind| Kind { output: true, ..k };
+    v.push(output(kind(
+        "SaveAudio",
+        vec![
+            ("audio", wire(PORT_AUDIO)),
+            ("filename_prefix", Spec::Text),
+            ("format", Spec::Enum { n: 2 }),
+        ],
+        vec![],
+    )));
+    v.push(output(kind(
+        "SaveText",
+        vec![("text", wire(PORT_TEXT)), ("filename_prefix", Spec::Text)],
+        vec![],
+    )));
     // (MiniMax-H3's latent upscaler, which takes the size to go to)
     v.push(latent_upscaler_loader(
         r("LoadLatentUpscaler", MINIMAX_VIDEO),
@@ -1746,6 +1789,31 @@ pub fn type_ui(name: &str) -> (&'static str, &'static str, &'static str) {
             "One field of a JSON object, as text (a generated answer's caption).",
         ),
         "ShowText" => ("Show text", "Text", "Shows a text when the workflow runs."),
+        "SaveText" => (
+            "Save text",
+            "Text",
+            "Writes a text to a .txt file in the output folder, and shows it.",
+        ),
+        "CropImage" => (
+            "Crop image",
+            "Image",
+            "A part of an image, from x and y (its top left corner) on. A part that goes past the image's edge ends there. A mask wired in is cropped with it.",
+        ),
+        "PadImage" => (
+            "Pad image",
+            "Image",
+            "An image with room around it, to extend the picture: the room is grey, and the mask marks it. Wire the image into Encode edit, with an editing model, and ask for the grey areas to be filled: that joins best. Or wire both into Encode image for inpaint, then Sample with denoise 1, which keeps the original but can leave a visible join.",
+        ),
+        "GetVideoAudio" => (
+            "Get video audio",
+            "Video",
+            "The sound of a video, as Load audio gives a file's: to save it by itself, or to give it to another video.",
+        ),
+        "SaveAudio" => (
+            "Save audio",
+            "Video",
+            "Writes a flac or wav to the output folder, with the workflow that made it inside.",
+        ),
         "PreserveUnchanged" => (
             "Preserve unchanged",
             "Image",
@@ -1905,6 +1973,8 @@ const PALETTE_ORDER: &[&str] = &[
     "Decode",
     "DecodeTiled",
     "PreserveUnchanged",
+    "CropImage",
+    "PadImage",
     "SaveImage",
     "CompareImages",
     // Video
@@ -1912,7 +1982,9 @@ const PALETTE_ORDER: &[&str] = &[
     "LoadAudio",
     "DecodeVideo",
     "GetVideoFrame",
+    "GetVideoAudio",
     "SaveVideo",
+    "SaveAudio",
     // Upscale
     "UpscaleImage",
     "UpscaleImageBy",
@@ -1924,6 +1996,7 @@ const PALETTE_ORDER: &[&str] = &[
     "ReplaceText",
     "JsonField",
     "ShowText",
+    "SaveText",
 ];
 
 /// A node type's place in the catalogue (a resolved type's is its generic node's; one not listed goes last).
@@ -1944,10 +2017,11 @@ pub fn type_kind(name: &str) -> &'static str {
         "Decode" | "LoadImage" | "EncodeImage" | "DecodeTiled" | "EncodeImageTiled" | "EncodeImageInpaint" => "image",
         "SetLatentNoiseMask" | "UpscaleLatent" | "UpscaleLatentBy" | "UpscaleVideoLatent" => "sampling",
         "UpscaleImage" | "UpscaleImageBy" | "GetVideoFrame" | "DecodeVideo" | "LoadAudio" | "LoadVideo" => "image",
+        "CropImage" | "PadImage" | "GetVideoAudio" => "image",
         "Lora" | "ControlMOSS" | "Attention" => "modifier",
         "SeedVR2Conditioning" => "conditioning",
         "SeedVR2Preprocess" | "SeedVR2PostProcess" | "PreserveUnchanged" => "image",
-        "SaveImage" | "CompareImages" | "ShowText" | "SaveVideo" => "output",
+        "SaveImage" | "CompareImages" | "ShowText" | "SaveVideo" | "SaveAudio" | "SaveText" => "output",
         "GenerateText" | "ReplaceText" | "JsonField" | "IdeogramMagicPrompt" => "text",
         _ => "",
     }
@@ -2511,7 +2585,7 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
                 "{own}karras and exponential spend most steps at the model's smallest sigmas, which leaves these models' images unfinished."
             ));
         }
-        ("SaveImage" | "SaveVideo", "filename_prefix") => {
+        ("SaveImage" | "SaveVideo" | "SaveAudio" | "SaveText", "filename_prefix") => {
             u.label = Some("filename prefix".into());
             u.default = text("pixelago");
         }
@@ -2522,6 +2596,33 @@ pub fn input_ui(kind: &str, input: &str) -> InputUi {
         ("SaveVideo", "quality") => {
             u.choices = crate::video::QUALITIES.iter().map(|q| q.0.into()).collect();
             u.help = Some("How closely the file keeps the frames. very high is for editing the video further; small file is for sending it.".into());
+        }
+        ("CropImage" | "PadImage", "mask") => {
+            u.help = Some("Optional: a mask of the image (one painted on the Load image node), to go with it.".into())
+        }
+        ("CropImage", "x" | "y") => {
+            u.default = num(0);
+            u.step = Some(8);
+        }
+        ("CropImage", "width" | "height") => {
+            u.default = num(1024);
+            u.step = Some(8);
+            u.help = Some("In pixels; 0 takes all there is to the image's edge.".into());
+        }
+        ("PadImage", "left" | "right" | "top" | "bottom") => {
+            u.default = num(if matches!(input, "left" | "right") { 256 } else { 0 });
+            u.step = Some(8);
+            u.help = Some("Pixels to add on this side.".into());
+        }
+        ("PadImage", "feather") => {
+            u.default = num(32);
+            u.step = Some(8);
+            u.help = Some("How far the mask reaches into the image, in pixels, fading out: that much is made anew to blend the two.".into());
+        }
+        ("SaveAudio", "format") => {
+            u.choices = vec!["flac".into(), "wav".into()];
+            u.default = num(0);
+            u.help = Some("Both keep the sound's quality. flac is about half the size, at 24 bits. wav keeps the samples exactly as they were made, for editing.".into());
         }
         ("SaveImage", "format") => {
             u.choices = vec!["png".into(), "webp".into(), "tiff".into(), "qoi".into()];

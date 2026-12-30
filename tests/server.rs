@@ -328,7 +328,7 @@ async fn protocol() {
 
     let hello = json(&mut a).await;
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["protocol"], 25);
+    assert_eq!(hello["protocol"], 27);
     let sample = hello["catalog"]
         .as_array()
         .unwrap()
@@ -826,6 +826,131 @@ async fn queue_and_history() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The next state of the queue: the running job, those waiting, and whether it is paused.
+async fn queue_state(ws: &mut Ws) -> (Option<u64>, Vec<u64>, bool) {
+    let v = until_type(ws, "queue").await;
+    let ids = |x: &Value| x["job"].as_u64().unwrap();
+    let waiting = v["waiting"].as_array().unwrap().iter().map(ids).collect();
+    (v.get("running").map(ids), waiting, v["paused"] == true)
+}
+
+/// Paused, the queue lets the running job end and starts no other but a conversation, and memory can be freed; what
+/// waits when the engine stops waits again when it starts, the job that ran first, until the queue is resumed.
+#[tokio::test]
+async fn the_queue_pauses_and_outlives_the_engine() {
+    let root = std::env::temp_dir().join(format!("pixelago-pause-test-{}", std::process::id()));
+    let (url, release) = start(&root.join("a")).await;
+    let mut a = connect(&url).await;
+    json(&mut a).await; // hello
+    send(&mut a, json!({"type": "watch_queue"})).await;
+    assert_eq!(queue_state(&mut a).await, (None, vec![], false));
+    let submit = |kind: &str| json!({"type": "submit", "graph": graph(&[kind]), "label": kind});
+    let file = |of: &str| root.join(of).join("output/queue.jsonl");
+
+    // (jobs are numbered from 1) one runs, three wait, and the last of them goes first
+    send(&mut a, submit("Hold")).await;
+    while queue_state(&mut a).await != (Some(1), vec![], false) {}
+    for _ in 0..3 {
+        send(&mut a, submit("Save")).await;
+    }
+    send(&mut a, json!({"type": "move_job", "job": 4, "to": 0})).await;
+    while queue_state(&mut a).await != (Some(1), vec![4, 2, 3], false) {}
+    let stopped = std::fs::read(file("a")).unwrap();
+
+    // paused: the running one ends, the rest wait; a conversation is answered
+    send(&mut a, json!({"type": "pause_queue", "paused": true})).await;
+    assert_eq!(queue_state(&mut a).await, (Some(1), vec![4, 2, 3], true));
+    let paused = std::fs::read(file("a")).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(queue_state(&mut a).await, (None, vec![4, 2, 3], true));
+    send(&mut a, json!({"type": "free_memory"})).await;
+    until_type(&mut a, "unloaded").await;
+    send(
+        &mut a,
+        json!({"type": "chat", "model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    until_type(&mut a, "chat_done").await;
+    // resumed by a connection that does not watch, which is answered
+    let mut b = connect(&url).await;
+    json(&mut b).await;
+    send(&mut b, json!({"type": "pause_queue", "paused": false, "id": 9})).await;
+    let v = json(&mut b).await;
+    assert_eq!(
+        (&v["type"], &v["re"], v.get("paused")),
+        (&json!("queue"), &json!(9), None)
+    );
+    while queue_state(&mut a).await != (None, vec![], false) {}
+    // (nothing waits: nothing is kept)
+    assert!(!file("a").exists());
+
+    // the engine stopped as the first job ran: it starts with the four, paused, and new jobs are numbered after them
+    let kept = stopped.clone();
+    let (url, release) = start_with(&root.join("b"), "127.0.0.1:0", move |s| {
+        std::fs::write(s.output.as_ref().unwrap().path().join("queue.jsonl"), kept).unwrap();
+    })
+    .await;
+    let mut a = connect(&url).await;
+    json(&mut a).await;
+    send(&mut a, json!({"type": "watch_queue"})).await;
+    let v = until_type(&mut a, "queue").await;
+    assert_eq!(
+        (&v["waiting"][0]["label"], v["waiting"][0].get("mine")),
+        (&json!("Hold"), None)
+    );
+    send(&mut a, submit("Save")).await;
+    assert_eq!(queue_state(&mut a).await, (None, vec![1, 4, 2, 3, 5], true));
+    send(&mut a, json!({"type": "pause_queue", "paused": false})).await;
+    while queue_state(&mut a).await != (Some(1), vec![4, 2, 3, 5], false) {}
+    let twice = std::fs::read(file("b")).unwrap();
+    release.send(()).unwrap();
+    while queue_state(&mut a).await != (None, vec![], false) {}
+    send(&mut a, json!({"type": "list_history"})).await;
+    assert_eq!(until_type(&mut a, "history").await["runs"].as_array().unwrap().len(), 5);
+
+    // told to go on by itself, it does, unless it was paused; a job it stopped at twice has failed
+    for (kept, first, runs) in [(stopped, Some(1), 0), (twice, None, 1)] {
+        let (url, release) = start_with(&root.join("c"), "127.0.0.1:0", move |s| {
+            std::fs::write(s.output.as_ref().unwrap().path().join("queue.jsonl"), kept).unwrap();
+            s.resume = true;
+        })
+        .await;
+        let mut a = connect(&url).await;
+        json(&mut a).await;
+        send(&mut a, json!({"type": "watch_queue"})).await;
+        if first.is_some() {
+            while queue_state(&mut a).await.0 != first {}
+        }
+        send(&mut a, json!({"type": "list_history"})).await;
+        let h = until_type(&mut a, "history").await;
+        let failed: Vec<&Value> = h["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["outcome"] == "failed")
+            .collect();
+        assert_eq!(failed.len(), runs, "{h}");
+        assert!(
+            failed
+                .iter()
+                .all(|r| r["job"] == 1 && r["error"].as_str().unwrap().contains("twice"))
+        );
+        let _ = release.send(());
+        send(&mut a, json!({"type": "watch_queue"})).await;
+        while queue_state(&mut a).await != (None, vec![], false) {}
+    }
+    let (url, _release) = start_with(&root.join("d"), "127.0.0.1:0", move |s| {
+        std::fs::write(s.output.as_ref().unwrap().path().join("queue.jsonl"), paused).unwrap();
+        s.resume = true;
+    })
+    .await;
+    let mut a = connect(&url).await;
+    json(&mut a).await;
+    send(&mut a, json!({"type": "watch_queue"})).await;
+    assert_eq!(queue_state(&mut a).await, (None, vec![1, 4, 2, 3], true));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn cache_watch() {
     let root = std::env::temp_dir().join(format!("pixelago-cache-test-{}", std::process::id()));
@@ -1253,7 +1378,7 @@ async fn inputs_and_outputs_are_managed() {
     let (url, release) = start(&root).await;
     std::fs::create_dir_all(root.join("output/portraits")).unwrap();
     std::fs::write(root.join("output/portraits/a_00001.png"), b"not the same").unwrap();
-    std::fs::write(root.join("output/notes.txt"), b"x").unwrap();
+    std::fs::write(root.join("output/notes.md"), b"x").unwrap();
     // (a folder of another program's files: not shown, not deleted)
     std::fs::create_dir_all(root.join("input/tok/sub")).unwrap();
     std::fs::write(root.join("input/tok/sub/vocab.json"), b"x").unwrap();
@@ -1295,7 +1420,7 @@ async fn inputs_and_outputs_are_managed() {
     // only from output to input; only files it lists; names keep a kind's extension
     for bad in [
         json!({"type": "copy_files", "from_root": "input", "paths": ["a_00001.png"], "root": "output", "to": ""}),
-        copy(json!(["notes.txt"]), ""),
+        copy(json!(["notes.md"]), ""),
         copy(json!(["../input/a_00001.png"]), ""),
         json!({"type": "rename_file", "root": "input", "path": "a_00001.png", "name": "a.txt"}),
     ] {
