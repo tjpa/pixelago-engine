@@ -328,7 +328,7 @@ async fn protocol() {
 
     let hello = json(&mut a).await;
     assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["protocol"], 27);
+    assert_eq!(hello["protocol"], 28);
     let sample = hello["catalog"]
         .as_array()
         .unwrap()
@@ -1442,15 +1442,31 @@ async fn inputs_and_outputs_are_managed() {
     // an upload kept under its own name, in a folder
     send(&mut a, json!({"type": "new_folder", "root": "input", "path": "mine"})).await;
     until_type(&mut a, "made").await;
-    for _ in 0..2 {
+    let picture = |shade: u8| pixelago_engine::png::encode_rgb(&[shade, 0, 0], 1, 1).unwrap();
+    // (the same again is the same file; another of that name goes beside it, once)
+    for (shade, file) in [
+        (1, "mine/cat.png"),
+        (1, "mine/cat.png"),
+        (2, "mine/cat copy.png"),
+        (3, "mine/cat copy 2.png"),
+        (2, "mine/cat copy.png"),
+    ] {
+        let png = picture(shade);
         send(
             &mut a,
-            json!({"type": "upload", "name": "cat.png", "bytes": 3, "to": "mine"}),
+            json!({"type": "upload", "name": "cat.png", "bytes": png.len(), "to": "mine"}),
         )
         .await;
-        a.send(Message::binary(vec![1, 2, 3])).await.unwrap();
-        assert_eq!(until_type(&mut a, "uploaded").await["file"], "mine/cat.png");
+        a.send(Message::binary(png)).await.unwrap();
+        assert_eq!(until_type(&mut a, "uploaded").await["file"], file);
     }
+    send(
+        &mut a,
+        json!({"type": "upload", "name": "broken.png", "bytes": 3, "to": ""}),
+    )
+    .await;
+    a.send(Message::binary(vec![1, 2, 3])).await.unwrap();
+    assert_eq!(refusal(until_type(&mut a, "error").await), "unreadable_file");
     send(
         &mut a,
         json!({"type": "upload", "name": "cat.txt", "bytes": 3, "to": ""}),
@@ -1868,6 +1884,38 @@ async fn files_are_put_and_got_in_pieces() {
     );
     assert_eq!(std::fs::read(root.join("models").join(path)).unwrap(), model);
     assert!(tree(&until_type(&mut b, "folder").await).contains(&path.to_string()));
+    // a file of a name that is taken goes beside it; one that is there is used; one cut short is carried on
+    let ends = |b: &[u8]| json!([hex(b), hex(b)]);
+    let put =
+        |b: &[u8]| json!({"type": "put_file", "root": "input", "path": "song.wav", "size": b.len(), "ends": ends(b)});
+    std::fs::write(root.join("input/song.wav"), b"one song").unwrap();
+    for (song, name, offset, done) in [
+        (b"one song", "song.wav", 8, true),
+        (b"new song", "song copy.wav", 0, false),
+    ] {
+        send(&mut b, put(song)).await;
+        let at = until_type(&mut b, "put_at").await;
+        assert_eq!(at["path"], name);
+        assert_eq!(
+            (at["offset"].as_u64(), at["done"].as_bool().unwrap_or(false)),
+            (Some(offset), done)
+        );
+    }
+    let song = b"new song";
+    send(
+        &mut b,
+        json!({"type": "put_chunk", "root": "input", "path": "song copy.wav", "size": 8, "offset": 0, "bytes": 8, "sha256": hex(song)}),
+    )
+    .await;
+    b.send(Message::binary(song.to_vec())).await.unwrap();
+    assert_eq!(until_type(&mut b, "put_at").await["done"], true);
+    send(&mut b, put(song)).await;
+    let at = until_type(&mut b, "put_at").await;
+    assert_eq!((&at["path"], &at["done"]), (&json!("song copy.wav"), &json!(true)));
+    // (what came of another file stays apart)
+    std::fs::write(root.join("input/.song copy 2.wav.part"), b"ot").unwrap();
+    send(&mut b, put(b"3rd song")).await;
+    assert_eq!(until_type(&mut b, "put_at").await["path"], "song copy 3.wav");
     // there already: refused; not a model: not kept
     send(
         &mut b,

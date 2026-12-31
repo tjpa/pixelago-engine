@@ -1,6 +1,6 @@
 # The Pixelago protocol
 
-How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 27.
+How a client talks to a Pixelago engine: a frontend, a script, or an app of your own. It describes protocol 28.
 
 A client opens a WebSocket, receives the engine's catalog of node types, submits graphs built from them, and hears
 about each run as it happens. The graph itself is described in [graph-format.md](graph-format.md).
@@ -261,7 +261,8 @@ use it to mark the nodes a run would not have to repeat. Matching a graph agains
   names them: `vae/x.safetensors`. For a model folder, `families` says for each file `{"Ok": family}`, `{"Err": why it does
   not run}` or null.
 - **`upload`** without `to` keeps an image, a sound or a video (a file Load audio or Load video reads) under a name made from its content. With `to`, a folder in the input folder
-  ("" is the top), the file keeps its own name.
+  ("" is the top), the file keeps its own name. If a different file has that name, it goes beside it as `name copy`,
+  `name copy 2`...; if the same file is there under one of those, that one is used. `file` says which it is.
 - **`get_image`** shrinks the image so that neither side exceeds `max`; 0 sends it as it is. For a video it sends the
   picture Save video puts inside the file (its first frame, at most 640 a side), with `full` the video's own size; a
   video without one is answered with the error `no_picture`.
@@ -307,6 +308,11 @@ Files of any size go in pieces of at most 8 MiB, and can carry on after a lost c
 `offset`, `size`, `done`?). Send the piece that starts at `offset`: `put_chunk` (`root`, `path`, `size`, `offset`,
 `bytes`, and `sha256` of the piece in lowercase hex) and its frame. Each is answered `put_at` with the next offset,
 until `done`. `cancel_put` (`root`, `path`, `forget`?) stops; with `forget`, what came is deleted.
+
+A `path` that is taken is refused. To have the file kept in any case, add `ends` to `put_file` (protocol 28): the SHA-256
+of its first and of its last MiB, in lowercase hex (of all of it, twice, if it has no more). `put_at` then says in `path`
+what the file is called: another name beside it if a different file has the one asked for, as with `upload`. A file of that
+size with those ends is taken to be the same: `put_at` is `done` at once and nothing needs to be sent.
 
 **From the engine:** `get_file` (`root`, `path`, `offset`?) is answered `file_data` (`root`, `path`, `size`, `offset`,
 `bytes`) and the piece. Ask again from the next offset until you have `size` bytes.
@@ -392,5 +398,6 @@ assistant's turn and a `tool` message for each call, in order.
 | 25 | `video`, and `videos` in a run's summary |
 | 26 | `pause_queue`, `paused` in `queue`, and jobs that wait through a restart |
 | 27 | `output_file`, and `files` in a run's summary |
+| 28 | `ends` in `put_file`: a large file kept beside another of its name, or found there already |
 
 How each came about, with measurements and the tests that cover it, is in [protocol-history.md](protocol-history.md).

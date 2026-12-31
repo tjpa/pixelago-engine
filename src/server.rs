@@ -2064,14 +2064,20 @@ struct Piece {
 /// (protocol 17) A put started or stopped: where it has come to.
 fn put_msg(site: &Site, m: ClientMsg) -> ServerMsg {
     let r = match m {
-        ClientMsg::PutFile { root, path, size } => root_of(site, &root).and_then(|(r, dir)| {
-            let offset = crate::files::put_start(r, &dir, &path, size)?;
+        ClientMsg::PutFile { root, path, size, ends } => root_of(site, &root).and_then(|(r, dir)| {
+            let (path, offset, done) = match &ends {
+                None => {
+                    let offset = crate::files::put_start(r, &dir, &path, size)?;
+                    (path, offset, false)
+                }
+                Some(ends) => crate::files::put_beside(r, &dir, &path, size, ends)?,
+            };
             Ok(ServerMsg::PutAt {
                 root,
                 path,
                 offset,
                 size,
-                done: false,
+                done,
             })
         }),
         ClientMsg::CancelPut { root, path, forget } => root_of(site, &root).and_then(|(r, dir)| {
@@ -2116,15 +2122,9 @@ pub const MAX_UPLOAD: u64 = 64 << 20;
 /// The largest WebSocket frame (and message) taken: an upload of `MAX_UPLOAD` bytes in one frame.
 const MAX_FRAME: usize = MAX_UPLOAD as usize;
 
-/// Keeps an uploaded image, sound or video under the input folder (uploads/<hash>.png); answers `uploaded` or an error.
-fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
-    let Some(input) = site.input.as_ref() else {
-        return ServerMsg::Error {
-            code: Some(pixelago_protocol::code::NO_FOLDER.into()),
-            message: "this server has no input folder".into(),
-        };
-    };
-    // (by its content: the name is the client's, for its own records)
+/// The extension of an image, a sound or a video, by its content; what it seems to be and why it is not read, if this
+/// engine does not read it.
+fn readable(bytes: &[u8]) -> std::result::Result<&'static str, (&'static str, Error)> {
     let sound = crate::sound::kind(bytes);
     let (read, what) = if sound == Some("mp4") {
         // (there for its pictures or its sound: the node that takes it says what it lacks)
@@ -2136,13 +2136,53 @@ fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
     } else {
         (crate::picture::read_rgba(bytes).map(|_| ()), "an image")
     };
-    if let Err(e) = read {
-        return ServerMsg::Error {
-            code: Some(pixelago_protocol::code::UNREADABLE_FILE.into()),
-            message: format!("upload {name}: not {what} this engine reads: {e}"),
-        };
+    read.map_err(|e| (what, e))?;
+    Ok(sound.unwrap_or_else(|| crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext)))
+}
+
+/// An upload that is not what this engine reads.
+fn unreadable(name: &str, (what, e): (&str, Error)) -> ServerMsg {
+    ServerMsg::Error {
+        code: Some(pixelago_protocol::code::UNREADABLE_FILE.into()),
+        message: format!("upload {name}: not {what} this engine reads: {e}"),
     }
-    let ext = sound.unwrap_or_else(|| crate::picture::Kind::of(bytes).map_or("png", crate::picture::Kind::ext));
+}
+
+/// Keeps an uploaded image, sound or video in the folder `to` of the input folder under its own name.
+fn keep_upload(site: &Site, to: &str, name: String, bytes: &[u8]) -> ServerMsg {
+    let Some(dir) = site.input.as_ref() else {
+        return ServerMsg::Error {
+            code: Some(pixelago_protocol::code::NO_FOLDER.into()),
+            message: "this server has no input folder".into(),
+        };
+    };
+    // (a file of a kind no node reads yet is kept as it is)
+    let read = pixelago_protocol::file_kind(&name) == Some("image") || pixelago_protocol::is_sound_file(&name);
+    if read && let Err(e) = readable(bytes) {
+        return unreadable(&name, e);
+    }
+    match crate::files::keep_upload(dir, to, &name, bytes) {
+        Ok(file) => ServerMsg::Uploaded { name, file },
+        Err(e) => ServerMsg::Error {
+            code: None,
+            message: format!("upload {name}: {e}"),
+        },
+    }
+}
+
+/// Keeps an uploaded image, sound or video under the input folder (uploads/<hash>.png); answers `uploaded` or an error.
+fn store_upload(site: &Site, name: String, bytes: &[u8]) -> ServerMsg {
+    let Some(input) = site.input.as_ref() else {
+        return ServerMsg::Error {
+            code: Some(pixelago_protocol::code::NO_FOLDER.into()),
+            message: "this server has no input folder".into(),
+        };
+    };
+    // (by its content: the name is the client's, for its own records)
+    let ext = match readable(bytes) {
+        Ok(ext) => ext,
+        Err(e) => return unreadable(&name, e),
+    };
     let file = format!("uploads/{:016x}.{ext}", fnv64(bytes));
     let (Ok(path), Ok(tmp)) = (input.file(&file), input.file(&format!("{file}.part"))) else {
         return ServerMsg::Error {
@@ -2854,24 +2894,12 @@ where
                 Some((name, n, Some(to), re)) if n == b.len() as u64 => {
                     let _held = s.files.lock.lock().await;
                     let site = s.site.clone();
-                    let m = tokio::task::spawn_blocking(move || match site.input.as_ref() {
-                        Some(dir) => match crate::files::keep_upload(dir, &to, &name, &b) {
-                            Ok(file) => ServerMsg::Uploaded { name, file },
-                            Err(e) => ServerMsg::Error {
-                                code: None,
-                                message: format!("upload {name}: {e}"),
-                            },
-                        },
-                        None => ServerMsg::Error {
-                            code: Some(pixelago_protocol::code::NO_FOLDER.into()),
-                            message: "this server has no input folder".into(),
-                        },
-                    })
-                    .await
-                    .unwrap_or_else(|e| ServerMsg::Error {
-                        code: None,
-                        message: e.to_string(),
-                    });
+                    let m = tokio::task::spawn_blocking(move || keep_upload(&site, &to, name, &b))
+                        .await
+                        .unwrap_or_else(|e| ServerMsg::Error {
+                            code: None,
+                            message: e.to_string(),
+                        });
                     s.files.touched(Root::Input);
                     (re, m)
                 }

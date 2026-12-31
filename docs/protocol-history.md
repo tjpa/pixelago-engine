@@ -325,3 +325,18 @@ tree shows `.txt` files.
 
 A FLAC has its workflow in the comment `pixelago`, and a WAV in a chunk `pxlo` before its samples
 (`protocol/src/sound_text.rs` reads both).
+
+## Protocol 28: large files under their own names
+
+A file given to a node used to be named by a hash of its content, in `uploads`. People then could not tell their files
+apart, in the node or in the list. `upload` with `to` already kept a file's own name; `put_file` refused one that was
+taken, and only the engine can choose another without two frontends choosing the same.
+
+`ends` has two hashes, not one, so that the first tells whether the hidden part of an earlier put is of this file: if not,
+that part stays and the file goes beside it. Hashing a whole file of some gigabytes before it is sent would take as long as
+sending it over a fast network. Two files of the same name and size that differ only in the middle are taken for one.
+
+`upload` without `to` still names by content: it is for a frontend that may not change files. Workflows that name a file in
+`uploads` go on working.
+
+`src/files.rs` and `tests/server.rs` cover the names, a file found again and one carried on.

@@ -88,7 +88,7 @@ index (draft 0); frontends write names.
 
 **Files** are named by their path under one of the engine's folders, with forward slashes: model files under the
 models folder (`"diffusion_models/moss_image_base_int8_convrot.safetensors"`), images under the input folder (an
-uploaded image is `"uploads/<hash>.<ext>"`, with its kind's extension). The graph holds the name, never the file; the catalog's `folder` hint says
+uploaded image has its own name, `"fox.png"`; one from an older app is `"uploads/<hash>.<ext>"`). The graph holds the name, never the file; the catalog's `folder` hint says
 which folder an input lists.
 
 **A value left out** takes the catalog's default for that input, the one a new node starts with (a choice without a

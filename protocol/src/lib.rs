@@ -1,7 +1,7 @@
 //! The messages between Pixelago's engine and its frontends, as serde types: both sides compile against this one
 //! definition. JSON text frames over a WebSocket; an image's PNG follows its `Image` message as one binary frame.
 //!
-//! Protocol 27 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
+//! Protocol 28 (`PROTOCOL`; see below for what each added). Client to server: `Submit` a graph (answered `Queued`), `Cancel` a job (`Cancelled`
 //! if it was waiting, `Stopping` then `Interrupted` if it runs), `ListFiles` in a folder (`Files`), `Upload` an image
 //! (its bytes follow as one binary frame; answered `Uploaded` with the name LoadImage takes), `GetImage` from the
 //! output or input folder (`ImageData`, then the PNG), `SaveGraph` and `LoadGraph` in the graphs folder (`Saved`,
@@ -59,7 +59,8 @@
 //! image's own size, `full` in `ImageData`; 25 videos: `Video` when a node saves one (then its first frame, a JPEG, as a
 //! binary frame; the file itself is got with `GetFile`), and `videos` in a run's summary; 26 pausing the queue (`PauseQueue`, answered
 //! `Queue`, which says whether it is `paused`), and jobs that wait through a restart of the engine; 27 sounds and texts
-//! saved: `OutputFile` when a node saves one (the file is got with `GetFile`), and `files` in a run's summary.
+//! saved: `OutputFile` when a node saves one (the file is got with `GetFile`), and `files` in a run's summary; 28 a file put
+//! in pieces kept under its own name, or a free one beside it, or found there already (`PutFile`'s `ends`).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -71,7 +72,7 @@ pub mod sound_text;
 use serde::{Deserialize, Serialize};
 
 /// The protocol version this crate describes.
-pub const PROTOCOL: u32 = 27;
+pub const PROTOCOL: u32 = 28;
 
 /// What each protocol added, by name: a frontend asks `supports(protocol, Feature::...)` (with the protocol the
 /// engine's `Hello` announced) instead of comparing numbers, so the number each feature needs is written once, here.
@@ -132,11 +133,13 @@ pub enum Feature {
     PauseQueue,
     /// 27: sounds and texts saved (`OutputFile`, and `RunSummary::files`).
     OutputFiles,
+    /// 28: a file put in pieces kept beside another of its name, or found there already (`PutFile`'s `ends`).
+    PutBeside,
 }
 
 impl Feature {
     /// Every feature, oldest first.
-    pub const ALL: [Feature; 27] = [
+    pub const ALL: [Feature; 28] = [
         Feature::CatalogHints,
         Feature::ImagesByName,
         Feature::GraphFormat1,
@@ -164,6 +167,7 @@ impl Feature {
         Feature::Videos,
         Feature::PauseQueue,
         Feature::OutputFiles,
+        Feature::PutBeside,
     ];
 
     /// The protocol that added it.
@@ -196,6 +200,7 @@ impl Feature {
             Feature::Videos => 25,
             Feature::PauseQueue => 26,
             Feature::OutputFiles => 27,
+            Feature::PutBeside => 28,
         }
     }
 
@@ -229,6 +234,7 @@ impl Feature {
             Feature::Videos => "videos",
             Feature::PauseQueue => "pausing the queue",
             Feature::OutputFiles => "saving sounds and texts",
+            Feature::PutBeside => "keeping a large file beside another of its name",
         }
     }
 }
@@ -787,7 +793,16 @@ pub enum ClientMsg {
     /// (protocol 17) Starts, or carries on, putting a file of `size` bytes at `path` in `root` (a model, an input...),
     /// sent in pieces (`PutChunk`). Answered `PutAt`: where to carry on (what an earlier put, cut short, left). Needs
     /// the right to change files; refused if the file is there already, or would not fit.
-    PutFile { root: String, path: String, size: u64 },
+    /// (protocol 28) With `ends`, the SHA-256 (lowercase hex) of its first and of its last `ENDS` bytes (all of it, if it
+    /// has no more), `path` is the name wished for: `PutAt` says which it has. That is another beside it ("name copy")
+    /// if a different file has that one, and a file of this size with these ends is used as it is (`done` at once).
+    PutFile {
+        root: String,
+        path: String,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ends: Option<[String; 2]>,
+    },
     /// (protocol 17) The next piece of a put, from `offset`: its bytes (at most `PIECE`) follow as one binary frame,
     /// `sha256` theirs (lowercase hex), checked before they are kept. Answered `PutAt`, `done` once the file is whole,
     /// checked (a model's header read) and in place.
@@ -1378,6 +1393,9 @@ pub fn reserved_name(part: &str) -> bool {
 /// (protocol 17) The most a piece of a put or a get holds: 8 MiB.
 pub const PIECE: u64 = 8 << 20;
 
+/// (protocol 28) How much of a file's beginning and end `PutFile`'s `ends` tell of: 1 MiB.
+pub const ENDS: u64 = 1 << 20;
+
 /// The file kinds the input and output folders list, by extension (lower case): pictures Pixelago reads, and the
 /// audio and video it will.
 pub const IMAGE_EXTENSIONS: [&str; 15] = [
@@ -1879,6 +1897,13 @@ mod tests {
                 root: "models".into(),
                 path: "vae/a.safetensors".into(),
                 size: 3 * PIECE,
+                ends: None,
+            },
+            ClientMsg::PutFile {
+                root: "input".into(),
+                path: "a.wav".into(),
+                size: 3 * PIECE,
+                ends: Some(["ab".into(), "cd".into()]),
             },
             ClientMsg::PutChunk {
                 root: "models".into(),

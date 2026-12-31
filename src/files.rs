@@ -516,21 +516,29 @@ pub fn new_folder(root: Root, dir: &Folder, path: &str) -> Result<String, String
     Ok(path.into())
 }
 
-/// A name beside `path` that is free: "name copy", then "name copy 2"... (`suffix` instead of "copy").
-fn free_beside(dir: &Folder, path: &str, suffix: &str) -> Result<String, String> {
+/// The `k`th name beside `path`: itself, "name copy", "name copy 2"... (`suffix` instead of "copy").
+fn beside(path: &str, suffix: &str, k: usize) -> String {
+    if k == 0 {
+        return path.to_string();
+    }
     let folder = parent_of(path);
     let base = base_of(path);
     let (stem, ext) = match base.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
         _ => (base, String::new()),
     };
+    let name = if k == 1 {
+        format!("{stem} {suffix}{ext}")
+    } else {
+        format!("{stem} {suffix} {k}{ext}")
+    };
+    join(folder, &name)
+}
+
+/// A name beside `path` that is free: "name copy", then "name copy 2"... (`suffix` instead of "copy").
+fn free_beside(dir: &Folder, path: &str, suffix: &str) -> Result<String, String> {
     for k in 1..1000 {
-        let name = if k == 1 {
-            format!("{stem} {suffix}{ext}")
-        } else {
-            format!("{stem} {suffix} {k}{ext}")
-        };
-        let rel = join(folder, &name);
+        let rel = beside(path, suffix, k);
         if !exists(&resolve(dir, &rel)?) {
             return Ok(rel);
         }
@@ -582,7 +590,8 @@ fn same_content(a: &Path, b: &Path) -> bool {
 }
 
 /// Where a file named `name` goes in the folder `to` of `root`: its path there, or a free name beside it ("name
-/// copy") if another file has it; with `same` the file already there, when it holds the same content (used as it is).
+/// copy") if another file has it; with `same` the file already there under one of those, when it holds the same content
+/// (used as it is).
 fn place(
     root: Root,
     dir: &Folder,
@@ -591,18 +600,19 @@ fn place(
     dir_kind: bool,
     same: impl Fn(&Path) -> bool,
 ) -> Result<(String, bool), String> {
-    root.name_ok(name, dir_kind)?;
-    let rel = join(to, name);
-    let at = resolve(dir, &rel)?;
-    if !exists(&at) {
-        return Ok((rel, false));
+    let path = join(to, name);
+    for k in 0..1000 {
+        let rel = beside(&path, "copy", k);
+        root.name_ok(base_of(&rel), dir_kind)?;
+        let at = resolve(dir, &rel)?;
+        if !exists(&at) {
+            return Ok((rel, false));
+        }
+        if !dir_kind && same(&at) {
+            return Ok((rel, true));
+        }
     }
-    if !dir_kind && same(&at) {
-        return Ok((rel, true));
-    }
-    let rel = free_beside(dir, &rel, "copy")?;
-    root.name_ok(base_of(&rel), dir_kind)?;
-    Ok((rel, false))
+    Err(format!("no free name beside {path:?}"))
 }
 
 /// The folder `to` of `root`, checked as a place to put things: answers its real path.
@@ -750,6 +760,52 @@ pub fn put_start(root: Root, dir: &Folder, path: &str, size: u64) -> Result<u64,
         ));
     }
     Ok(have)
+}
+
+/// The SHA-256 of the `len` bytes of `at` from `from`; none if they cannot be read.
+fn hash_of(at: &Path, from: u64, len: u64) -> Option<String> {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(at).ok()?;
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut b = vec![0; len as usize];
+    f.read_exact(&mut b).ok()?;
+    Some(sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Starts or carries on a put of a file that wishes for the name `path`, known by its size and its `ends` (the SHA-256
+/// of its first and last `ENDS` bytes). Answers the path it has, where to carry on from, and whether it is there
+/// already: a different file keeps its name and this one goes beside it, and so does what came of another's put.
+pub fn put_beside(
+    root: Root,
+    dir: &Folder,
+    path: &str,
+    size: u64,
+    ends: &[String; 2],
+) -> Result<(String, u64, bool), String> {
+    let n = size.min(pixelago_protocol::ENDS);
+    let is = |at: &Path, from: u64, end: &String| hash_of(at, from, n).is_some_and(|h| h.eq_ignore_ascii_case(end));
+    target(root, dir, parent_of(path))?;
+    for k in 0..1000 {
+        let rel = beside(path, "copy", k);
+        root.name_ok(base_of(&rel), false)?;
+        let at = resolve(dir, &rel)?;
+        if exists(&at) {
+            let same = std::fs::metadata(&at).is_ok_and(|m| m.is_file() && m.len() == size);
+            if same && is(&at, 0, &ends[0]) && is(&at, size - n, &ends[1]) {
+                return Ok((rel, size, true));
+            }
+            continue;
+        }
+        let part = part_of(&at);
+        let have = std::fs::metadata(&part).map_or(0, |m| m.len());
+        if have > size || have > 0 && !is(&part, 0, &ends[0]) {
+            continue;
+        }
+        let have = put_start(root, dir, &rel, size)?;
+        return Ok((rel, have, false));
+    }
+    Err(format!("no free name beside {path:?}"))
 }
 
 /// A piece of a put: kept if its SHA-256 is `sha256` and it starts where what came ends (else nothing is written, and
@@ -1306,6 +1362,46 @@ mod tests {
         assert_eq!(duplicate(Root::Graphs, &g, "f").unwrap(), "f copy");
         assert_eq!(std::fs::read(g.path().join("f copy/c.json")).unwrap(), b"1");
         std::fs::remove_dir_all(g.path()).unwrap();
+    }
+
+    #[test]
+    fn a_large_file_is_carried_on_beside_another_of_its_name() {
+        use sha2::Digest;
+        let d = fresh("beside");
+        let hex = |b: &[u8]| {
+            sha2::Sha256::digest(b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<String>()
+        };
+        let end = pixelago_protocol::ENDS as usize;
+        let file: Vec<u8> = (0..3 * end).map(|i| (i / 7) as u8).collect();
+        let size = file.len() as u64;
+        let ends = [hex(&file[..end]), hex(&file[2 * end..])];
+        // (the same length and beginning, another end)
+        let mut other = file.clone();
+        *other.last_mut().unwrap() ^= 1;
+        std::fs::write(d.path().join("a.wav"), &other).unwrap();
+        let put = |e: &[String; 2]| put_beside(Root::Input, &d, "a.wav", size, e).unwrap();
+        assert_eq!(put(&ends), ("a copy.wav".into(), 0, false));
+        let sha = hex(&file[..2 * end]);
+        put_piece(Root::Input, &d, "a copy.wav", size, 0, &file[..2 * end], &sha).unwrap();
+        assert_eq!(put(&ends), ("a copy.wav".into(), 2 * end as u64, false));
+        assert_eq!(put(&[hex(b"x"), hex(b"y")]).0, "a copy 2.wav");
+        let sha = hex(&file[2 * end..]);
+        put_piece(
+            Root::Input,
+            &d,
+            "a copy.wav",
+            size,
+            2 * end as u64,
+            &file[2 * end..],
+            &sha,
+        )
+        .unwrap();
+        assert_eq!(put(&ends), ("a copy.wav".into(), size, true));
+        assert_eq!(std::fs::read(d.path().join("a copy.wav")).unwrap(), file);
+        assert!(put_beside(Root::Input, &d, "none/a.wav", size, &ends).is_err());
     }
 
     #[test]
