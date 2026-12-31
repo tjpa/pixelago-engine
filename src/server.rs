@@ -1870,7 +1870,7 @@ fn get_image(site: &Site, folder: &str, name: &str, max: u32) -> std::result::Re
     } else {
         (std::fs::read(path).map_err(|e| cannot(&e))?, None)
     };
-    let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes).map_err(|e| cannot(&e))?;
+    let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes).map_err(|e| cannot(&e.why()))?;
     // (any other kind is sent as a PNG, upright: the frontend shows what Load image reads)
     let not_png = crate::picture::Kind::of(&bytes) != Some(crate::picture::Kind::Png);
     let full = own.or(Some([w, h]));
@@ -2144,7 +2144,7 @@ fn readable(bytes: &[u8]) -> std::result::Result<&'static str, (&'static str, Er
 fn unreadable(name: &str, (what, e): (&str, Error)) -> ServerMsg {
     ServerMsg::Error {
         code: Some(pixelago_protocol::code::UNREADABLE_FILE.into()),
-        message: format!("upload {name}: not {what} this engine reads: {e}"),
+        message: format!("upload {name}: not {what} this engine reads: {}", e.why()),
     }
 }
 

@@ -914,7 +914,7 @@ impl Node<'_> {
         let name = self.a.text("image")?;
         let path = self.cfg.input_dir.stamped_file(&name)?;
         let bytes = std::fs::read(&path).map_err(|err| bad(format!("LoadImage: {}: {err}", path.display())))?;
-        let (rgb, alpha, w, h) = crate::picture::read_rgba(&bytes)?;
+        let (rgb, alpha, w, h) = crate::picture::read_named(&name, &bytes)?;
         let mask = Mask::from_alpha(alpha.as_deref(), w as usize, h as usize);
         Ok(vec![image_alpha(rgb, alpha, w, h), Value::Mask(Arc::new(mask))])
     }
@@ -923,7 +923,7 @@ impl Node<'_> {
         let name = self.a.text("sound")?;
         let path = self.cfg.input_dir.stamped_file(&name)?;
         let bad = |why: String| bad(format!("Load audio: {}: {why}", path.display()));
-        let sound = crate::sound::read(&path).map_err(|err| bad(err.to_string()))?;
+        let sound = crate::sound::read(&path).map_err(|err| bad(err.why()))?;
         self.show_sound(&sound);
         Ok(vec![Value::Audio(Arc::new(sound))])
     }

@@ -61,6 +61,15 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Error {
+    /// What went wrong alone, for a message that names what it went wrong with: what could not be read of a person's
+    /// file is no fault of the engine's code, as a wrong shape elsewhere is.
+    pub(crate) fn why(self) -> String {
+        match self {
+            Error::Shape(m) => m,
+            e => e.to_string(),
+        }
+    }
+
     /// A failed driver call's error: `OutOfMemory` when the driver said so, otherwise `Cuda`, with message `m`.
     pub(crate) fn driver(r: cudarc::driver::sys::CUresult, m: String) -> Error {
         if r == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {

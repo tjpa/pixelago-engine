@@ -213,7 +213,7 @@ impl Executor {
             };
             let bytes =
                 std::fs::read(&path).map_err(|err| bad(format!("the image {name:?}: {}: {err}", path.display())))?;
-            let (rgb, _, w, h) = crate::picture::read_rgba(&bytes)?;
+            let (rgb, _, w, h) = crate::picture::read_named(name, &bytes)?;
             let key = generate::picture_key(w, h, &rgb);
             let p = match self.chat_pictures.remove(&key).or_else(|| seen.get(&key).cloned()) {
                 Some(p) => p,

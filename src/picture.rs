@@ -105,6 +105,13 @@ pub fn read_rgba(bytes: &[u8]) -> Result<Rgba> {
     }
 }
 
+/// Reads the picture file `name` for a node: one that cannot be read is named, as the person's file and not a fault of
+/// the engine. (The name may have its stamp, which is not said.)
+pub(crate) fn read_named(name: &str, bytes: &[u8]) -> Result<Rgba> {
+    let name = crate::folder::file_name(name);
+    read_rgba(bytes).map_err(|e| Error::Node(format!("the image \"{name}\" cannot be read: {}", e.why())))
+}
+
 /// Reads a TIFF, QOI, GIF (its first frame), BMP, PNM or TGA through the `image` crate, upright; a 16-bit picture is
 /// cut to 8 bits.
 fn read_other(bytes: &[u8], kind: Kind) -> Result<Rgba> {
@@ -352,6 +359,20 @@ mod tests {
                 [(x * 255 / w) as u8, (y * 255 / h) as u8, 128]
             })
             .collect()
+    }
+
+    #[test]
+    fn a_damaged_picture_is_the_file_s_fault() {
+        let png = crate::png::encode_rgb(&[7; 48], 4, 4).unwrap();
+        for (bytes, why) in [(&png[..40], "PNG: "), (&b"words"[..], "not an image file")] {
+            let e = read_named("a b.png\0now/40", bytes).unwrap_err();
+            assert_eq!(e.code(), pixelago_protocol::code::NODE);
+            let said = e.to_string();
+            assert!(
+                said.starts_with(&format!("the image \"a b.png\" cannot be read: {why}")),
+                "{said}"
+            );
+        }
     }
 
     #[test]
