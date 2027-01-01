@@ -243,78 +243,28 @@ pub fn read_text(bytes: &[u8], keyword: &str) -> Option<String> {
 pub const MAX_PIXELS: u64 = 8192 * 8192;
 
 /// Reads a PNG into 8-bit RGB (alpha dropped, grey spread to three channels, palettes looked up, 16-bit samples cut
-/// to their high byte), with its width and height. Interlaced PNGs are refused, and images of more than `MAX_PIXELS`.
+/// to their high byte), with its width and height. Images of more than `MAX_PIXELS` are refused.
 pub fn read_rgb(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     let (rgb, _, w, h) = read_rgba(bytes)?;
     Ok((rgb, w, h))
 }
 
-/// A picture's RGB, its alpha plane if any, its width and height.
-pub type Rgba = (Vec<u8>, Option<Vec<u8>>, u32, u32);
+/// The passes of an interlaced PNG: first column, first row, step across, step down.
+const ADAM7: [[usize; 4]; 7] = [
+    [0, 0, 8, 8],
+    [4, 0, 8, 8],
+    [0, 4, 4, 8],
+    [2, 0, 4, 4],
+    [0, 2, 2, 4],
+    [1, 0, 2, 2],
+    [0, 1, 1, 2],
+];
 
-/// As `read_rgb`, with the alpha as a plane of its own (8-bit, one byte a pixel) when the file has an alpha channel
-/// that is not opaque everywhere.
-pub fn read_rgba(bytes: &[u8]) -> Result<Rgba> {
-    let bad = |why: &str| Error::Shape(format!("PNG: {why}"));
-    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err(bad("not a PNG file"));
-    }
-    let (mut w, mut h, mut depth, mut ctype, mut interlace) = (0u32, 0u32, 0u8, 0u8, 0u8);
-    let (mut idat, mut plte) = (Vec::new(), Vec::new());
-    let mut at = 8;
-    while at + 8 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        let kind = &bytes[at + 4..at + 8];
-        let data = bytes
-            .get(at + 8..at + 8 + len)
-            .ok_or_else(|| bad("a chunk runs past the end"))?;
-        match kind {
-            b"IHDR" if len >= 13 => {
-                w = u32::from_be_bytes(data[0..4].try_into().unwrap());
-                h = u32::from_be_bytes(data[4..8].try_into().unwrap());
-                (depth, ctype, interlace) = (data[8], data[9], data[12]);
-            }
-            b"PLTE" => plte = data.to_vec(),
-            b"IDAT" => idat.extend_from_slice(data),
-            b"IEND" => break,
-            _ => {}
-        }
-        at += 12 + len;
-    }
-    if w == 0 || h == 0 || w > 32768 || h > 32768 {
-        return Err(bad(&format!("size {w} x {h}")));
-    }
-    // (decoding holds the inflated rows, the image and its RGB at once: up to 19 bytes a pixel, whatever the file's
-    // size, so a few MB of deflated zeros would otherwise ask for 20 GB)
-    if w as u64 * h as u64 > MAX_PIXELS {
-        return Err(bad(&format!(
-            "{w} x {h} is {} megapixels; the most read is {}",
-            (w as u64 * h as u64).div_ceil(1_000_000),
-            MAX_PIXELS / 1_000_000
-        )));
-    }
-    if interlace != 0 {
-        return Err(bad("interlaced PNGs are not read"));
-    }
-    let channels = match ctype {
-        0 => 1,
-        2 => 3,
-        3 => 1,
-        4 => 2,
-        6 => 4,
-        _ => return Err(bad(&format!("colour type {ctype}"))),
-    };
-    if !(depth == 8 || (depth == 16 && ctype != 3)) {
-        return Err(bad(&format!(
-            "bit depth {depth} (8, or 16 without a palette, are read)"
-        )));
-    }
-    let bpp = channels * depth as usize / 8;
-    let stride = w as usize * bpp;
-    let raw = inflate_exact(&idat, h as usize * (stride + 1))?;
-    // undo the row filters
-    let mut img = vec![0u8; h as usize * stride];
-    for y in 0..h as usize {
+/// Undoes the filters of rows of `stride` bytes, each after its filter's number. `bpp`: bytes a pixel, at least one.
+fn unfilter(raw: &[u8], stride: usize, bpp: usize) -> Result<Vec<u8>> {
+    let h = raw.len() / (stride + 1);
+    let mut img = vec![0u8; h * stride];
+    for y in 0..h {
         let f = raw[y * (stride + 1)];
         let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
         let (prev, cur) = img.split_at_mut(y * stride);
@@ -340,14 +290,133 @@ pub fn read_rgba(bytes: &[u8]) -> Result<Rgba> {
                         c
                     }
                 }
-                _ => return Err(bad(&format!("row filter {f}"))),
+                _ => return Err(Error::Shape(format!("PNG: row filter {f}"))),
             };
             cur[x] = (src[x] as i32 + pred) as u8;
         }
     }
+    Ok(img)
+}
+
+/// A picture's RGB, its alpha plane if any, its width and height.
+pub type Rgba = (Vec<u8>, Option<Vec<u8>>, u32, u32);
+
+/// As `read_rgb`, with the alpha as a plane of its own (8-bit, one byte a pixel) when the file has an alpha channel,
+/// or says which colours are clear, and is not opaque everywhere.
+pub fn read_rgba(bytes: &[u8]) -> Result<Rgba> {
+    let bad = |why: &str| Error::Shape(format!("PNG: {why}"));
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(bad("not a PNG file"));
+    }
+    let (mut w, mut h, mut depth, mut ctype, mut interlace) = (0u32, 0u32, 0u8, 0u8, 0u8);
+    let (mut idat, mut plte, mut clear) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = 8;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let data = bytes
+            .get(at + 8..at + 8 + len)
+            .ok_or_else(|| bad("a chunk runs past the end"))?;
+        match kind {
+            b"IHDR" if len >= 13 => {
+                w = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                h = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                (depth, ctype, interlace) = (data[8], data[9], data[12]);
+            }
+            b"PLTE" => plte = data.to_vec(),
+            b"tRNS" => clear = data.to_vec(),
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    if w == 0 || h == 0 || w > 32768 || h > 32768 {
+        return Err(bad(&format!("size {w} x {h}")));
+    }
+    // (decoding holds the inflated rows, the image and its RGB at once: up to 19 bytes a pixel, whatever the file's
+    // size, so a few MB of deflated zeros would otherwise ask for 20 GB)
+    if w as u64 * h as u64 > MAX_PIXELS {
+        return Err(bad(&format!(
+            "{w} x {h} is {} megapixels; the most read is {}",
+            (w as u64 * h as u64).div_ceil(1_000_000),
+            MAX_PIXELS / 1_000_000
+        )));
+    }
+    if interlace > 1 {
+        return Err(bad(&format!("interlace method {interlace}")));
+    }
+    let channels = match ctype {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return Err(bad(&format!("colour type {ctype}"))),
+    };
+    let known = match ctype {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        _ => matches!(depth, 8 | 16),
+    };
+    if !known {
+        return Err(bad(&format!("bit depth {depth} with colour type {ctype}")));
+    }
+    let bits = channels * depth as usize;
+    // the picture at once, or seven coarse ones that fill it between them: each one's first column and row, and its steps
+    let passes: &[[usize; 4]] = if interlace == 0 { &[[0, 0, 1, 1]] } else { &ADAM7 };
+    let (wide, high) = (w as usize, h as usize);
+    let size = |p: &[usize; 4]| {
+        (
+            wide.saturating_sub(p[0]).div_ceil(p[2]),
+            high.saturating_sub(p[1]).div_ceil(p[3]),
+        )
+    };
+    let all = passes.iter().map(|p| match size(p) {
+        (0, _) => 0,
+        (pw, ph) => ((pw * bits).div_ceil(8) + 1) * ph,
+    });
+    let raw = inflate_exact(&idat, all.sum())?;
+    // (samples of fewer bits take a byte each from here on: a grey spread to 255, a palette's entry as it is)
+    let (bpp, spread) = (
+        (bits / 8).max(1),
+        if ctype == 0 && depth < 8 {
+            255 / ((1 << depth) - 1)
+        } else {
+            1
+        },
+    );
+    let mut img = vec![0u8; high * wide * bpp];
+    let mut from = 0;
+    for p in passes {
+        let (pw, ph) = size(p);
+        let stride = (pw * bits).div_ceil(8);
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let rows = unfilter(&raw[from..from + ph * (stride + 1)], stride, bpp)?;
+        from += ph * (stride + 1);
+        for (y, row) in rows.chunks_exact(stride).enumerate() {
+            let at = (p[1] + y * p[3]) * wide * bpp;
+            if depth < 8 {
+                let d = depth as usize;
+                for x in 0..pw {
+                    let v = row[x * d / 8] >> (8 - d - x * d % 8) & ((1 << d) - 1) as u8;
+                    img[at + p[0] + x * p[2]] = v * spread as u8;
+                }
+            } else if p[2] == 1 {
+                img[at..at + stride].copy_from_slice(row);
+            } else {
+                for (x, px) in row.chunks_exact(bpp).enumerate() {
+                    let to = at + (p[0] + x * p[2]) * bpp;
+                    img[to..to + bpp].copy_from_slice(px);
+                }
+            }
+        }
+    }
     let n = (w * h) as usize;
     let mut rgb = vec![0u8; n * 3];
-    let sample = |p: usize, ch: usize| img[p * bpp + ch * (depth as usize / 8)];
+    let sample = |p: usize, ch: usize| img[p * bpp + ch * (depth as usize / 8).max(1)];
     for p in 0..n {
         let px = match ctype {
             0 | 4 => [sample(p, 0); 3],
@@ -365,6 +434,23 @@ pub fn read_rgba(bytes: &[u8]) -> Result<Rgba> {
     let alpha = match ctype {
         4 => Some((0..n).map(|p| sample(p, 1)).collect::<Vec<u8>>()),
         6 => Some((0..n).map(|p| sample(p, 3)).collect()),
+        // a palette's entries each with their alpha (those past the list are opaque), or the one colour that is clear
+        3 if !clear.is_empty() => Some(
+            img.iter()
+                .map(|&i| clear.get(i as usize).copied().unwrap_or(255))
+                .collect(),
+        ),
+        0 | 2 if clear.len() == channels * 2 => {
+            let key: Vec<u8> = match depth {
+                16 => clear,
+                _ => clear.chunks(2).map(|c| c[1].wrapping_mul(spread as u8)).collect(),
+            };
+            Some(
+                img.chunks_exact(bpp)
+                    .map(|px| if px == key { 0 } else { 255 })
+                    .collect(),
+            )
+        }
         _ => None,
     }
     .filter(|a| a.iter().any(|&v| v != 255));
@@ -406,6 +492,34 @@ mod tests {
         );
         let (small, sw, sh) = super::shrink(&px, 4, 5, 2, 2);
         assert_eq!((small.len(), sw, sh), (8, 2, 1));
+    }
+
+    /// Every colour type and depth, whole and interlaced, some with clear colours: made by another writer, and read as another
+    /// reader reads them (`tests/png_kinds.txt`: what it is, its size, the file, its RGBA).
+    #[test]
+    fn every_kind_is_read() {
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len() / 2)
+                .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+                .collect()
+        };
+        let mut n = 0;
+        for line in include_str!("../tests/png_kinds.txt").lines() {
+            let [what, size, file, want] = line.split('|').collect::<Vec<_>>()[..] else {
+                panic!("{line}")
+            };
+            let (rgb, alpha, w, h) = super::read_rgba(&hex(file)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(format!("{w}x{h}"), size, "{what}");
+            let got: Vec<u8> = (0..rgb.len() / 3)
+                .flat_map(|p| {
+                    let a = alpha.as_ref().map_or(255, |a| a[p]);
+                    [rgb[p * 3], rgb[p * 3 + 1], rgb[p * 3 + 2], a]
+                })
+                .collect();
+            assert!(got == hex(want), "{what} {size}");
+            n += 1;
+        }
+        assert_eq!(n, 72);
     }
 
     /// A header that claims a huge image is refused before anything is allocated for it, however small the file.

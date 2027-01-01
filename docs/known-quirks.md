@@ -45,8 +45,6 @@ These are faults in the libraries the engine uses. They are rare in practice, an
 | A TIFF whose fourth sample has no stated meaning, with a predictor | the picture is garbled |
 | A damaged JPEG, or a TIFF with damaged JPEG or fax data | what is left of it is often read, without a warning |
 
-PNGs that are interlaced, or have fewer than 8 bits a sample, are refused. That's a limit of the engine's own reader.
-
 ## Things in the code that look odd
 
 - **The graph core's requests can be written as a line of numbers** (`Request::line`, `Answer::decode`), beside types that serde could
