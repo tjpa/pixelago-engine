@@ -1097,7 +1097,10 @@ static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
 /// window looks for it ("<name> is not in the models folder").
 pub fn family_of(models: &Folder, part: Part, name: &str) -> Result<String, String> {
     let Ok(path) = models.file(name) else {
-        return Err("not a file name inside its folder (no leading /, no .., no \\)".into());
+        return Err(format!(
+            "not a file name inside its folder ({})",
+            pixelago_protocol::NAME_RULE
+        ));
     };
     let Ok(meta) = std::fs::metadata(&path).and_then(|m| {
         if m.is_file() {

@@ -106,7 +106,7 @@ core cannot see: input names (the core sees inputs by position), file names, the
 | --- | --- |
 | newer version | `pixelago` above what the engine reads |
 | no such input | an input name the node's type does not have, named in the message, with the family for a model's node and "delete the wire into it" for a wire (the host) |
-| not a file name | a model, LoRA or image name that would leave its folder: a leading `/`, a `..`, a `\`; on Windows also a drive (`C:`) or a device name (`CON`, `NUL`...) (the host) |
+| not a file name | a model, LoRA or image name that would leave its folder: a leading `/`, a `..`, a `\`; on Windows also a drive (`C:`), a device name (`CON`, `NUL`...) or a character no name has there (`< > : " \| ? *`). A save node's `filename_prefix` too (the host) |
 | no file | a required file not chosen (the host) |
 | missing file | a file that is not in its folder (the host) |
 | model file | a file that is no model or LoRA the engine runs (the host) |

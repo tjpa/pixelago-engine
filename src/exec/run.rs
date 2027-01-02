@@ -3650,11 +3650,16 @@ impl Node<'_> {
     fn next_file(&self, node: &str, prefix: &str, ext: &str, saved: &mut u32) -> Result<std::path::PathBuf> {
         loop {
             *saved += 1;
-            let p = self.cfg.out_dir.file(&format!("{prefix}_{:05}.{ext}", *saved)).map_err(|_| {
-                bad(format!(
-                    "{node}: the filename prefix {prefix:?} must stay inside the output folder (no leading /, no .., no \\)"
-                ))
-            })?;
+            let p = self
+                .cfg
+                .out_dir
+                .file(&format!("{prefix}_{:05}.{ext}", *saved))
+                .map_err(|_| {
+                    bad(format!(
+                        "{node}: the filename prefix {prefix:?} must stay inside the output folder ({})",
+                        pixelago_protocol::NAME_RULE
+                    ))
+                })?;
             if !p.exists() {
                 if let Some(dir) = p.parent() {
                     std::fs::create_dir_all(dir)

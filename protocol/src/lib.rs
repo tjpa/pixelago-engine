@@ -1456,15 +1456,38 @@ pub fn file_kind(name: &str) -> Option<&'static str> {
 }
 
 /// Whether `name` is a plain relative path that stays inside the folder it is joined to: not empty, no root, no `..`,
-/// no backslash or NUL. On Windows also no `:` (a drive, which `join` would go to, or an alternate stream), no device
-/// name as any part, and no part ending in a dot or space (which Windows drops).
+/// no backslash or NUL. On Windows also no `:` (a drive, which `join` would go to, or an alternate stream), nothing
+/// else that no file's name has there, no device name as any part, and no part ending in a dot or space (which Windows
+/// drops).
 pub fn plain_name(name: &str) -> bool {
-    let win = cfg!(windows);
+    plain_name_on(name, cfg!(windows))
+}
+
+/// What `plain_name` asks of a name, for a message.
+pub const NAME_RULE: &str = if cfg!(windows) {
+    "no leading /, no .., none of \\ : * ? \" < > |, no dot or space at the end, not CON, NUL or another device"
+} else {
+    "no leading /, no .., no \\"
+};
+
+/// The input with how a saved file's name begins. The engine adds `_`, a number and the ending.
+pub const FILENAME_PREFIX: &str = "filename_prefix";
+
+/// Whether files saved under `prefix` have a name and stay inside their folder.
+pub fn plain_prefix(prefix: &str) -> bool {
+    plain_prefix_on(prefix, cfg!(windows))
+}
+
+fn plain_prefix_on(prefix: &str, win: bool) -> bool {
+    plain_name_on(&format!("{prefix}_"), win)
+}
+
+fn plain_name_on(name: &str, win: bool) -> bool {
     !name.is_empty()
         && !name.starts_with('/')
         && !name.contains('\\')
         && !name.contains('\0')
-        && (!win || !name.contains(':'))
+        && !(win && name.contains(|c: char| c < ' ' || ":*?\"<>|".contains(c)))
         && name
             .split('/')
             .all(|p| !p.is_empty() && p != ".." && !(win && (reserved_name(p) || p.ends_with(['.', ' ']))))
@@ -1512,6 +1535,20 @@ mod tests {
         for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "a\\b", "x\0y"] {
             assert!(!plain_name(bad), "{bad:?}");
         }
+        for name in [
+            "a<b.png",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "what?",
+            "a*",
+            "a:b",
+            "a\tb",
+            "dir?/x.png",
+        ] {
+            assert!(plain_name_on(name, false), "{name:?}");
+            assert!(!plain_name_on(name, true), "{name:?}");
+        }
         assert_eq!(plain_name("C:/x"), !cfg!(windows), "a drive is refused on Windows");
         assert_eq!(
             plain_name("dir/NUL.png"),
@@ -1527,6 +1564,20 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_is_judged_as_the_start_of_a_name() {
+        // (what follows makes a whole name of the first, and no device of the second)
+        for ok in ["", "con", "pixelago", "clips/a", "clips/", "a. "] {
+            assert!(plain_prefix_on(ok, true) && plain_prefix_on(ok, false), "{ok:?}");
+        }
+        for bad in ["/a", "../a", "a/../b", "a\\b"] {
+            assert!(!plain_prefix_on(bad, true) && !plain_prefix_on(bad, false), "{bad:?}");
+        }
+        for bad in ["a<b", "12:30", "con/a", "dir /a"] {
+            assert!(!plain_prefix_on(bad, true) && plain_prefix_on(bad, false), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_graph_naming_a_file_outside_its_folder_has_a_problem() {
         let ui = InputUi {
             folder: Some("vae".into()),
@@ -1534,11 +1585,18 @@ mod tests {
         };
         let cat = vec![NodeTypeSpec {
             name: "Load".into(),
-            inputs: vec![InputSpec {
-                name: "vae".into(),
-                kind: InputKind::Text,
-                ui,
-            }],
+            inputs: vec![
+                InputSpec {
+                    name: "vae".into(),
+                    kind: InputKind::Text,
+                    ui,
+                },
+                InputSpec {
+                    name: FILENAME_PREFIX.into(),
+                    kind: InputKind::Text,
+                    ui: InputUi::default(),
+                },
+            ],
             outputs: vec![],
             output: true,
             title: None,
@@ -1558,6 +1616,22 @@ mod tests {
         let p = problems("../../../etc/passwd");
         assert_eq!((p.len(), p[0].node, p[0].input.as_deref()), (1, Some(1), Some("vae")));
         assert_eq!(problems("/etc/passwd").len(), 1);
+        // a name no file can be saved under is told before the run too, not after the work is done
+        let saves = |prefix: &str| {
+            let mut g = g("ae.safetensors");
+            g.nodes[0]
+                .inputs
+                .insert(FILENAME_PREFIX.into(), Input::Text(prefix.into()));
+            graph_core::read_nodes(&cat, &g, &mut |_, _, _| 0).1
+        };
+        assert!(saves("clips/a").is_empty() && saves("").is_empty());
+        let p = saves("../a");
+        assert_eq!((p.len(), p[0].input.as_deref()), (1, Some(FILENAME_PREFIX)));
+        assert_eq!(p[0].code.as_deref(), Some(code::BAD_NAME));
+        assert_eq!(
+            p[0].message,
+            format!("not a file name inside the output folder ({NAME_RULE})")
+        );
     }
 
     #[test]

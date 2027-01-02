@@ -585,20 +585,32 @@ pub fn read_nodes(
             {
                 // (none chosen yet, as a template leaves an image to pick, is said as such)
                 let (message, c) = if s.is_empty() {
-                    ("choose a file", code::NO_FILE)
+                    ("choose a file".to_string(), code::NO_FILE)
                 } else {
                     (
-                        "not a file name inside its folder (no leading /, no .., no \\)",
+                        format!("not a file name inside its folder ({})", crate::NAME_RULE),
                         code::BAD_NAME,
                     )
                 };
                 problems.push(Problem {
                     node: Some(n.id),
                     input: Some(inp.name.clone()),
-                    message: message.into(),
+                    message,
                     code: Some(c.into()),
                 });
             }
+        }
+        // what a node saves too: found out when it is written, the work is done and lost
+        if let Some(Input::Text(s)) = n.inputs.get(crate::FILENAME_PREFIX)
+            && t.inputs.iter().any(|i| i.name == crate::FILENAME_PREFIX)
+            && !crate::plain_prefix(s)
+        {
+            problems.push(Problem {
+                node: Some(n.id),
+                input: Some(crate::FILENAME_PREFIX.into()),
+                message: format!("not a file name inside the output folder ({})", crate::NAME_RULE),
+                code: Some(code::BAD_NAME.into()),
+            });
         }
         // an optional wire another one needs
         let wired = |name: &str| matches!(n.inputs.get(name), Some(Input::Wire(_)));
